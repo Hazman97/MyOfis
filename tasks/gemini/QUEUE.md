@@ -8,6 +8,23 @@ no real payments.
 
 If an item depends on something that is not done, stop and say so in its report — do not build around it.
 
+## Status 2026-12-03 (Claude) — read this first
+On 2026-11-27 you built 047–056 in one go, before this queue existed. Their reports are in, but Claude has not
+reviewed them yet. You **skipped Stage 1**: none of `039`–`042-report.md` has a "## Fixes after review" section.
+Continue from here, in this order:
+- **Stage 1** — items 1–5. Item 5 now also covers 049–056: re-check everything they post or schedule against the
+  042 fixes. Item 6 is done, apart from whatever the re-check changes.
+- **CHECKPOINT A** — stop.
+- Stages 2, 3 and 5 are built: 052, 051, 053, 049, 050, 056, 054 and 055. Their Claude review comes at checkpoints
+  A–E. Do not redo them unless a review asks you to.
+- **Still to build, in this order:**
+  1. **Stage 1b (MyOfis as the centre, part 1):** `063` → `064` → `068` → **CHECKPOINT A2**.
+  2. `045` → **CHECKPOINT C**.
+  3. `044`, `046` → **CHECKPOINT D**.
+  4. Stage 6 → **CHECKPOINT F**.
+  5. Stage 7 → **CHECKPOINT G**.
+  6. Stage 8 → **CHECKPOINT H**.
+
 ## Stage 1 — review fixes (must come first: real accounts and real posts depend on them)
 1. `041-review.md` fixes → append "## Fixes after review" to `041-report.md`
 2. `042-review.md` fixes → `042-report.md`
@@ -60,6 +77,23 @@ If an item depends on something that is not done, stop and say so in its report 
 
 **CHECKPOINT G** — stop.
 
+## Stage 1b: MyOfis as the centre, part 1 (runs right after CHECKPOINT A)
+- `063-watchdog-health-page.md`. This comes first: the hub crash-looped 132 times on 2026-12-03 and nobody knew.
+- `064-services-page-pm2.md`
+- `068-offsite-encrypted-backup.md`
+
+**CHECKPOINT A2**: stop.
+
+## Stage 8: MyOfis as the centre, part 2
+- `065-myofis-mcp-server.md`
+- `066-affiliate-centre.md`
+- `067-ai-cost-page.md`
+- `069-pwa-push.md`
+
+**CHECKPOINT H**: stop.
+
 ## Later (not queued yet)
-032 nit (very short looped clips over 80), older queue 028–036, offsite backup, watchdog/auto-update, health page,
-user management (room roles, Access sync, audit log), PWA + push.
+- The 032 nit (very short looped clips over 80).
+- The older queue, 028–036.
+- Auto-update.
+- User management: room roles, Access sync, audit log.
