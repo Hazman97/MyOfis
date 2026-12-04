@@ -147,6 +147,28 @@ export class TelegramBot {
     if (!json?.ok) throw new Error(`Telegram sendVideo failed: ${json?.description ?? res.status}`);
   }
 
+  /**
+   * Send a file to the owner (task 071: the WhatsApp fallback). Videos ≤ 50 MB as video, other files
+   * ≤ 50 MB as a document; bigger files only as a note (the bot API refuses uploads over 50 MB).
+   */
+  async sendFile(path: string, name: string, caption: string): Promise<void> {
+    const cfg = this.integrations.telegram();
+    if (!cfg?.chatId) return;
+    const size = Bun.file(path).size;
+    if (size > TG_SEND_MAX) {
+      await this.notify(`${caption}\n(Fail ${Math.round(size / 1024 / 1024)} MB terlalu besar untuk Telegram: muat turun dari MyOfis.)`);
+      return;
+    }
+    if (/\.(mp4|mov|m4v|webm)$/i.test(name)) return this.#sendVideo(path, name, caption);
+    const form = new FormData();
+    form.set("chat_id", cfg.chatId);
+    form.set("caption", caption.slice(0, 1000));
+    form.set("document", Bun.file(path), name);
+    const res = await freshFetch(`${this.apiBase}/bot${cfg.token}/sendDocument`, { method: "POST", body: form, timeoutMs: 5 * 60_000 });
+    const json = (await res.json().catch(() => null)) as { ok: boolean; description?: string } | null;
+    if (!json?.ok) throw new Error(`Telegram sendDocument failed: ${json?.description ?? res.status}`);
+  }
+
   /** Send a text to the owner. Returns false when Telegram is not set up. */
   async notify(text: string, extra: Record<string, unknown> = {}): Promise<{ message_id: number } | null> {
     const cfg = this.integrations.telegram();

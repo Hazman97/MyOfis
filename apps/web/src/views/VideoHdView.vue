@@ -14,6 +14,7 @@ import PageHeader from "../components/PageHeader.vue";
 import { api, type VideoHdItem } from "../api/http.ts";
 import { fmtDateTime } from "../format.ts";
 import { useOffice } from "../stores/office.ts";
+import { isOwner } from "../me.ts";
 
 const ALL_PLACEMENTS: SocialPlacement[] = SOCIAL_PLACEMENTS.map((p) => p.id);
 const PLATFORM_GROUPS = ["TikTok", "Instagram", "Facebook", "YouTube", "Threads", "WhatsApp"] as const;
@@ -208,8 +209,36 @@ async function captionAndPost(item: VideoHdItem) {
   }
 }
 
+// ---- task 071: "Hantar ke WhatsApp saya" (bot number → owner's phone)
+type WaSend = { status: string; error: string | null; notes: string[] };
+const waSends = ref<Record<string, WaSend>>({});
+const waBusy = (jobId: string) => ["sending", "queued", "running"].includes(waSends.value[jobId]?.status ?? "");
+const waLabel = (s: WaSend) =>
+  s.status === "done"
+    ? `Dihantar ✓${s.notes.length ? ` · ${s.notes.join(" ")}` : ""}`
+    : s.status === "failed"
+      ? `Gagal: ${s.error ?? "?"} (cuba hantar melalui Telegram)`
+      : s.status === "cancelled"
+        ? "Dibatalkan"
+        : "Sedang hantar…";
+
+async function sendToMyWhatsApp(jobId: string) {
+  waSends.value[jobId] = { status: "sending", error: null, notes: [] };
+  try {
+    const { job } = await api.sendToWhatsApp({ job_id: jobId });
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const s = await api.whatsappJob(job.id);
+      waSends.value[jobId] = s;
+      if (!["queued", "running", "waiting_approval"].includes(s.status)) return;
+    }
+  } catch (err) {
+    waSends.value[jobId] = { status: "failed", error: (err as Error).message, notes: [] };
+  }
+}
+
 const mb = (bytes: number) => `${Math.round((bytes / 1024 ** 2) * 10) / 10} MB`;
-const remuxed = (i: VideoHdItem) => i.note.includes("No re-encode") || i.note.includes("no re-encode");
+const remuxed =(i: VideoHdItem) => i.note.includes("No re-encode") || i.note.includes("no re-encode");
 const targetLabel = (t: HdTarget) => HD_TARGETS[t]?.label ?? t;
 
 function splitNote(note: string): { main: string; warnings: string | null } {
@@ -380,6 +409,22 @@ function splitNote(note: string): { main: string; warnings: string | null } {
                   preload="metadata"
                   class="max-h-72 w-full rounded-lg bg-black object-contain"
                 />
+              </div>
+              <!-- task 071: to the owner's own WhatsApp (from the bot number), to forward to Status -->
+              <div v-if="isOwner && i.status === 'done'" class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-sm min-h-10 gap-1.5"
+                  :disabled="waBusy(i.job_id)"
+                  @click="sendToMyWhatsApp(i.job_id)"
+                >
+                  <LoaderCircle v-if="waBusy(i.job_id)" :size="14" class="animate-spin" />
+                  <span v-else aria-hidden="true">📲</span>
+                  Hantar ke WhatsApp saya
+                </button>
+                <span v-if="waSends[i.job_id]" class="text-xs" :class="waSends[i.job_id]!.status === 'failed' ? 'text-danger' : waSends[i.job_id]!.status === 'done' ? 'text-accent' : 'text-muted'">
+                  {{ waLabel(waSends[i.job_id]!) }}
+                </span>
               </div>
               <p v-if="canCaptionTikTok(i) && !poster" class="text-xs text-muted flex items-center gap-1"><Sparkles :size="12" /> Turn on the TikTok Poster agent in Agents to write the caption and post.</p>
               <p v-if="i.target === 'whatsapp' || i.target === 'whatsapp_status'" class="flex items-start gap-1.5 text-xs text-muted">

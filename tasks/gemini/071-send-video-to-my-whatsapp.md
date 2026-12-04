@@ -58,3 +58,5 @@ Use the 057 fake worker; no real WhatsApp.
 ## Proof
 Raw new tests, typecheck, full `bun test`, web build, and screenshots of the button states and settings. A real
 send to the owner's phone is NOT RUN unless the owner tests it. Do not commit.
+
+## Status 2026-12-04: DONE by Claude (owner asked). Gemini: skip this item.

@@ -684,6 +684,15 @@ export const api = {
     request<{ server: McpServerPublic }>("/mcp/servers", { body }),
   deleteMcpServer: (id: string) => request<{ ok: true }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
   testMcpServer: (id: string) => request<{ ok: boolean; tools: { name: string; description?: string }[]; error?: string }>(`/mcp/servers/${encodeURIComponent(id)}/test`, { method: "POST" }),
+  // ---- Task 071: WhatsApp to the owner's own phone
+  whatsapp: () => request<WhatsAppView>("/whatsapp"),
+  saveWhatsApp: (body: { numbers?: string[]; auto?: { enabled?: boolean; targets?: HdTarget[] } }) =>
+    request<{ settings: WhatsAppView["settings"] }>("/whatsapp/settings", { method: "PUT", body }),
+  linkWhatsApp: (phone: string) => request<{ job: { id: string } }>("/whatsapp/link", { method: "POST", body: { phone } }),
+  checkWhatsApp: () => request<{ job: { id: string } }>("/whatsapp/check", { method: "POST" }),
+  unlinkWhatsApp: () => request<{ job: { id: string } }>("/whatsapp/unlink", { method: "POST" }),
+  sendToWhatsApp: (body: { job_id?: string; upload_ids?: string[]; label?: string }) => request<{ job: { id: string } }>("/whatsapp/send", { method: "POST", body }),
+  whatsappJob: (id: string) => request<{ id: string; status: string; error: string | null; notes: string[] }>(`/whatsapp/jobs/${encodeURIComponent(id)}`),
   googleStatus: () =>
     request<{ google: { configured: boolean; connected: boolean; client_id: string; has_secret: boolean; email: string | null; connected_at: string | null; history_id: string | null } }>("/google"),
   saveGoogle: (body: { client_id: string; client_secret?: string }) =>
@@ -833,4 +842,13 @@ function guessType(name: string): string {
     txt: "text/plain",
   };
   return map[ext] ?? "application/octet-stream";
+}
+
+/** GET /api/whatsapp (task 071): the bot link, the owner's numbers and recent sends. */
+export interface WhatsAppView {
+  status: { state: "unlinked" | "pairing" | "connecting" | "linked" | "logged_out"; me: string | null; code: string | null; code_at: string | null; error: string | null; updated_at: string | null };
+  settings: { numbers: string[]; auto: { enabled: boolean; targets: HdTarget[] } };
+  numbers: { number: string; masked: string }[];
+  sent_last_24h: number;
+  recent: { id: string; type: string; title: string; status: string; created_at: string; source_job_id: string | null; notes: string[] }[];
 }

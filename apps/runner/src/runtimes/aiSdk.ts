@@ -7,7 +7,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { visionUsage } from "./vision.ts";
 import { generateText, isStepCount, streamText, tool, type LanguageModel, type StopCondition, type ToolSet } from "ai";
 import { AUTO_MODEL, AUTO_TRIES, MARKETING_JOB_TYPES, accountError, modelGroup, MEMORY_LIMITS, freshFetchImpl, modelCandidates, tolerantFetchImpl, memoryPromptSection, preferencesPrompt, type ProviderRuntimeConfig } from "@agent-office/shared";
-import { TOOL_REGISTRY, buildMcpTools, runTool } from "@agent-office/tools";
+import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY, buildMcpTools, runTool } from "@agent-office/tools";
 import { Script, scriptedModel } from "./scripted.ts";
 import { MessageStreamer, jobText } from "./text.ts";
 import { attachmentsOf, makeToolContext } from "./toolContext.ts";
@@ -53,6 +53,8 @@ async function buildTools(ctx: RunContext): Promise<ToolSet> {
   for (const name of agent.tools) {
     const def = TOOL_REGISTRY[name];
     if (!def) throw new Error(`agent has unknown tool "${name}"`);
+    // owner-button tools (WhatsApp from the bot number) are never handed to a model
+    if (BUTTON_ONLY_TOOLS.has(name)) continue;
     set[name] = tool({
       description: def.description,
       inputSchema: def.input,

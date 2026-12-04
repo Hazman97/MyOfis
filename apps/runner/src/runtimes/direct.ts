@@ -69,6 +69,12 @@ export const directRuntime: AgentRuntime = {
       const out = await runTool(def, job.input.params ?? job.input, toolCtx);
       if (!out.ok) throw new Error(out.summary);
       msg.push(JSON.stringify(out.output));
+    } else if (tool === "whatsapp_link" || tool === "whatsapp_send") {
+      // task 071: the owner's WhatsApp buttons (params built by the hub from the owner's own number list)
+      const out = await runTool(def, job.input.params, toolCtx);
+      if (!out.ok) throw new Error(out.summary);
+      const o = out.output as { errors?: string[] } | undefined;
+      msg.push(`${out.summary}.${o?.errors?.length ? `\nFailed: ${o.errors.join("; ")}` : ""}`);
     } else if (tool === "make_shorts") {
       const n = toolCtx.attachments.findIndex((a) => !!VIDEO_TYPES[a.content_type]);
       if (n < 0) throw new Error("no video to make shorts from");

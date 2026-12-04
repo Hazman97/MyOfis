@@ -45,6 +45,7 @@ import type { EvergreenService } from "./evergreen.ts";
 import type { TriggerService } from "./triggers.ts";
 import type { McpService } from "./mcp.ts";
 import type { GmailService } from "./gmail.ts";
+import type { WhatsAppService } from "./whatsapp.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
 import type { Integrations } from "./integrations.ts";
@@ -140,6 +141,7 @@ export class Hub {
   triggers!: TriggerService;
   mcp!: McpService;
   gmail!: GmailService;
+  whatsapp!: WhatsAppService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
 
@@ -1113,6 +1115,7 @@ Error: ${r.error}` : ""}` });
     if (job?.type === "video_render" && status === "done") this.studio?.afterRender(run.id, job);
     if ((job?.type === "video_hd" || job?.type === "tiktok_hd") && status === "done") this.studio?.afterHd(run.id, job);
     if (job?.type === "caption_only") this.studio?.afterCaption(run.id, job, status, error);
+    if (job?.type === "wa_send") void this.whatsapp?.afterSend(job, status, error);
     if (job?.type === "consult") {
       const parentId = job.input.parent_run_id;
       const consultId = job.input.consult_id;

@@ -37,6 +37,8 @@ export interface RunContext {
   siteData(projectId: string, resource: "bookings" | "bio_links", params: Record<string, string>): Promise<unknown>;
   webPost(action: "update" | "take_down", draftId: string, edits: { title?: string; body?: string; meta?: Record<string, unknown> }): Promise<unknown>;
   gmail(action: "read" | "search" | "label" | "draft_reply", params: Record<string, unknown>): Promise<unknown>;
+  /** Task 071: WhatsApp link updates (pairing code, linked, logged out) for the Settings page. Optional: tests may leave it out. */
+  whatsappReport?(update: { state: string; me?: string | null; code?: string | null; error?: string | null }): Promise<void>;
   /** Ask another agent (by slug) and wait for its answer, up to `timeoutMs`. Never throws. */
   consult(toAgent: string, question: string, timeoutMs: number): Promise<ConsultAnswer>;
   /** Runner-owned folder (outside the workspace) for this agent's screenshot baselines. */

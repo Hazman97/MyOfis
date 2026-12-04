@@ -48,6 +48,7 @@ export function makeToolContext(ctx: RunContext): ToolContext {
     siteData: (p, r, params) => ctx.siteData(p, r, params),
     webPost: (a, id, edits) => ctx.webPost(a, id, edits),
     gmail: (action, params) => ctx.gmail(action, params),
+    whatsappReport: ctx.whatsappReport ? (u) => ctx.whatsappReport!(u) : undefined,
     tts: (text, voice) => ctx.tts(text, voice),
   };
 }

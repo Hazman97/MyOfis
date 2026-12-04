@@ -31,6 +31,8 @@ const TOOL_PROGRAMS: Record<string, string> = {
   browser_check: "node",
   design_render: "node",
   image_generate: "comfyui",
+  whatsapp_link: "whatsapp",
+  whatsapp_send: "whatsapp",
 };
 
 /** The tools a job runs: a Video Studio job only its one tool, otherwise every tool of the agent. */

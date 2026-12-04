@@ -17,6 +17,7 @@ import { clipFindTool, clipRenderTool, clipScoreTool } from "./clipFactory.ts";
 import { analyzeTrackBeats, montagePlanTool, musicBeatsTool } from "./beats.ts";
 import { explainerRenderTool } from "./explainer.ts";
 import { designRenderTool, embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
+import { whatsappLinkTool, whatsappSendTool } from "./whatsapp.ts";
 import { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, killComfyNow, stopComfy } from "./comfy.ts";
 import { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
 import { GMAIL_TOOLS } from "./gmail.ts";
@@ -76,6 +77,7 @@ export { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPat
 export { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
 export { McpHttpClient, buildMcpTools, type McpListedTool } from "./mcp.ts";
 export { withGpuLock } from "./gpuLock.ts";
+export { setWaWorkerFactory, waAuthDir, whatsappAvailable, whatsappLinkTool, whatsappSendTool, type WaWorker } from "./whatsapp.ts";
 
 /** Every tool an agent can be granted, by name. Agents list the names they may use in `agents.tools`. */
 export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(
@@ -112,6 +114,8 @@ export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(
     findHighlightsTool,
     makeShortsTool,
     ...GMAIL_TOOLS,
+    whatsappLinkTool,
+    whatsappSendTool,
   ].map((t) => [t.name, t as unknown as ToolDef]),
 );
 
@@ -123,3 +127,9 @@ export const NEEDS_PROJECT_CONTEXT = new Set(CONTENT_TOOLS.map((t) => t.name));
 
 /** A `feature_note` job runs with exactly these tools, whatever the agent normally has (check CI, then write the note). */
 export const FEATURE_NOTE_TOOLS = ["gitea_ci_status", "add_feature_note"];
+
+/**
+ * Tools that only the owner's buttons run (direct jobs). The AI runtime refuses them even if an agent's
+ * list names them, and agent saves drop them (task 071: WhatsApp from the bot number).
+ */
+export const BUTTON_ONLY_TOOLS = new Set(["whatsapp_link", "whatsapp_send"]);

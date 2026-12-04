@@ -117,6 +117,8 @@ export interface ToolContext {
   webPost(action: "update" | "take_down", draftId: string, edits: { title?: string; body?: string; meta?: Record<string, unknown> }): Promise<unknown>;
   /** Gmail read/search/label/draft_reply through the hub (Task 055; owner rooms only, no direct send). */
   gmail?(action: "read" | "search" | "label" | "draft_reply", params: Record<string, unknown>): Promise<unknown>;
+  /** Task 071: tell the hub how the WhatsApp link is doing (pairing code, linked, logged out). */
+  whatsappReport?(update: { state: string; me?: string | null; code?: string | null; error?: string | null }): Promise<void>;
 }
 
 export interface DraftRequest {

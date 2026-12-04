@@ -37,6 +37,7 @@ import {
   UPLOAD_PART_BYTES,
   WebPostEdit,
   HdTarget,
+  WA_MAX_SELF_NUMBERS,
   HD_TARGETS,
   PLACEMENT_TARGET,
   SOCIAL_PLACEMENTS,
@@ -52,7 +53,7 @@ import {
   ExternalActivityInput,
   freshFetch,
 } from "@agent-office/shared";
-import { TOOL_REGISTRY } from "@agent-office/tools";
+import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY } from "@agent-office/tools";
 import { DiskUsage } from "./diskUsage.ts";
 import { SESSION_COOKIE, SESSION_TTL_MS, assertAssistantAgentPatch, assistantGuard, isHttps, ownerOnly, requireUser, type Authenticator, type Identity } from "./auth.ts";
 import { EXTERNAL_RUNNER_ID, type Hub } from "./core.ts";
@@ -1628,6 +1629,33 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const items = body.placements?.length ? hdOutputsFor(body.placements) : (body.targets ?? ["tiktok"]);
     return c.json({ jobs: hub.studio.videoHd(c.req.param("id"), items, body.mode, W(c), { brand: body.brand, project_id: body.project_id ?? null }) }, 201);
   });
+  // ---- Task 071: the owner's own WhatsApp (bot number → owner's phone; owner only, never groups or Status)
+  api.get("/whatsapp", ownerOnly, (c) => c.json(hub.whatsapp.view()));
+  api.put("/whatsapp/settings", ownerOnly, async (c) => {
+    const body = z
+      .object({
+        numbers: z.array(z.string().max(30)).max(WA_MAX_SELF_NUMBERS).optional(),
+        auto: z.object({ enabled: z.boolean().optional(), targets: z.array(HdTarget).max(12).optional() }).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json({ settings: hub.whatsapp.saveSettings(body) });
+  });
+  api.post("/whatsapp/link", ownerOnly, async (c) => {
+    const body = z.object({ phone: z.string().min(6).max(30) }).parse(await c.req.json());
+    return c.json({ job: hub.whatsapp.link(body.phone, W(c)) }, 201);
+  });
+  api.post("/whatsapp/check", ownerOnly, (c) => c.json({ job: hub.whatsapp.check(W(c)) }, 201));
+  api.post("/whatsapp/unlink", ownerOnly, (c) => c.json({ job: hub.whatsapp.unlink(W(c)) }, 201));
+  api.post("/whatsapp/send", ownerOnly, async (c) => {
+    const body = z
+      .object({ job_id: z.string().optional(), upload_ids: z.array(z.string()).min(1).max(20).optional(), label: z.string().max(80).optional() })
+      .refine((b) => !!b.job_id !== !!b.upload_ids, "give job_id or upload_ids")
+      .parse(await c.req.json());
+    const { files } = body.job_id ? hub.whatsapp.hdResults(body.job_id, W(c)) : { files: hub.whatsapp.filesOf(body.upload_ids ?? [], W(c)) };
+    return c.json({ job: hub.whatsapp.send(files, W(c), { label: body.label, source_job_id: body.job_id ?? null }) }, 201);
+  });
+  api.get("/whatsapp/jobs/:id", ownerOnly, (c) => c.json(hub.whatsapp.jobState(c.req.param("id"), W(c))));
+
   // Legacy TikTok HD aliases
   api.get("/tiktok-hd", (c) => c.json({ items: hub.studio.tiktokHdList(W(c)) }));
   api.post("/videos/:id/tiktok-hd", async (c) => {
@@ -1747,6 +1775,8 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     c.json({
       tools: Object.values(TOOL_REGISTRY)
         .filter((t) => !memberOf(c) || MEMBER_TOOLS.has(t.name))
+        // owner-button tools (WhatsApp) are never given to agents
+        .filter((t) => !BUTTON_ONLY_TOOLS.has(t.name))
         .map((t) => ({ name: t.name, description: t.description, category: t.category })),
     }),
   );
@@ -1964,6 +1994,25 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   });
 
   // Task 055: Runner Gmail tool bridge (guarded by runner token + running run + agent tool list)
+  // Task 071: the runner that holds the WhatsApp session reports the link state (pairing code, linked…)
+  app.post("/api/runner/whatsapp", async (c) => {
+    const header = c.req.header("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
+    if (!runner) throw new HttpError(401, "unauthorized");
+    const body = z
+      .object({
+        run_id: z.string(),
+        state: z.string().max(20),
+        me: z.string().max(40).nullable().optional(),
+        code: z.string().max(16).nullable().optional(),
+        error: z.string().max(500).nullable().optional(),
+      })
+      .parse(await c.req.json());
+    hub.whatsapp.report(runner.id, body.run_id, body);
+    return c.json({ ok: true });
+  });
+
   app.post("/api/runner/gmail", async (c) => {
     const header = c.req.header("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";

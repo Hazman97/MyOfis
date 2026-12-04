@@ -83,7 +83,7 @@ export function mediaTypeFromName(name: string): string | null {
  * Jobs the runner does without the AI (no provider, key or tokens): the one tool each may use.
  * video_render = the Video Studio's "Render again"; video_transcribe = its "Transcribe".
  */
-export const DIRECT_JOBS: Record<string, string> = { video_render: "video_edit", video_transcribe: "video_transcribe", tiktok_hd: "video_tiktok_hd", video_hd: "video_hd", design_render: "design_render", image_generate: "image_generate", make_shorts: "make_shorts" };
+export const DIRECT_JOBS: Record<string, string> = { video_render: "video_edit", video_transcribe: "video_transcribe", tiktok_hd: "video_tiktok_hd", video_hd: "video_hd", design_render: "design_render", image_generate: "image_generate", make_shorts: "make_shorts", wa_link: "whatsapp_link", wa_send: "whatsapp_send" };
 
 // ---------------------------------------------------------------- TikTok HD (owner request 2026-10-20, like zilemmethod.com)
 

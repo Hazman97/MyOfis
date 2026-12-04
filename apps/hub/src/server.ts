@@ -29,6 +29,7 @@ import { EvergreenService } from "./evergreen.ts";
 import { TriggerService } from "./triggers.ts";
 import { McpService } from "./mcp.ts";
 import { GmailService } from "./gmail.ts";
+import { WhatsAppService } from "./whatsapp.ts";
 import { Scheduler } from "./scheduler.ts";
 import { seed } from "./seed.ts";
 import { BUILTIN_SKILLS } from "@agent-office/agents";
@@ -87,6 +88,7 @@ export function startHub(
   hub.triggers = new TriggerService(hub);
   hub.mcp = new McpService(db, secrets);
   hub.gmail = new GmailService(hub);
+  hub.whatsapp = new WhatsAppService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
   hub.boot();
   hub.backfillIndex();
@@ -96,6 +98,7 @@ export function startHub(
   releases.start();
   const telegram = new TelegramBot(hub, integrations, config.telegramApiBase, config.secretsKey);
   telegram.start();
+  hub.whatsapp.telegramFile = (path, name, caption) => telegram.sendFile(path, name, caption);
   hub.publicHd = new PublicHd({
     dir: config.publicHdDir,
     secretsKey: config.secretsKey,

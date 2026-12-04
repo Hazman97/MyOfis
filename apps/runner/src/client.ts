@@ -18,7 +18,7 @@ import {
 import { aiSdkRuntime } from "./runtimes/aiSdk.ts";
 import { mockRuntime } from "./runtimes/mock.ts";
 import { directRuntime } from "./runtimes/direct.ts";
-import { TOOL_REGISTRY, comfyInstalled, hyperframesBinary, openchatcutToken, stopComfy, whisperBinary, type ApprovalRequest, type ConsultAnswer } from "@agent-office/tools";
+import { TOOL_REGISTRY, comfyInstalled, hyperframesBinary, openchatcutToken, stopComfy, whatsappAvailable, whisperBinary, type ApprovalRequest, type ConsultAnswer } from "@agent-office/tools";
 import { RunError, type AgentRuntime } from "./runtimes/types.ts";
 import { resolveOpenCode } from "./opencode/binary.ts";
 import { opencodeRuntime } from "./opencode/runtime.ts";
@@ -333,6 +333,17 @@ export class RunnerClient {
     return body.data;
   }
 
+  /** Task 071: the WhatsApp link's state (and a pairing code) for the owner's Settings page. */
+  async #whatsappReport(runId: string, update: { state: string; me?: string | null; code?: string | null; error?: string | null }): Promise<void> {
+    const res = await freshFetch(new URL("/api/runner/whatsapp", this.#opts.hubUrl), {
+      method: "POST",
+      timeoutMs: 15_000,
+      headers: { ...this.#opts.extraHeaders, authorization: `Bearer ${this.#opts.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ run_id: runId, ...update }),
+    });
+    if (!res.ok) throw new Error(`whatsapp report failed (${res.status})`);
+  }
+
   async #fetchUpload(runId: string, id: string): Promise<Uint8Array> {
     const url = new URL(`/api/runner/uploads/${encodeURIComponent(id)}`, this.#opts.hubUrl);
     url.searchParams.set("run_id", runId);
@@ -560,6 +571,7 @@ export class RunnerClient {
         siteData: (projectId, resource, params) => this.#siteData(a.run_id, projectId, resource, params),
         webPost: (action, draftId, edits) => this.#webPost(a.run_id, action, draftId, edits),
         gmail: (action, params) => this.#gmail(a.run_id, action, params),
+        whatsappReport: (u) => this.#whatsappReport(a.run_id, u),
         consult: (toAgent, question, timeoutMs) => this.#consult(a.run_id, toAgent, question, timeoutMs, run.abort.signal),
         baselineDir: this.#opts.dataDir ? join(this.#opts.dataDir, "baselines", a.agent.slug) : null,
       });
@@ -582,9 +594,9 @@ export class RunnerClient {
 }
 
 /** Programs agents may want on this machine; reported once per connection. */
-const PROGRAMS = ["git", "node", "npx", "python", "ffmpeg", "whisper", "hyperframes", "openchatcut", "opencode", "openscad", "blender", "pandoc", "soffice", "gh", "comfyui"];
+const PROGRAMS = ["git", "node", "npx", "python", "ffmpeg", "whisper", "hyperframes", "openchatcut", "opencode", "openscad", "blender", "pandoc", "soffice", "gh", "comfyui", "whatsapp"];
 // whisper.cpp is found by its own path (WHISPER_CPP) or C:\whisper, rarely on PATH
-export const detectPrograms = (): string[] => PROGRAMS.filter((p) => (p === "whisper" ? !!whisperBinary() : p === "hyperframes" ? !!hyperframesBinary() : p === "openchatcut" ? !!openchatcutToken() : p === "comfyui" ? comfyInstalled() : Bun.which(p)));
+export const detectPrograms = (): string[] => PROGRAMS.filter((p) => (p === "whisper" ? !!whisperBinary() : p === "hyperframes" ? !!hyperframesBinary() : p === "openchatcut" ? !!openchatcutToken() : p === "comfyui" ? comfyInstalled() : p === "whatsapp" ? whatsappAvailable() : Bun.which(p)));
 
 /** A download that sends no data for this long is treated as dead. */
 export const STALL_MS = 60_000;

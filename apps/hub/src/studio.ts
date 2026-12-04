@@ -769,6 +769,9 @@ export class Studio {
       this.#onBulkHdDone(bb.batch_id, bb.index, made.id, runId);
     }
 
+    // task 071: send to the owner's own WhatsApp when switched on for this target
+    this.hub.whatsapp?.autoAfterHd(runId, job);
+
     if (job.input.telegram_post) {
       try {
         this.onTelegramHdDone?.(job, made.id);

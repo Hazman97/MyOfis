@@ -120,3 +120,10 @@ bot to the group, setting up Netflix example, what members do ("hantar screensho
 Raw new tests, `bun run typecheck`, full `bun test`, web build final lines; screenshots (360 px) of `/kutipan` and
 a rendered example of the group conversation (from the fake). A real WhatsApp test is done by the owner, not Gemini.
 Anything not run is NOT RUN. Do not commit.
+
+## Update 2026-12-04 (Claude)
+Part A is partly built by task 071 (see CLAUDE.md "WhatsApp to me"): the Node worker with Baileys 7.0.1, pairing-code
+linking, the runner manager (`packages/tools/src/whatsapp.ts`, idle stop), program `whatsapp`, `wa_link` job and the
+Settings card. **Reuse them; do not make a second worker or session.** Still to do for 057: receiving messages
+from enabled groups/DMs only, group send/edit/react commands (a separate allow-listed command; keep `send`
+user-JID-only), and everything in Parts B–E. Encrypting the auth folder (Part A) is not done yet either.
