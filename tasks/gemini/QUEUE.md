@@ -65,6 +65,7 @@ Continue from here, in this order:
 
 ## Stage 6 — WhatsApp, payments, customers
 18. `057-whatsapp-collection-bot.md`
+18b. `071-send-video-to-my-whatsapp.md` (uses 057's worker)
 19. `059-bijokpay-link.md`
 20. `058-simple-crm.md`
 21. `060-whatsapp-smashpoint-agent.md`
