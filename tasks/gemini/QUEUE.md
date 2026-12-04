@@ -77,6 +77,11 @@ Continue from here, in this order:
 
 **CHECKPOINT G** — stop.
 
+## While Claude reviews CHECKPOINT A (2026-12-04)
+- `070-office-3d-bigger-livelier.md`: web/office only, independent of the code under review. When done, write
+  `070-report.md` and **stop**. The owner then tells you whether Checkpoint A has passed, and only then do you go
+  on to Stage 1b.
+
 ## Stage 1b: MyOfis as the centre, part 1 (runs right after CHECKPOINT A)
 - `063-watchdog-health-page.md`. This comes first: the hub crash-looped 132 times on 2026-12-03 and nobody knew.
 - `064-services-page-pm2.md`
