@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   CAPTION_MAX_CHARS,
   TIKTOK_MAX_BYTES,
+  applyHashtags,
   buildZernioPostBody,
   captionCounter,
   checkTikTokOriginalFit,
@@ -9,7 +10,10 @@ import {
   groupDraftSets,
   linkResultMessage,
   placementCheck,
+  renderFirstCommentTemplate,
+  supportsFirstComment,
 } from "../src/social.ts";
+import { HashtagSet } from "../src/marketing.ts";
 
 describe("Task 042 Step 1: placementCheck, set grouping & Zernio payload builder", () => {
   test("placementCheck validates every placement and caption length rule", () => {
@@ -171,5 +175,80 @@ describe("Task 047: linkResultMessage, captionCounter, checkTikTokOriginalFit", 
     const tooBig = checkTikTokOriginalFit({ codec: "h264", duration_s: 30, size_bytes: TIKTOK_MAX_BYTES + 1 });
     expect(tooBig.ok).toBe(false);
     expect(tooBig.reasons[0]).toContain("4 GB");
+  });
+});
+
+describe("Task 051: HashtagSet, applyHashtags, renderFirstCommentTemplate & firstComment in Zernio body", () => {
+  test("HashtagSet validates tag regex and strips leading #", () => {
+    const ok = HashtagSet.parse({ name: "Utama", tags: ["#kopikl", "FypMalaysia", "kopi_ais"], platforms: ["tiktok", "instagram"] });
+    expect(ok.tags).toEqual(["kopikl", "FypMalaysia", "kopi_ais"]);
+    expect(HashtagSet.safeParse({ name: "Bad", tags: ["no spaces"] }).success).toBe(false);
+    expect(HashtagSet.safeParse({ name: "Bad2", tags: ["bad-dash"] }).success).toBe(false);
+  });
+
+  test("applyHashtags dedupes case-insensitively and enforces IG 30, YT 15, Threads 1 warn, TikTok 2200 chars", () => {
+    const dedup = applyHashtags("Promo kopi #KopiKL!", ["kopikl", "fypmalaysia", "FYPMALAYSIA"], "instagram");
+    expect(dedup.added).toEqual(["fypmalaysia"]);
+    expect(dedup.caption).toBe("Promo kopi #KopiKL!\n\n#fypmalaysia");
+    expect(dedup.warnings).toEqual([]);
+
+    // YouTube 15-tag cap -> cuts with warning
+    const ytTags = Array.from({ length: 18 }, (_, i) => `tag${i + 1}`);
+    const yt = applyHashtags("Short video", ytTags, "youtube");
+    expect(yt.added).toHaveLength(15);
+    expect(yt.warnings[0]).toContain("15");
+
+    // Instagram 30-tag cap
+    const igTags = Array.from({ length: 35 }, (_, i) => `ig${i + 1}`);
+    const ig = applyHashtags("Feed post", igTags, "instagram");
+    expect(ig.added).toHaveLength(30);
+    expect(ig.warnings[0]).toContain("30");
+
+    // Threads recommends 1 tag -> warns
+    const th = applyHashtags("Santai je", ["kopi", "kl"], "threads");
+    expect(th.warnings[0]).toContain("1 hashtag");
+
+    // TikTok 2200-char ceiling
+    const tt = applyHashtags("x".repeat(2192), ["abc", "defghijklm"], "tiktok");
+    expect(tt.added).toEqual(["abc"]);
+    expect(tt.caption.length).toBeLessThanOrEqual(2200);
+    expect(tt.warnings[0]).toContain("2200");
+  });
+
+  test("renderFirstCommentTemplate expands bio_link, short_link, hashtags:<name> and strips unknown placeholders", () => {
+    const out = renderFirstCommentTemplate("Booking: {bio_link} | Cepat: {short_link} {hashtags:Utama} {unknown_var}", {
+      bio_link: "https://myofis.test/l/kedai",
+      short_link: "https://myofis.test/l/s/Ab12Cd",
+      hashtag_sets: [{ name: "Utama", tags: ["kopi", "kl"] }],
+    });
+    expect(out).toBe("Booking: https://myofis.test/l/kedai | Cepat: https://myofis.test/l/s/Ab12Cd #kopi #kl");
+
+    // Empty bio_link leaves clean text
+    expect(renderFirstCommentTemplate("Link: {bio_link}", { bio_link: "" })).toBe("Link:");
+  });
+
+  test("buildZernioPostBody includes firstComment ONLY for supported platforms/placements (never TikTok or Stories)", () => {
+    expect(supportsFirstComment("instagram", "ig_feed")).toBe(true);
+    expect(supportsFirstComment("instagram", "ig_story")).toBe(false);
+    expect(supportsFirstComment("facebook", "fb_story")).toBe(false);
+    expect(supportsFirstComment("tiktok", "tiktok")).toBe(false);
+
+    const igFeed = buildZernioPostBody(
+      { platform: "instagram", title: "IG", body: "Cap", meta: { placement: "ig_feed", first_comment: "Link di bio!" } },
+      { accountId: "acc_ig", mediaItems: [{ type: "image", url: "https://cdn/1.png" }] },
+    );
+    expect((igFeed.platforms as any)[0].platformSpecificData.firstComment).toBe("Link di bio!");
+
+    const igStory = buildZernioPostBody(
+      { platform: "instagram", title: "Story", body: "Cap", meta: { placement: "ig_story", first_comment: "Should omit" } },
+      { accountId: "acc_ig", mediaItems: [{ type: "image", url: "https://cdn/1.png" }] },
+    );
+    expect((igStory.platforms as any)[0].platformSpecificData.firstComment).toBeUndefined();
+
+    const tt = buildZernioPostBody(
+      { platform: "tiktok", title: "TT", body: "Cap", meta: { placement: "tiktok", first_comment: "Should omit" } },
+      { accountId: "acc_tt", mediaItems: [{ type: "video", url: "https://cdn/1.mp4" }] },
+    );
+    expect((tt.platforms as any)[0].platformSpecificData).toBeUndefined();
   });
 });

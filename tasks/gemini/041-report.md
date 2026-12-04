@@ -103,3 +103,48 @@ Ran 450 tests across 85 files. [345.58s]
 ...
 ✓ built in 2.33s
 ```
+
+
+## Fixes after review (2026-12-03)
+
+1. **ComfyUI killed on runner exit + stale PID cleanup** (`apps/runner/src/index.ts`, `apps/runner/src/client.ts`, `packages/tools/src/comfy.ts`, `packages/tools/src/index.ts`):
+   - `RunnerClient.stop()` is now `async` and awaits `stopComfy()` (with a 5 s cap on `POST /free` before killing the process tree).
+   - `apps/runner/src/index.ts` awaits `client.stop()` in `shutdown()` on `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK`, registers a synchronous `killComfyNow()` (`taskkill /T /F` via `Bun.spawnSync`) on `process.on("exit")`, and calls `cleanupStaleComfy(dataDir)` on startup to kill any leftover ComfyUI PID recorded in `comfyui.pid`.
+   - Tested with a real sleeping Bun child process (`packages/tools/test/comfy.test.ts`).
+2. **WDDM guard baseline + post-generation `/free`** (`packages/shared/src/comfy.ts`, `packages/tools/src/comfy.ts`):
+   - `evaluateGpuGuard()` now accepts `baselineVramMb` and computes `foreign = stats.memoryUsedMb - baselineVramMb` when own per-process VRAM is `[N/A]` (`0 MB`).
+   - `ComfyManager.generate()` calls `POST /free { unload_models: true, free_memory: true }` right after each generation and records the idle `baselineVramMb` for the next check.
+   - Added table tests for game started before, game started while loaded (WDDM `[N/A]` at 45 % util), and no game (`packages/shared/test/comfy.test.ts`, `packages/tools/test/comfy.test.ts`).
+3. **Cancel holds GPU lock until ComfyUI stops** (`packages/tools/src/comfy.ts`):
+   - On abort during polling, `generate()` sends `POST /interrupt` and `POST /queue { delete: [prompt_id] }` and holds the lock until `/history/:id` reports stopped (or `cancelWaitMs`, default 15 s) before rethrowing. Tested with fake server.
+4. **Hung ComfyUI is killed before respawn** (`packages/tools/src/comfy.ts`):
+   - `ensureRunning()` calls `await this.stop()` before spawning a replacement when `#proc` exists but `/system_stats` fails. Tested with fake server.
+5. **NVENC inside `withGpuLock` + Public HD note** (`packages/tools/src/explainer.ts`, `docs/ai-images.md`):
+   - Wrapped NVENC encode in `explainer.ts` with `withGpuLock("explainer:nvenc", ...)`.
+   - Documented in `docs/ai-images.md` that Public HD runs in the hub process outside the runner's `withGpuLock` and should use `libx264` or be paused while gaming.
+
+### Targeted Test Output (raw)
+```text
+$ $env:BUN_RUNTIME_TRANSPILER_CACHE_PATH="0"; bun test packages/shared/test/comfy.test.ts packages/tools/test/comfy.test.ts apps/hub/test/image-gen.test.ts
+bun test v1.3.13 (bf2e2cec)
+
+packages\shared\test\comfy.test.ts:
+(pass) Task 041 Step 1: fillWorkflow & VRAM Game Guard > fillWorkflow preserves node ids, sets prompt/size/seed/steps/prefix, and rejects non-multiple-of-16 sizes [16.00ms]
+(pass) Task 041 Step 1: fillWorkflow & VRAM Game Guard > evaluateGpuGuard table: idle runs, game VRAM > 2500MB waits, high util > 60% waits, own ComfyUI VRAM runs
+
+packages\tools\test\comfy.test.ts:
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > on-demand start -> generate -> idle stop calls /free and kills process (nothing left running) [282.00ms]
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > busy GPU (game) emits BM waiting message and times out with clear error [78.00ms]
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > withGpuLock serialises a whisper job and an image_generate job (no overlap) [93.00ms]
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > 041 review fix #1: real child process is killed on stop() and stale pid file is cleaned up on startup [1219.00ms]
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > 041 review fix #2 & #4: post-generation /free + baseline catches 45%-util game; hung ComfyUI is killed before respawn [406.00ms]
+(pass) Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock > 041 review fix #3: abort sends /interrupt + /queue delete and holds lock until stopped [375.00ms]
+
+ 8 pass
+ 0 fail
+ 56 expect() calls
+Ran 8 tests across 2 files. [2.80s]
+```
+
+### NOT RUN
+- Live real `C:\ComfyUI` generation + manual Ctrl+C runner stop (`Get-Process python` / port 8188 / `nvidia-smi` before & after): **NOT RUN** (automated review-fix pass; real child-process kill verified via `Bun.spawn` in `packages/tools/test/comfy.test.ts`).

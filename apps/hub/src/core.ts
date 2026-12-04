@@ -12,6 +12,8 @@ import {
   DIRECT_JOBS,
   DIRECT_JOB_MIN_MINUTES,
   WebPost,
+  placementCheck,
+  scopeSetId,
   externalToolCategory,
   type ExternalActivityInput,
   type HubToRunner,
@@ -38,6 +40,11 @@ import { briefingFacts } from "./briefing.ts";
 import { MEMBER_TOOLS, OWNER_WORKSPACE, aiWorkspace, restrictedWorkspace, roomBudgetLeft, shareOf, visibleAgents } from "./scope.ts";
 import type { OpencutWatch } from "./opencutWatch.ts";
 import type { Social } from "./social.ts";
+import type { BioLinksService } from "./bio.ts";
+import type { EvergreenService } from "./evergreen.ts";
+import type { TriggerService } from "./triggers.ts";
+import type { McpService } from "./mcp.ts";
+import type { GmailService } from "./gmail.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
 import type { Integrations } from "./integrations.ts";
@@ -128,6 +135,11 @@ export class Hub {
   /** Daily look at OpenCut's releases / API plans (Video Studio's "edit fully" partner). */
   opencut!: OpencutWatch;
   social!: Social;
+  bio!: BioLinksService;
+  evergreen!: EvergreenService;
+  triggers!: TriggerService;
+  mcp!: McpService;
+  gmail!: GmailService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
 
@@ -330,37 +342,70 @@ Error: ${r.error}` : ""}` });
     if (draft.status !== "approved" && draft.status !== "edited") return draft;
     // scheduled for later: publishDue() sends it then
     if (draft.publish_at) return draft;
+    if (draft.platform === "gmail" && draft.kind === "email" && this.gmail) {
+      const ws = this.db.select({ w: contentDrafts.workspace_id }).from(contentDrafts).where(eq(contentDrafts.id, draft.id)).get()?.w ?? "owner";
+      await this.gmail.sendApprovedDraft(ws, draft);
+      this.db
+        .update(contentDrafts)
+        .set({ status: "published", published_url: `gmail:thread:${draft.meta?.gmail_thread_id ?? ""}` })
+        .where(eq(contentDrafts.id, draft.id))
+        .run();
+      return this.content.draft(draft.id) ?? draft;
+    }
     if (draft.kind === "web_post") return this.publisher.publish(draft.id);
     if (this.social.canPost(draft)) return this.social.post(draft.id);
     return draft;
   }
 
+  async afterReject(draft: ContentDraft): Promise<void> {
+    if (draft.status !== "rejected") return;
+    if (draft.platform === "gmail" && draft.kind === "email" && this.gmail) {
+      const ws = this.db.select({ w: contentDrafts.workspace_id }).from(contentDrafts).where(eq(contentDrafts.id, draft.id)).get()?.w ?? "owner";
+      await this.gmail.deleteRejectedDraft(ws, draft);
+    }
+  }
+
+  /** Approve a pending draft into the next free posting slot of its account's queue (atomic). */
+  queueDraft(draftId: string, workspaceId: string, now = new Date()): ContentDraft {
+    return this.social.queueDraft(draftId, workspaceId, (d) => this.canPublish(d), now);
+  }
+
   /**
    * Idempotently approve or reject every pending draft belonging to `setId` in `workspaceId`.
    * Re-running on an already approved/published set never double-posts.
+   * Respects `input.publish_at ?? d.meta.proposed_publish_at` when ≥ 1 min ahead;
+   * past proposed times only post now when the owner explicitly passes `post_now: true` (042 review #1).
    */
   async decideDraftSet(
     setId: string,
     workspaceId: string,
-    input: { decision: "approve" | "reject"; publish_at?: string | null; feedback?: string },
+    input: { decision: "approve" | "reject"; publish_at?: string | null; post_now?: boolean; feedback?: string },
   ): Promise<{ drafts: ContentDraft[]; decided_count: number }> {
-    const all = this.content.listDrafts({ workspace_id: workspaceId, limit: 500 }).filter((d) => d.meta?.set_id === setId);
+    const all = this.content.listDraftsBySet(workspaceId, setId);
     if (!all.length) throw new HttpError(404, "draft set not found");
     const out: ContentDraft[] = [];
     let decidedCount = 0;
+    const minFutureMs = Date.now() + 60_000;
     for (const d of all) {
       if (d.status !== "draft") {
         // Already decided or published: never double-post on retry
         out.push(d);
         continue;
       }
+      const canPub = this.canPublish(d);
+      const rawCandidate = input.decision === "approve" && canPub ? (input.publish_at ?? d.meta?.proposed_publish_at ?? null) : null;
+      const candMs = rawCandidate ? Date.parse(rawCandidate) : Number.NaN;
+      const isFuture = Number.isFinite(candMs) && candMs >= minFutureMs;
+      const isPastProposed = !isFuture && rawCandidate !== null && Number.isFinite(candMs);
+      const publishAt = isFuture ? rawCandidate! : undefined;
+
       const decided = this.content.decideDraft(d.id, {
         decision: input.decision,
         feedback: input.feedback,
-        publish_at: input.decision === "approve" && input.publish_at && this.canPublish(d) ? input.publish_at : undefined,
+        publish_at: publishAt,
       });
       decidedCount++;
-      if (decided.status !== "rejected" && !decided.publish_at && this.canPublish(decided)) {
+      if (decided.status !== "rejected" && !decided.publish_at && canPub && (!isPastProposed || input.post_now === true)) {
         out.push(await this.afterApprove(decided));
       } else {
         out.push(decided);
@@ -371,11 +416,16 @@ Error: ${r.error}` : ""}` });
 
   /** Schedule (or clear schedule on) every draft in a set in `workspaceId`. */
   scheduleDraftSet(setId: string, workspaceId: string, publishAt: string | null): ContentDraft[] {
-    const all = this.content.listDrafts({ workspace_id: workspaceId, limit: 500 }).filter((d) => d.meta?.set_id === setId);
+    const all = this.content.listDraftsBySet(workspaceId, setId);
     if (!all.length) throw new HttpError(404, "draft set not found");
     const out: ContentDraft[] = [];
     for (const d of all) {
       if (d.status === "published" || d.status === "rejected") {
+        out.push(d);
+        continue;
+      }
+      if (!publishAt && d.status === "draft") {
+        // 042 review #6: clearing a pending set's schedule must NOT silently approve pending drafts
         out.push(d);
         continue;
       }
@@ -904,10 +954,30 @@ Error: ${r.error}` : ""}` });
         ? (typeof job?.input.tiktok_account === "string" && job.input.tiktok_account) || (agentRow ? toAgent(agentRow).config.tiktok_account : null) || null
         : null;
     const withAccount = (m: WebPost | null): WebPost | null => (account ? { ...(m ?? WebPost.parse({ post_type: "social" })), social_account: account } : m);
+    const cleanedTitle = fixEscapedNewlines(msg.title);
+    const cleanedBody = fixEscapedNewlines(msg.body);
+    const rawSetId = msg.meta?.set_id ? scopeSetId(run.id, msg.meta.set_id) : msg.meta?.set_id;
+    const finalMeta = withAccount(
+      msg.meta
+        ? {
+            ...msg.meta,
+            ...(rawSetId !== undefined ? { set_id: rawSetId } : {}),
+            excerpt: fixEscapedNewlines(msg.meta.excerpt),
+            cover_upload_id: safeCover,
+            video_upload_id: videoOk ? video!.id : null,
+            images: safeImages,
+          }
+        : null,
+    );
+    // 042 review #5: hub always re-checks placement on draft insert
+    const placementProblems = !refusal
+      ? placementCheck({ platform: msg.platform, kind: msg.kind, title: cleanedTitle, body: cleanedBody, meta: finalMeta })
+      : [];
+    const finalRefusal = refusal ?? (placementProblems.length ? `placement check failed: ${placementProblems.join(" ")}` : null);
     const saved = this.store.transact((tx, emit) => {
       tx.update(runs).set({ last_seq: msg.seq }).where(eq(runs.id, run.id)).run();
-      if (refusal) {
-        emit({ type: "agent.thinking", payload: { summary: `Draft not saved: ${refusal}` } }, meta);
+      if (finalRefusal) {
+        emit({ type: "agent.thinking", payload: { summary: `Draft not saved: ${finalRefusal}` } }, meta);
         return null;
       }
       const featureId = typeof job?.input.feature_id === "string" ? job.input.feature_id : null;
@@ -917,19 +987,32 @@ Error: ${r.error}` : ""}` });
         run_id: run.id,
         platform: msg.platform,
         kind: msg.kind,
-        title: fixEscapedNewlines(msg.title),
-        body: fixEscapedNewlines(msg.body),
+        title: cleanedTitle,
+        body: cleanedBody,
         self_check: msg.self_check,
-        meta: withAccount(msg.meta ? { ...msg.meta, excerpt: fixEscapedNewlines(msg.meta.excerpt), cover_upload_id: safeCover, video_upload_id: videoOk ? video!.id : null, images: safeImages } : null),
+        meta: finalMeta,
         feature_id: featureId,
       });
     });
+    // Shorten URLs in non-TikTok captions when the project has shorten_links enabled (Task 049)
+    if (saved && this.bio) {
+      const shortened = this.bio.shortenCaptionForDraft({
+        workspace_id: saved.workspace_id,
+        project_id: saved.project_id,
+        draft_id: saved.id,
+        platform: saved.platform,
+        body: saved.body,
+      });
+      if (shortened !== saved.body) {
+        this.db.update(contentDrafts).set({ body: shortened, original_body: shortened }).where(eq(contentDrafts.id, saved.id)).run();
+      }
+    }
     // "Post without approval" (owner's switch per agent): approve and post it now.
     // Never for jobs the assistant started (task 027): those drafts wait for the owner.
     const agent = getAgent(this.db, run.agent_id);
     const byAssistant = job?.input?.created_by === "assistant";
     if (saved && agent && !byAssistant && toAgent(agent).config.auto_publish && job?.workspace_id === agent.workspace_id) void this.#autoPublish(saved.id, toAgent(agent), meta);
-    return refusal ?? (saved ? null : "draft not saved");
+    return finalRefusal ?? (saved ? null : "draft not saved");
   }
 
   /** Set by the server: tells the owner (Telegram) how an auto-published draft went. */
@@ -1268,6 +1351,7 @@ Error: ${r.error}` : ""}` });
       memory: { memory: this.learning.entries("memory", agent.id, ws), user: this.learning.entries("user", agent.id, ws) },
       memory_write_approval: forMember ? false : this.learning.writeApproval,
       skills: tools.some((t) => t.startsWith("skill")) ? skillsFor(config, this.learning.skills()) : [],
+      mcp_servers: this.mcp ? this.mcp.forAgent(ws, config) : [],
       projects: this.db
         .select({ id: projects.id, slug: projects.slug, name: projects.name, live_url: projects.live_url, repo_url: projects.repo_url })
         .from(projects)

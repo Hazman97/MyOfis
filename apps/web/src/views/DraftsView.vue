@@ -215,7 +215,10 @@ const pendingCount = computed(() => Object.keys(office.state.pending_drafts ?? {
               :class="selectedDraft(g.set_id, g.drafts).id === d.id ? 'bg-accent text-accent-ink' : 'bg-surface-2 text-muted hover:text-fg'"
               @click="activeSetTab[g.set_id] = d.id"
             >
-              {{ tabLabel(d, idx, g.drafts) }}
+              <span>{{ tabLabel(d, idx, g.drafts) }}</span>
+              <span v-if="d.publish_at || d.meta?.proposed_publish_at" class="ml-1 font-mono text-[10px] opacity-80">
+                · {{ new Intl.DateTimeFormat('ms-MY', { timeZone: 'Asia/Kuala_Lumpur', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date((d.publish_at || d.meta?.proposed_publish_at)!)) }}
+              </span>
             </button>
           </div>
 

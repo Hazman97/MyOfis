@@ -106,14 +106,14 @@ export class RunnerClient {
     return welcomed;
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.#stopped = true;
     if (this.#reconnect) clearTimeout(this.#reconnect);
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     for (const r of this.#runs.values()) r.abort.abort(new Error("runner stopping"));
-    void stopComfy();
     this.#ws?.close(1000, "runner stopping");
     this.#ws = null;
+    await stopComfy();
   }
 
   /** Drop the socket without stopping (tests: simulate a network blip). */
@@ -319,6 +319,18 @@ export class RunnerClient {
     const body = (await res.json().catch(() => ({}))) as { draft?: unknown; error?: string };
     if (!res.ok) throw new Error(body.error ?? `website change failed (${res.status})`);
     return body.draft;
+  }
+
+  async #gmail(runId: string, action: string, params: Record<string, unknown>): Promise<unknown> {
+    const res = await freshFetch(new URL("/api/runner/gmail", this.#opts.hubUrl), {
+      method: "POST",
+      timeoutMs: 30_000,
+      headers: { ...this.#opts.extraHeaders, authorization: `Bearer ${this.#opts.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ run_id: runId, action, params }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { data?: unknown; error?: string };
+    if (!res.ok) throw new Error(body.error ?? `gmail tool failed (${res.status})`);
+    return body.data;
   }
 
   async #fetchUpload(runId: string, id: string): Promise<Uint8Array> {
@@ -547,6 +559,7 @@ export class RunnerClient {
         clipAttach: (path, name, type, uploadId) => this.#clipAttach(a.run_id, path, name, type, uploadId),
         siteData: (projectId, resource, params) => this.#siteData(a.run_id, projectId, resource, params),
         webPost: (action, draftId, edits) => this.#webPost(a.run_id, action, draftId, edits),
+        gmail: (action, params) => this.#gmail(a.run_id, action, params),
         consult: (toAgent, question, timeoutMs) => this.#consult(a.run_id, toAgent, question, timeoutMs, run.abort.signal),
         baselineDir: this.#opts.dataDir ? join(this.#opts.dataDir, "baselines", a.agent.slug) : null,
       });

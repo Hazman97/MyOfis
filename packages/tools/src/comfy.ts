@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -98,10 +98,12 @@ export interface ComfyManagerOptions {
   baseUrl?: string;
   port?: number;
   comfyDir?: string;
+  pidFile?: string;
   idleMs?: number;
   startTimeoutMs?: number;
   guardPollMs?: number;
   guardMaxWaitMs?: number;
+  cancelWaitMs?: number;
   maxForeignVramMb?: number;
   spawnProcess?: (opts: { port: number; comfyDir: string }) => ComfyProcessHandle;
   killProcess?: (pid: number) => void;
@@ -112,7 +114,7 @@ export interface ComfyManagerOptions {
  * On-demand ComfyUI process lifecycle manager:
  * - Starts only on the first image request, waits for /system_stats (timeout 120 s).
  * - Checks nvidia-smi game guard before every request (waits if a game uses the GPU).
- * - Calls POST /free and stops the process tree after 5 idle minutes or on runner exit.
+ * - Calls POST /free after each generation and stops the process tree after 5 idle minutes or on runner exit.
  */
 export class ComfyManager {
   readonly #port: number;
@@ -122,24 +124,29 @@ export class ComfyManager {
   readonly #startTimeoutMs: number;
   readonly #guardPollMs: number;
   readonly #guardMaxWaitMs: number;
+  readonly #cancelWaitMs: number;
   readonly #maxForeignVramMb: number;
   readonly #spawnProcess: (opts: { port: number; comfyDir: string }) => ComfyProcessHandle;
   readonly #killProcess: (pid: number) => void;
   readonly #probeGpu: () => Promise<{ stats: GpuStats | null; apps: GpuComputeApp[] }>;
 
+  #pidFile: string | null;
   #proc: ComfyProcessHandle | null = null;
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
   #starting: Promise<void> | null = null;
   #busyCount = 0;
+  #baselineVramMb: number | null = null;
 
   constructor(opts: ComfyManagerOptions = {}) {
     this.#port = opts.port ?? Number(process.env.COMFYUI_PORT || 8188);
     this.#baseUrl = (opts.baseUrl ?? `http://127.0.0.1:${this.#port}`).replace(/\/+$/, "");
     this.#comfyDir = opts.comfyDir;
+    this.#pidFile = opts.pidFile ?? process.env.COMFYUI_PID_FILE ?? null;
     this.#idleMs = opts.idleMs ?? 5 * 60_000;
     this.#startTimeoutMs = opts.startTimeoutMs ?? 120_000;
     this.#guardPollMs = opts.guardPollMs ?? 30_000;
     this.#guardMaxWaitMs = opts.guardMaxWaitMs ?? 30 * 60_000;
+    this.#cancelWaitMs = opts.cancelWaitMs ?? 15_000;
     this.#maxForeignVramMb = opts.maxForeignVramMb ?? Number(process.env.COMFY_MAX_FOREIGN_VRAM_MB || 2500);
     this.#killProcess = opts.killProcess ?? killTreeSync;
     this.#probeGpu = opts.probeGpu ?? defaultGpuProbe;
@@ -171,6 +178,75 @@ export class ComfyManager {
     return this.#proc?.pid ?? null;
   }
 
+  get baselineVramMb(): number | null {
+    return this.#baselineVramMb;
+  }
+
+  setPidFile(path: string | null): void {
+    this.#pidFile = path;
+  }
+
+  #writePidFile(pid: number): void {
+    if (!this.#pidFile) return;
+    try {
+      mkdirSync(dirname(this.#pidFile), { recursive: true });
+      writeFileSync(this.#pidFile, JSON.stringify({ pid, port: this.#port, started_at: new Date().toISOString() }), "utf8");
+    } catch {
+      /* best effort */
+    }
+  }
+
+  #removePidFile(): void {
+    if (!this.#pidFile) return;
+    try {
+      if (existsSync(this.#pidFile)) rmSync(this.#pidFile, { force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** On runner startup: kill any stale ComfyUI we previously spawned if its pid file still exists. */
+  cleanupStalePid(): void {
+    if (!this.#pidFile || !existsSync(this.#pidFile)) return;
+    try {
+      const raw = readFileSync(this.#pidFile, "utf8").trim();
+      let stalePid = 0;
+      if (raw.startsWith("{")) {
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) stalePid = parsed.pid;
+      } else {
+        const n = Number(raw);
+        if (Number.isInteger(n) && n > 0) stalePid = n;
+      }
+      if (stalePid > 0 && stalePid !== process.pid) {
+        let alive = false;
+        try {
+          process.kill(stalePid, 0);
+          alive = true;
+        } catch {
+          alive = false;
+        }
+        if (alive) this.#killProcess(stalePid);
+      }
+    } catch {
+      /* ignore corrupt pid file */
+    } finally {
+      this.#removePidFile();
+    }
+  }
+
+  /** Synchronous last-resort kill for `process.on("exit")` / crash hooks. */
+  killNow(): void {
+    this.#clearIdleTimer();
+    const handle = this.#proc;
+    this.#proc = null;
+    this.#baselineVramMb = null;
+    if (handle) {
+      this.#killProcess(handle.pid);
+    }
+    this.#removePidFile();
+  }
+
   #clearIdleTimer(): void {
     if (this.#idleTimer) {
       clearTimeout(this.#idleTimer);
@@ -196,13 +272,35 @@ export class ComfyManager {
     }
   }
 
+  async #freeModels(): Promise<void> {
+    try {
+      await Promise.race([
+        freshFetch(`${this.#baseUrl}/free`, {
+          method: "POST",
+          timeoutMs: 5000,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ unload_models: true, free_memory: true }),
+        }),
+        sleepAbortable(5000),
+      ]);
+    } catch {
+      /* ignore if already closed */
+    }
+  }
+
   async waitForGpu(signal?: AbortSignal, onWaiting?: (msg: string) => void): Promise<void> {
     const deadline = Date.now() + this.#guardMaxWaitMs;
     let notified = false;
     for (;;) {
       const ownPids = this.#proc ? new Set([this.#proc.pid]) : new Set<number>();
       const { stats, apps } = await this.#probeGpu();
-      const decision = evaluateGpuGuard({ stats, apps, ownPids, maxForeignVramMb: this.#maxForeignVramMb });
+      const decision = evaluateGpuGuard({
+        stats,
+        apps,
+        ownPids,
+        baselineVramMb: this.#baselineVramMb,
+        maxForeignVramMb: this.#maxForeignVramMb,
+      });
       if (decision.action === "run") return;
       if (Date.now() >= deadline) {
         throw new ToolDenied(`GPU masih digunakan selepas ${Math.round(this.#guardMaxWaitMs / 60_000)} minit (${decision.reason ?? "sibuk"}) — cuba lagi selepas selesai bermain.`);
@@ -217,17 +315,27 @@ export class ComfyManager {
 
   async ensureRunning(signal?: AbortSignal): Promise<void> {
     this.#clearIdleTimer();
-    if (this.#proc && (await this.#isAlive())) return;
+    if (this.#proc) {
+      if (await this.#isAlive()) return;
+      // Hung ComfyUI process: kill it cleanly before spawning a replacement so it is never orphaned.
+      await this.stop();
+    }
     if (this.#starting) return this.#starting;
 
     this.#starting = (async () => {
       const dir = this.#comfyDir ?? process.env.COMFYUI_DIR ?? DEFAULT_COMFY_DIR;
       const handle = this.#spawnProcess({ port: this.#port, comfyDir: dir });
       this.#proc = handle;
+      this.#baselineVramMb = null;
+      this.#writePidFile(handle.pid);
       let dead = false;
       void handle.exited.then(() => {
         dead = true;
-        if (this.#proc?.pid === handle.pid) this.#proc = null;
+        if (this.#proc?.pid === handle.pid) {
+          this.#proc = null;
+          this.#baselineVramMb = null;
+          this.#removePidFile();
+        }
       });
       const deadline = Date.now() + this.#startTimeoutMs;
       while (Date.now() < deadline) {
@@ -251,19 +359,44 @@ export class ComfyManager {
     this.#clearIdleTimer();
     const handle = this.#proc;
     this.#proc = null;
-    if (!handle) return;
-    try {
-      await freshFetch(`${this.#baseUrl}/free`, {
+    this.#baselineVramMb = null;
+    if (!handle) {
+      this.#removePidFile();
+      return;
+    }
+    await this.#freeModels();
+    this.#killProcess(handle.pid);
+    this.#removePidFile();
+    await Promise.race([handle.exited.catch(() => 0), sleepAbortable(5000).catch(() => {})]);
+  }
+
+  async #cancelPrompt(promptId: string): Promise<void> {
+    await Promise.allSettled([
+      freshFetch(`${this.#baseUrl}/interrupt`, { method: "POST", timeoutMs: 5000 }),
+      freshFetch(`${this.#baseUrl}/queue`, {
         method: "POST",
         timeoutMs: 5000,
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ unload_models: true, free_memory: true }),
-      });
-    } catch {
-      /* ignore if already closed */
+        body: JSON.stringify({ delete: [promptId] }),
+      }),
+    ]);
+    // Keep the GPU lock until ComfyUI reports the prompt stopped in /history (or cancelWaitMs elapses).
+    const stopDeadline = Date.now() + this.#cancelWaitMs;
+    while (Date.now() < stopDeadline) {
+      try {
+        const hRes = await freshFetch(`${this.#baseUrl}/history/${encodeURIComponent(promptId)}`, { timeoutMs: 3000 });
+        if (hRes.ok) {
+          const hist = (await hRes.json()) as Record<string, { status?: { status_str?: string; completed?: boolean }; outputs?: Record<string, unknown> }>;
+          const entry = hist[promptId];
+          if (entry && (entry.status?.completed || entry.status?.status_str === "error" || entry.status?.status_str === "success" || Object.keys(entry.outputs ?? {}).length > 0)) {
+            return;
+          }
+        }
+      } catch {
+        return;
+      }
+      await sleepAbortable(Math.min(250, Math.max(10, stopDeadline - Date.now()))).catch(() => {});
     }
-    this.#killProcess(handle.pid);
-    await Promise.race([handle.exited.catch(() => 0), sleepAbortable(5000).catch(() => {})]);
   }
 
   /** Run one filled workflow on ComfyUI and return the generated PNG bytes. */
@@ -273,6 +406,7 @@ export class ComfyManager {
   ): Promise<Uint8Array> {
     this.#busyCount++;
     this.#clearIdleTimer();
+    let activePromptId: string | null = null;
     try {
       await this.waitForGpu(opts.signal, opts.onWaiting);
       await this.ensureRunning(opts.signal);
@@ -287,6 +421,7 @@ export class ComfyManager {
       if (!postRes.ok) throw new Error(`ComfyUI /prompt failed (HTTP ${postRes.status})`);
       const { prompt_id } = (await postRes.json()) as { prompt_id?: string };
       if (!prompt_id) throw new Error("ComfyUI did not return prompt_id");
+      activePromptId = prompt_id;
 
       // Poll /history/<id> until outputs appear
       const deadline = Date.now() + 10 * 60_000;
@@ -310,6 +445,7 @@ export class ComfyManager {
         await sleepAbortable(500, opts.signal);
       }
       if (!imgInfo) throw new Error("ComfyUI timed out waiting for image output");
+      activePromptId = null;
 
       const qs = new URLSearchParams({
         filename: imgInfo.filename,
@@ -318,7 +454,19 @@ export class ComfyManager {
       });
       const viewRes = await freshFetch(`${this.#baseUrl}/view?${qs.toString()}`, { timeoutMs: 30_000 });
       if (!viewRes.ok) throw new Error(`ComfyUI /view failed (HTTP ${viewRes.status})`);
-      return new Uint8Array(await viewRes.arrayBuffer());
+      const bytes = new Uint8Array(await viewRes.arrayBuffer());
+
+      // Release ~9 GB model weights immediately after each generation and record idle baseline VRAM for WDDM guard.
+      await this.#freeModels();
+      const postProbe = await this.#probeGpu().catch(() => ({ stats: null, apps: [] }));
+      this.#baselineVramMb = postProbe.stats?.memoryUsedMb ?? null;
+
+      return bytes;
+    } catch (err) {
+      if (activePromptId && (opts.signal?.aborted || (err instanceof Error && err.message === "aborted"))) {
+        await this.#cancelPrompt(activePromptId);
+      }
+      throw err;
     } finally {
       this.#busyCount = Math.max(0, this.#busyCount - 1);
       this.#armIdleTimer();
@@ -331,6 +479,17 @@ export const comfyManager = new ComfyManager();
 /** Stop the singleton ComfyUI instance (called when the runner exits). */
 export async function stopComfy(): Promise<void> {
   await comfyManager.stop();
+}
+
+/** Synchronous last-resort ComfyUI kill for `process.on("exit")`. */
+export function killComfyNow(): void {
+  comfyManager.killNow();
+}
+
+/** Configure pid file in the runner's data dir and kill any stale ComfyUI left behind from a previous crash. */
+export function cleanupStaleComfy(dataDir: string): void {
+  comfyManager.setPidFile(join(dataDir, "comfyui.pid"));
+  comfyManager.cleanupStalePid();
 }
 
 function loadBaseWorkflow(): ComfyWorkflow {

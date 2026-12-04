@@ -3,6 +3,8 @@ import { onMounted, reactive, ref } from "vue";
 import { Archive, Film, GitBranch, Globe, LoaderCircle, Send, Volume2 } from "lucide-vue-next";
 import ConfirmButton from "../components/ConfirmButton.vue";
 import PageHeader from "../components/PageHeader.vue";
+import McpServersCard from "../components/McpServersCard.vue";
+import GoogleSettingsCard from "../components/GoogleSettingsCard.vue";
 import SettingsTabs from "../components/SettingsTabs.vue";
 import { api, type BackupInfo, type GiteaSettings, type TelegramSettings, type TtsSettings, type WebSearchProvider, type WebSearchSettings } from "../api/http.ts";
 import { fmtBytes, fmtDateTime } from "../format.ts";
@@ -612,6 +614,9 @@ const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
           <span v-else>Assistant access: off</span>
         </div>
       </section>
+
+      <McpServersCard />
+      <GoogleSettingsCard />
     </div>
   </div>
 </template>

@@ -12,6 +12,7 @@ export const DesignTemplateId = z.enum([
   "testimonial",
   "story_frame",
   "highlight_cover",
+  "video_card",
 ]);
 export type DesignTemplateId = z.infer<typeof DesignTemplateId>;
 
@@ -150,6 +151,9 @@ export interface DesignRenderOptions {
   photoDataUrls?: (string | null | undefined)[];
   /** Project display name — shown in the brand footer when Brand Kit has no handle and no logo. */
   projectName?: string | null;
+  /** Optional explicit pixel dimensions (used by video_card to match any video target resolution). */
+  width?: number;
+  height?: number;
 }
 
 export interface DesignRenderResult {
@@ -233,14 +237,14 @@ ${extraCss}
 }
 
 /** Always shows a brand footer: logo, handle, or projectName fallback (never disappears). */
-function brandFooter(brand: BrandKit, logo: string | null, projectName: string, light = false): string {
+function brandFooter(brand: BrandKit, logo: string | null, projectName: string, light = false, hideLabel = false): string {
   const fg = light ? "#FFFFFF" : brand.colors.text;
   const line = light ? "#FFFFFF2A" : `${brand.colors.primary}28`;
-  const label = (brand.handle || projectName || "MyOfis").trim();
+  const label = hideLabel ? "" : (brand.handle || projectName || "MyOfis").trim();
   return `<div class="z1" style="display:flex;align-items:center;justify-content:space-between;gap:20px;padding-top:26px;border-top:2px solid ${line};">
     <div style="display:flex;align-items:center;gap:14px;">
       ${logo ? `<img src="${logo}" alt="" style="height:52px;max-width:200px;object-fit:contain;" />` : `<span style="width:16px;height:16px;border-radius:9999px;background:${brand.colors.accent};display:inline-block;flex-shrink:0;"></span>`}
-      ${!logo ? `<span class="h" style="font-size:28px;font-weight:700;color:${fg};opacity:0.92;">${escapeHtml(label)}</span>` : ""}
+      ${!logo && label ? `<span class="h" style="font-size:28px;font-weight:700;color:${fg};opacity:0.92;">${escapeHtml(label)}</span>` : ""}
     </div>
     ${logo && label ? `<span style="font-size:28px;font-weight:600;opacity:0.86;color:${fg};">${escapeHtml(label)}</span>` : `<span style="width:72px;height:8px;border-radius:9999px;background:${brand.colors.accent};display:inline-block;"></span>`}
   </div>`;
@@ -259,7 +263,9 @@ export function renderDesignPages(
 ): DesignRenderResult {
   const brand = brandInput ? BrandKit.parse(brandInput) : DEFAULT_BRAND_KIT;
   const effectiveSize: DesignSizeId = template === "story_frame" || template === "highlight_cover" ? "story" : size;
-  const { width, height } = DESIGN_SIZES[effectiveSize];
+  const baseSize = DESIGN_SIZES[effectiveSize];
+  const width = opts.width && opts.width >= 320 ? Math.round(opts.width) : baseSize.width;
+  const height = opts.height && opts.height >= 320 ? Math.round(opts.height) : baseSize.height;
   const { r, border } = styleTokens(brand);
   const logo = safeDataUrl(opts.logoDataUrl);
   const photos = (opts.photoDataUrls ?? []).map((p) => safeDataUrl(p));
@@ -364,7 +370,7 @@ export function renderDesignPages(
           <div class="h" style="font-size:${qFit.fontSize}px;line-height:1.2;font-weight:700;color:${isDark ? "#FFFFFF" : c.text};word-break:break-word;">“${escapeHtml(quote)}”</div>
           ${author ? `<div style="display:flex;align-items:center;gap:18px;"><span style="width:44px;height:6px;border-radius:99px;background:${c.accent};display:inline-block;flex-shrink:0;"></span><span class="h" style="font-size:38px;font-weight:700;color:${isDark ? c.accent : c.primary};">${escapeHtml(author)}</span></div>` : ""}
         </div>
-        ${brandFooter(brand, logo, projectName, isDark)}
+        ${brandFooter(brand, logo, projectName, isDark, !logo && !!author && author.toLowerCase() === (brand.handle || projectName || "MyOfis").trim().toLowerCase())}
       </div>`,
       "",
       fontCss,
@@ -648,12 +654,40 @@ export function renderDesignPages(
     return { pages: [html], width, height, warnings };
   }
 
-  // testimonial
+  if (template === "video_card") {
+    const title = str("title", str("headline", projectName || brand.handle || "MyOfis"));
+    const subtitle = str("subtitle", brand.handle && brand.handle !== title ? brand.handle : "");
+    const eyebrow = str("eyebrow", "");
+    const minSide = Math.min(width, height);
+    const pad = Math.round(minSide * 0.08);
+    const logoSize = Math.round(minSide * 0.24);
+    const tFit = fitFontSize(title, Math.round(minSide * 0.1), 40, width - pad * 2, Math.round(height * 0.34), 1.12);
+    const sFit = fitFontSize(subtitle, Math.round(minSide * 0.048), 28, width - pad * 2, Math.round(height * 0.16), 1.28);
+    if (tFit.overflow) warnings.push("video_card title overflows");
+    const html = wrapDoc(
+      width,
+      height,
+      brand,
+      `<div class="canvas" style="padding:${pad}px;background:${darkCanvasBg};color:#FFFFFF;align-items:center;justify-content:center;text-align:center;gap:${Math.round(minSide * 0.038)}px;">
+        ${brandDecor(c, "dark", "rings")}
+        ${eyebrow ? `<span class="z1 h" style="padding:12px 30px;border-radius:999px;background:${c.accent};color:${accentInk};font-size:${Math.max(22, Math.round(minSide * 0.026))}px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;">${escapeHtml(eyebrow)}</span>` : ""}
+        ${logo ? `<div class="z1" style="padding:20px;border-radius:${r}px;background:#FFFFFF14;border:2px solid #FFFFFF26;display:flex;align-items:center;justify-content:center;"><img src="${logo}" alt="" style="max-width:${logoSize}px;max-height:${logoSize}px;object-fit:contain;" /></div>` : `<div class="z1" style="width:${Math.round(minSide * 0.12)}px;height:10px;border-radius:999px;background:${c.accent};"></div>`}
+        <h1 class="z1 h" style="font-size:${tFit.fontSize}px;line-height:1.12;font-weight:700;max-width:92%;word-break:break-word;">${escapeHtml(title)}</h1>
+        ${subtitle ? `<p class="z1" style="font-size:${sFit.fontSize}px;line-height:1.28;opacity:0.9;max-width:86%;word-break:break-word;">${escapeHtml(subtitle)}</p>` : ""}
+        <div class="z1" style="width:${Math.round(minSide * 0.16)}px;height:8px;border-radius:999px;background:${c.accent};margin-top:8px;"></div>
+      </div>`,
+      "",
+      fontCss,
+    );
+    return { pages: [html], width, height, warnings };
+  }
+
+  // testimonial (043 leftover fix: centre quote vertically and allow larger font for short reviews)
   const body = str("body", str("quote", ""));
   const author = str("author", str("name", "Pelanggan"));
   const role = str("role", "");
   const rating = Math.max(1, Math.min(5, Number(fields.rating ?? 5) || 5));
-  const bFit = fitFontSize(body, 82, 36, width - 220, height - 560, 1.24);
+  const bFit = fitFontSize(body, 96, 38, width - 220, height - 560, 1.22);
   if (bFit.overflow) warnings.push("testimonial body overflows");
   const stars = Array.from({ length: rating }, () => iconSvg("star", 56, c.accent, 2)).join("");
   const html = wrapDoc(
@@ -667,7 +701,9 @@ export function renderDesignPages(
           <div style="display:flex;gap:12px;">${stars}</div>
           <span class="h" style="font-size:26px;font-weight:700;letter-spacing:0.06em;color:${c.primary};">ULASAN</span>
         </div>
-        <p class="h" style="font-size:${bFit.fontSize}px;line-height:1.24;font-weight:600;color:${c.text};word-break:break-word;">“${escapeHtml(body)}”</p>
+        <div style="flex:1;display:flex;align-items:center;padding:12px 0;">
+          <p class="h" style="font-size:${bFit.fontSize}px;line-height:1.22;font-weight:600;color:${c.text};word-break:break-word;">“${escapeHtml(body)}”</p>
+        </div>
         <div style="display:flex;align-items:center;gap:24px;padding-top:24px;border-top:2px solid ${c.primary}22;">
           <div class="h" style="width:84px;height:84px;border-radius:999px;background:${c.primary};color:${primaryInk};display:flex;align-items:center;justify-content:center;font-size:38px;font-weight:700;flex-shrink:0;">${escapeHtml(author.slice(0, 1).toUpperCase())}</div>
           <div>

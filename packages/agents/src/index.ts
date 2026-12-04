@@ -23,6 +23,7 @@ import {
   socialManagerAgent,
   socialManagerSchedule,
 } from "./socialManager.ts";
+import { SETIAUSAHA_PROMPT, setiausahaAgent, setiausahaSchedule } from "./setiausaha.ts";
 
 export { echoAgent, ECHO_SYSTEM_PROMPT } from "./echo.ts";
 export { pakGuardAgent, PAK_GUARD_PROMPT } from "./pakGuard.ts";
@@ -48,6 +49,7 @@ export {
   SOCIAL_MANAGER_PROMPT,
   SOCIAL_CAPTIONS_MULTI_SKILL,
 } from "./socialManager.ts";
+export { setiausahaAgent, setiausahaSchedule, SETIAUSAHA_PROMPT } from "./setiausaha.ts";
 
 export interface BuiltinAgent {
   agent: AgentInput;
@@ -114,4 +116,5 @@ export const BUILTIN_AGENTS: BuiltinAgent[] = [
   { agent: cikguTechAgent, needsLlm: true },
   { agent: notulisAgent, needsLlm: true },
   { agent: socialManagerAgent, needsLlm: true, schedules: (id) => [socialManagerSchedule(id)] },
+  { agent: setiausahaAgent("mock", "mock-default"), needsLlm: true, schedules: (id) => [setiausahaSchedule(id)] },
 ];

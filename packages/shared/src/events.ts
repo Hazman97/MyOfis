@@ -84,6 +84,8 @@ export const EVENT_BODIES = [
   /** An agent proposed a new or changed skill (SKILL.md); it waits for the owner. */
   body("skill.proposed", { proposal_id: z.string(), name: z.string(), action: z.enum(["create", "patch", "delete"]) }),
   body("skill.decided", { proposal_id: z.string(), name: z.string(), status: z.enum(["approved", "rejected"]) }),
+  /** Task 054: a webhook, RSS, or email trigger created a job. */
+  body("trigger.fired", { trigger_id: z.string(), kind: z.enum(["webhook", "rss", "email"]), job_id: z.string() }),
 ] as const;
 
 export const EventBody = z.discriminatedUnion("type", EVENT_BODIES);

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { Calendar, Download, GripVertical, Images, LoaderCircle, Palette, Sparkles } from "lucide-vue-next";
+import { Calendar, Clock, Download, GripVertical, Images, LoaderCircle, Palette, Sparkles } from "lucide-vue-next";
 import {
   DEFAULT_BRAND_KIT,
   DESIGN_ICONS,
@@ -11,7 +11,7 @@ import {
   type Project,
 } from "@agent-office/shared";
 import PageHeader from "../components/PageHeader.vue";
-import { api } from "../api/http.ts";
+import { api, type SocialTarget } from "../api/http.ts";
 import { fmtDateTime } from "../format.ts";
 
 const projects = ref<Project[]>([]);
@@ -23,6 +23,52 @@ const error = ref("");
 const swapping = ref(false);
 const dragId = ref<string | null>(null);
 const dragOverId = ref<string | null>(null);
+
+// Queue ghost slots per account (Task 048)
+const queueAccounts = ref<
+  { target: SocialTarget; next: string[]; taken: string[]; paused: boolean; hasSlots: boolean; compacting: boolean; msg: string }[]
+>([]);
+
+async function loadQueues() {
+  try {
+    const sa = await api.socialAccounts();
+    const list = sa.targets ?? sa.tiktok ?? [];
+    const loaded = await Promise.all(
+      list.map(async (target) => {
+        const q = await api.getQueue(target.id).catch(() => null);
+        return {
+          target,
+          next: q?.next ?? [],
+          taken: q?.taken ?? [],
+          paused: q?.queue.paused ?? false,
+          hasSlots: (q?.queue.slots.length ?? 0) > 0,
+          compacting: false,
+          msg: "",
+        };
+      }),
+    );
+    queueAccounts.value = loaded.filter((x) => x.hasSlots);
+  } catch {
+    queueAccounts.value = [];
+  }
+}
+
+async function compactQueue(item: (typeof queueAccounts.value)[number]) {
+  item.compacting = true;
+  item.msg = "";
+  try {
+    const res = await api.compactQueue(item.target.id);
+    const q = await api.getQueue(item.target.id);
+    item.next = q.next;
+    item.taken = q.taken;
+    item.msg = res.moved > 0 ? `${res.moved} draf dirapatkan` : "Sudah rapat";
+    await loadProject();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    item.compacting = false;
+  }
+}
 
 const selectedProject = computed(() => projects.value.find((p) => p.id === selectedId.value) ?? null);
 
@@ -104,7 +150,7 @@ async function loadProject() {
 
 onMounted(async () => {
   try {
-    const res = await api.projects();
+    const [res] = await Promise.all([api.projects(), loadQueues()]);
     projects.value = res.projects;
     if (res.projects.length) {
       selectedId.value = res.projects[0]!.id;
@@ -345,6 +391,48 @@ function badgeOf(d: ContentDraft): { text: string; cls: string } {
         </div>
       </div>
 
+      <!-- Queue Ghost Slots per account (Task 048) -->
+      <section v-if="queueAccounts.length" class="card p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold text-fg flex items-center gap-1.5">
+            <Clock :size="15" class="text-accent" /> Slot Queue Akan Datang
+          </h2>
+          <RouterLink to="/settings/social" class="text-xs font-medium text-accent hover:underline">Ubah waktu post →</RouterLink>
+        </div>
+
+        <div class="space-y-4 divide-y divide-line">
+          <div v-for="qa in queueAccounts" :key="qa.target.id" class="pt-4 first:pt-0 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="chip chip-sm text-[11px] font-semibold capitalize">{{ qa.target.platform }}</span>
+                <span class="text-xs font-semibold text-fg">{{ qa.target.label }}</span>
+                <span v-if="qa.target.username" class="text-xs text-muted">@{{ qa.target.username }}</span>
+                <span v-if="qa.paused" class="chip chip-sm bg-signal-soft text-signal text-[10px]">Dijeda</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span v-if="qa.msg" class="text-[11px] font-medium text-accent">{{ qa.msg }}</span>
+                <button type="button" class="btn btn-sm min-h-8 text-xs" :disabled="qa.compacting" @click="compactQueue(qa)">
+                  <LoaderCircle v-if="qa.compacting" :size="12" class="motion-safe:animate-spin" />
+                  Rapatkan queue
+                </button>
+              </div>
+            </div>
+
+            <div class="grid gap-2 grid-cols-2 sm:grid-cols-3 md:grid-cols-5">
+              <div
+                v-for="slot in qa.next.slice(0, 5)"
+                :key="slot"
+                class="rounded-xl border-2 border-dashed border-line bg-surface-2/20 p-2.5 space-y-1"
+              >
+                <div class="text-[10px] font-semibold uppercase tracking-wide text-muted">Slot kosong</div>
+                <div class="font-mono text-xs text-fg">{{ fmtDateTime(slot) }}</div>
+                <RouterLink to="/post" class="inline-block text-[11px] font-medium text-accent hover:underline">+ Isi video</RouterLink>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Story this week lane -->
       <section class="card p-4 space-y-3">
         <div class="flex items-center justify-between">
@@ -359,7 +447,7 @@ function badgeOf(d: ContentDraft): { text: string; cls: string } {
             <div v-if="day.items.length" class="space-y-1.5">
               <div v-for="s in day.items" :key="s.id" class="rounded-lg border border-line bg-surface p-1.5 text-[11px]">
                 <div class="font-medium text-fg truncate">{{ s.title }}</div>
-                <div class="text-[10px] text-muted font-mono">{{ s.publish_at ? fmtDateTime(s.publish_at) : s.status }}</div>
+                <div class="text-[10px] text-muted font-mono">{{ s.publish_at ? fmtDateTime(s.publish_at) : s.meta?.proposed_publish_at ? `Cadangan ${fmtDateTime(s.meta.proposed_publish_at)}` : s.status }}</div>
               </div>
             </div>
             <div v-else class="text-[10px] text-faint">—</div>

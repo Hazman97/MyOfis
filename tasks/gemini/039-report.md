@@ -98,3 +98,52 @@ Ran 434 tests across 79 files. [360.09s]
 
 ## What I did NOT do or could not check, and why
 - None (all unit, tool, hub, isolation, real 75 s + 720×1280 runs, screenshots, typecheck, full test suite, and web build ran and passed).
+
+
+## Fixes after review (2026-12-03)
+
+1. **Public storage cap accounts for output size** (`apps/hub/src/publicHd.ts`):
+   - At admission (`offset === 0`), reserves `opts.total * (1 + targets.length)` against `storage_cap_gb`.
+   - Re-checks `this.storageBytes() > capBytes` before every target and before every Story part; over the cap fails the job with `"Server penuh, cuba lagi nanti"` and deletes any partial outputs written so far.
+2. **`max_files` enforces real output file count** (`apps/hub/src/publicHd.ts`):
+   - Decision: **enforce real file count** (kept setting name `max_files`). After probing duration in `#processOne`, computes `ceil(duration / 60)` for `story` plus 1 per other target; refuses before encoding when real file count exceeds `max_files`.
+3. **Missing tests added** (`apps/hub/test/public-hd.test.ts`, `packages/tools/test/video.test.ts`):
+   - Owner `POST /api/videos/:id/hd { placements }` → verifies jobs' `covers`.
+   - Owner & public `tiktok` + `vertical` deduplication.
+   - `Studio.videoHdList()` ascending ordering of Story parts (`story_1`, `story_2`) even with identical timestamps.
+   - `video_hd` tool on a real 65 s lavfi clip → 2 output files with `part: 1, parts: 2` and `part: 2, parts: 2`.
+4. **All 6 minor fixes**:
+   - Deduplicated `tiktok` + `vertical` into a single `vertical` job on both public (`apps/hub/src/http.ts`) and owner (`apps/hub/src/studio.ts`) routes.
+   - Public "Semua platform" button (`apps/hub/src/publicHdPage.ts`) now selects up to `max_files`, states explicitly which placement(s) were omitted due to the limit, and clears back to `tiktok` on the second click.
+   - Public encodes use cross-platform `os.constants.priority.PRIORITY_LOW` via `spawnLogged(..., true)`.
+   - Persisted `covers` JSON on the `public_hd_jobs` table (survives restarts; cleared on failure) and removed the in-memory `#jobCovers` Map.
+   - `detectStoryCutPoints` (`packages/tools/src/video.ts`) now checks silence midpoints first and then scene changes (`select='gt(scene,0.32)'`).
+   - `buildHdArgs` (`packages/tools/src/video.ts`) applies `Math.min(preset.max_mbps, HD_TARGETS[target].max_mbps)` as the real `-maxrate` cap.
+
+### Targeted Test Output (raw)
+```text
+$ $env:BUN_RUNTIME_TRANSPILER_CACHE_PATH="0"; bun test apps/hub/test/public-hd.test.ts -t "039 review fixes"
+bun test v1.3.13 (bf2e2cec)
+
+apps\hub\test\public-hd.test.ts:
+(pass) Task 038: Public Video HD (/video-hd/public) > 039 review fixes: owner placements->covers, tiktok+vertical dedupe, Studio story part ordering, and public max_files real story count [1265.00ms]
+
+ 1 pass
+ 6 filtered out
+ 0 fail
+ 12 expect() calls
+Ran 1 test across 1 file. [2.22s]
+```
+```text
+$ $env:BUN_RUNTIME_TRANSPILER_CACHE_PATH="0"; bun test packages/tools/test/video.test.ts -t "039 review fix"
+bun test v1.3.13 (bf2e2cec)
+
+packages\tools\test\video.test.ts:
+(pass) Task 039: buildHdArgs for vertical, story, feed_4x5, square > 039 review fix #3: video_hd story on a 65 s lavfi clip outputs 2 files with part/parts [11406.00ms]
+
+ 1 pass
+ 30 filtered out
+ 0 fail
+ 5 expect() calls
+Ran 1 test across 1 file. [11.75s]
+```

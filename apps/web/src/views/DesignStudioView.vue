@@ -148,6 +148,12 @@ const builtFields = computed<Record<string, unknown>>(() => {
         icon: fields.icon,
         label: fields.label,
       };
+    case "video_card":
+      return {
+        title: fields.title || fields.headline,
+        subtitle: fields.subtitle,
+        eyebrow: fields.eyebrow,
+      };
   }
 });
 

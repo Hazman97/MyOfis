@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, openSync, closeSync, readSync, writeSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
-import { setPriority } from "node:os";
+import { constants as osConstants, setPriority } from "node:os";
 import { basename, join } from "node:path";
 import {
   STORY_MAX_SECONDS,
@@ -130,7 +130,7 @@ async function spawnLogged(cmd: string[], cwd: string, lowerPriority = false): P
   const proc = Bun.spawn({ cmd, cwd, stdout: "pipe", stderr: "pipe" });
   if (lowerPriority && proc.pid) {
     try {
-      setPriority(proc.pid, 19);
+      setPriority(proc.pid, osConstants.priority.PRIORITY_LOW);
     } catch {
       // ignore if OS/container disallows priority change
     }
@@ -157,8 +157,6 @@ export class PublicHd {
   readonly #now: () => number;
   /** Uploads in progress: one per visitor, sent in order; their full sizes count toward the storage cap. */
   readonly #authorizedParts = new Map<string, { ipHash: string; at: number; total: number; received: number }>();
-  /** Covers map per queued job (placement chips that each target file serves). */
-  readonly #jobCovers = new Map<string, Partial<Record<HdTarget, SocialPlacement[]>>>();
   #running: Promise<void> | null = null;
   #nvencOk: boolean | null = null;
 
@@ -186,6 +184,7 @@ export class PublicHd {
         status TEXT NOT NULL,
         error TEXT,
         results TEXT NOT NULL DEFAULT '[]',
+        covers TEXT,
         created_at INTEGER NOT NULL,
         done_at INTEGER
       );
@@ -208,6 +207,11 @@ export class PublicHd {
         value TEXT NOT NULL
       );
     `);
+    try {
+      this.db.exec(`ALTER TABLE public_hd_jobs ADD COLUMN covers TEXT`);
+    } catch {
+      // column already exists
+    }
 
     // Any job left "processing" on crash is marked failed so it doesn't stall the queue
     this.db.run(`UPDATE public_hd_jobs SET status = 'failed', error = 'Terhenti semasa pelayan dimulakan semula', done_at = ? WHERE status = 'processing'`, [this.#now()]);
@@ -324,9 +328,10 @@ export class PublicHd {
       }
 
       const capBytes = settings.storage_cap_gb * 1024 ** 3;
-      // files on disk plus the full size of every upload still arriving
+      // files on disk plus incoming uploads AND conservative output estimate (input × target count; 039 review #1)
       const usedBytes = this.storageBytes() + pending.reduce((s, [, p]) => s + Math.max(0, p.total - p.received), 0);
-      if (usedBytes + opts.total > capBytes) {
+      const estRequired = opts.total * (1 + Math.max(1, opts.targets.length));
+      if (usedBytes + estRequired > capBytes) {
         this.#logAccess(ipHash, opts.total, "refused_storage");
         if (!this.#getMeta("storage_alert_sent_at")) {
           this.#setMeta("storage_alert_sent_at", String(now));
@@ -394,10 +399,9 @@ export class PublicHd {
     renameSync(partPath, inputPath);
 
     this.db.run(
-      `INSERT INTO public_hd_jobs (id, ip_hash, name, size, targets, mode, status, results, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', '[]', ?)`,
-      [id, ipHash, safeName, opts.total, JSON.stringify(opts.targets), opts.mode, now],
+      `INSERT INTO public_hd_jobs (id, ip_hash, name, size, targets, mode, status, results, covers, created_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', '[]', ?, ?)`,
+      [id, ipHash, safeName, opts.total, JSON.stringify(opts.targets), opts.mode, opts.coversByTarget ? JSON.stringify(opts.coversByTarget) : null, now],
     );
-    if (opts.coversByTarget) this.#jobCovers.set(id, opts.coversByTarget);
     this.#logAccess(ipHash, opts.total, "queued", safeName);
     this.#pump();
     return { part: false, id };
@@ -526,6 +530,16 @@ export class PublicHd {
         throw new Error(`Video terlalu panjang (${Math.round(before.duration / 60)} minit; had ${settings.max_minutes} minit)`);
       }
 
+      // 039 review #2: enforce real file count (Story > 60s splits into ceil(duration/60) files)
+      const realFiles = job.targets.reduce(
+        (sum, t) => sum + (t === "story" && before.duration > STORY_MAX_SECONDS ? Math.ceil(before.duration / STORY_MAX_SECONDS) : 1),
+        0,
+      );
+      if (realFiles > settings.max_files) {
+        this.#logAccess(job.ip_hash, job.size, "refused_max_files", `${realFiles} > ${settings.max_files}`);
+        throw new Error(`Terlalu banyak fail output (${realFiles} fail; had maksimum ${settings.max_files} fail setiap muat naik)`);
+      }
+
       if (this.#nvencOk === null) {
         const encCheck = await spawnLogged([ffmpeg, "-hide_banner", "-encoders"], this.dir, false);
         this.#nvencOk = encCheck.stdout.includes("h264_nvenc");
@@ -539,18 +553,31 @@ export class PublicHd {
         return [...args.slice(0, idx), "-f", inputKind, ...args.slice(idx)];
       };
 
-      const coversByTarget = this.#jobCovers.get(id);
+      const capBytes = settings.storage_cap_gb * 1024 ** 3;
+      const assertStorageCap = () => {
+        if (this.storageBytes() > capBytes) {
+          throw new Error("Server penuh, cuba lagi nanti");
+        }
+      };
+
+      const coversRow = this.db.query<{ covers: string | null }, [string]>(`SELECT covers FROM public_hd_jobs WHERE id = ?`).get(id);
+      const coversByTarget = coversRow?.covers ? (JSON.parse(coversRow.covers) as Partial<Record<HdTarget, SocialPlacement[]>>) : undefined;
       const results: PublicHdTargetResult[] = [];
+      const writtenFiles: string[] = [];
+      try {
       for (const target of job.targets) {
+        assertStorageCap();
         const covers = coversByTarget?.[target];
         if (target === "story" && before.duration > STORY_MAX_SECONDS) {
-          const cuts = before.has_audio ? await detectStoryCutPoints(ffmpeg, inputPath, this.dir, new AbortController().signal, before.duration, inputKind) : [];
+          const cuts = await detectStoryCutPoints(ffmpeg, inputPath, this.dir, new AbortController().signal, before.duration, inputKind);
           const segs = storyParts(before.duration, cuts);
           for (let idx = 0; idx < segs.length; idx++) {
+            assertStorageCap();
             const seg = segs[idx]!;
             const part = idx + 1;
             const outName = `${id}${HD_SUFFIX.story}_${part}.mp4`;
             const outPath = join(this.outDir, outName);
+            writtenFiles.push(outPath);
 
             let encoder: Encoder = this.#nvencOk ? "nvenc" : "x264";
             let built = buildHdArgs(inputPath, outPath, before, "story", job.mode, encoder, seg);
@@ -588,6 +615,7 @@ export class PublicHd {
 
         const outName = `${id}${HD_SUFFIX[target]}.mp4`;
         const outPath = join(this.outDir, outName);
+        writtenFiles.push(outPath);
 
         let encoder: Encoder = this.#nvencOk ? "nvenc" : "x264";
         let built = buildHdArgs(inputPath, outPath, before, target, job.mode, encoder);
@@ -619,7 +647,10 @@ export class PublicHd {
           warnings: built.plan.warnings,
         });
       }
-      this.#jobCovers.delete(id);
+      } catch (innerErr) {
+        for (const f of writtenFiles) rmSync(f, { force: true });
+        throw innerErr;
+      }
 
       const doneAt = this.#now();
       this.db.run(`UPDATE public_hd_jobs SET status = 'done', results = ?, done_at = ? WHERE id = ?`, [JSON.stringify(results), doneAt, id]);
@@ -627,7 +658,7 @@ export class PublicHd {
       this.#logAccess(job.ip_hash, outBytes, "done", `${results.length} target(s)`);
     } catch (err) {
       const msg = (err as Error).message || "Pemprosesan gagal";
-      this.db.run(`UPDATE public_hd_jobs SET status = 'failed', error = ?, done_at = ? WHERE id = ?`, [msg.slice(0, 400), this.#now(), id]);
+      this.db.run(`UPDATE public_hd_jobs SET status = 'failed', error = ?, covers = NULL, done_at = ? WHERE id = ?`, [msg.slice(0, 400), this.#now(), id]);
       this.#logAccess(job.ip_hash, job.size, "failed", msg.slice(0, 200));
     } finally {
       // Always delete the incoming upload immediately on completion or failure
@@ -652,7 +683,6 @@ export class PublicHd {
       for (const r of JSON.parse(row.results || "[]") as PublicHdTargetResult[]) {
         if (r.file && basename(r.file) === r.file) rmSync(join(this.outDir, r.file), { force: true });
       }
-      this.#jobCovers.delete(row.id);
       rmSync(join(this.incomingDir, `${row.id}.input`), { force: true });
       this.db.run(`DELETE FROM public_hd_jobs WHERE id = ?`, [row.id]);
     }

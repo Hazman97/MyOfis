@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, contentDrafts, jobs, projects, runners, runs, uploads } from "../src/db/schema.ts";
@@ -178,5 +178,107 @@ describe("Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images sc
     expect(list.length).toBe(1);
     expect(list[0]!.meta?.images).toEqual([img1, img2]);
     expect(list[0]!.meta?.cover_upload_id).toBeNull();
+  });
+
+  test("040 review fixes #1, #2, #3: approve room-checks meta.images/cover, runner serves brand.logo_upload_id, brief validates logo, images reject attach=1 & >20MB", async () => {
+    const { dir, srv } = setup();
+    const db = srv.hub.db;
+    const pOwner = newId("prj");
+    const pRoomB = newId("prj");
+    const agt = newId("agt");
+    const runnerId = newId("runr");
+    const runnerTok = "runner-040-fix-tok";
+    db.insert(projects).values({ id: pOwner, workspace_id: "owner", slug: "own-p", name: "Own Proj" }).run();
+    db.insert(projects).values({ id: pRoomB, workspace_id: "ws_room_b", slug: "b-p", name: "Room B Proj" }).run();
+    db.insert(agents).values({ id: agt, workspace_id: "owner", slug: "des-fix", name: "Des", role: "Design", system_prompt: "t", tools: ["design_render", "save_draft"], provider: "mock", model: "mock" }).run();
+    db.insert(runners).values({ id: runnerId, name: "r-fix", token_hash: hashToken(runnerTok) }).run();
+
+    const filesDir = join(dir, "files");
+    mkdirSync(filesDir, { recursive: true });
+    const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
+    const ownImg = newId("upl");
+    const otherRoomImg = newId("upl");
+    const ownLogo = newId("upl");
+    const ownVid = newId("upl");
+    writeFileSync(join(filesDir, `${ownImg}.png`), pngBytes);
+    writeFileSync(join(filesDir, `${otherRoomImg}.png`), pngBytes);
+    writeFileSync(join(filesDir, `${ownLogo}.png`), pngBytes);
+    writeFileSync(join(filesDir, `${ownVid}.mp4`), new Uint8Array(16));
+    db.insert(uploads).values({ id: ownImg, workspace_id: "owner", name: "own.png", content_type: "image/png", size: pngBytes.length, path: `${ownImg}.png` }).run();
+    db.insert(uploads).values({ id: otherRoomImg, workspace_id: "ws_room_b", name: "secret.png", content_type: "image/png", size: pngBytes.length, path: `${otherRoomImg}.png` }).run();
+    db.insert(uploads).values({ id: ownLogo, workspace_id: "owner", name: "logo.png", content_type: "image/png", size: pngBytes.length, path: `${ownLogo}.png` }).run();
+    db.insert(uploads).values({ id: ownVid, workspace_id: "owner", name: "clip.mp4", content_type: "video/mp4", size: 16, path: `${ownVid}.mp4` }).run();
+
+    // Fix #1: decideDraft refuses cross-room cover_upload_id and meta.images (400), allows same-room meta.images
+    const d1 = newId("drf");
+    db.insert(contentDrafts).values({ id: d1, workspace_id: "owner", project_id: pOwner, agent_id: agt, platform: "instagram", kind: "caption", title: "T", body: "B", original_body: "B", status: "draft", meta: { post_type: "social", excerpt: "", tags: [], event_date: "", event_time: "", location: "", video_url: "", cover_upload_id: null, video_upload_id: null, social_account: null, images: [] } }).run();
+    const badImg = await fetch(`${srv.url}/api/drafts/${d1}/decide`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve", meta: { images: [otherRoomImg] } }),
+    });
+    expect(badImg.status).toBe(400);
+    const badCover = await fetch(`${srv.url}/api/drafts/${d1}/decide`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve", meta: { cover_upload_id: otherRoomImg } }),
+    });
+    expect(badCover.status).toBe(400);
+    const okApprove = await fetch(`${srv.url}/api/drafts/${d1}/decide`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve", meta: { images: [ownImg] } }),
+    });
+    expect(okApprove.status).toBe(200);
+    expect(srv.hub.content.draft(d1)?.meta?.images).toEqual([ownImg]);
+
+    // Fix #2: brief PUT validates logo_upload_id (cross-room or non-image -> 400; same-room image -> 200)
+    const badLogoRoom = await fetch(`${srv.url}/api/projects/${pOwner}/brief`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ project: "Own Proj", brand: { logo_upload_id: otherRoomImg } }),
+    });
+    expect(badLogoRoom.status).toBe(400);
+    const badLogoVid = await fetch(`${srv.url}/api/projects/${pOwner}/brief`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ project: "Own Proj", brand: { logo_upload_id: ownVid } }),
+    });
+    expect(badLogoVid.status).toBe(400);
+    const okLogo = await fetch(`${srv.url}/api/projects/${pOwner}/brief`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ project: "Own Proj", brand: { logo_upload_id: ownLogo } }),
+    });
+    expect(okLogo.status).toBe(200);
+
+    // Runner upload route serves brand.logo_upload_id of a project in the job's room (and 404s other room's upload)
+    const j1 = newId("job");
+    const r1 = newId("run");
+    db.insert(jobs).values({ id: j1, workspace_id: "owner", project_id: pOwner, agent_id: agt, type: "chat", trigger: "manual", title: "logo-job", status: "running", input: {} }).run();
+    db.insert(runs).values({ id: r1, job_id: j1, agent_id: agt, runner_id: runnerId, status: "running" }).run();
+    const logoRes = await fetch(`${srv.url}/api/runner/uploads/${ownLogo}?run_id=${r1}`, {
+      headers: { authorization: `Bearer ${runnerTok}` },
+    });
+    expect(logoRes.status).toBe(200);
+    expect(logoRes.headers.get("content-type")).toContain("image/png");
+    const foreignRes = await fetch(`${srv.url}/api/runner/uploads/${otherRoomImg}?run_id=${r1}`, {
+      headers: { authorization: `Bearer ${runnerTok}` },
+    });
+    expect(foreignRes.status).toBe(404);
+
+    // Fix #3: image parts reject ?attach=1 and > 20 MB total
+    const attachImg = await fetch(`${srv.url}/api/runner/uploads/parts/imgattach12345678?run_id=${r1}&name=a.png&total=${pngBytes.length}&offset=0&attach=1`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${runnerTok}`, "content-type": "image/png" },
+      body: pngBytes,
+    });
+    expect(attachImg.status).toBe(400);
+    const bigImg = await fetch(`${srv.url}/api/runner/uploads/parts/imgbig12345678901?run_id=${r1}&name=big.png&total=${21 * 1024 * 1024}&offset=0`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${runnerTok}`, "content-type": "image/png" },
+      body: pngBytes,
+    });
+    expect(bigImg.status).toBe(400);
   });
 });

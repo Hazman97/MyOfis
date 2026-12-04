@@ -67,6 +67,47 @@ const transcribeJobId = ref<string | null>(null);
 const transcribing = ref(false);
 const askEditorOpen = ref(false);
 const playerCurrentTime = ref(0);
+const shortsCount = ref(5);
+const shortsReframe = ref<"auto" | "center" | "blur">("auto");
+const shortsBusy = ref(false);
+const shortsJobId = ref<string | null>(null);
+const totalVideoSec = computed(() => Math.max(firstVideoTranscript.value?.duration ?? 0, Object.values(durations)[0] ?? 0));
+
+async function runFindHighlights() {
+  if (!info.value) return;
+  shortsBusy.value = true;
+  error.value = "";
+  try {
+    const { job } = await api.findHighlights(info.value.upload.id, { count: shortsCount.value });
+    shortsJobId.value = job.id;
+    msg.value = `Sedang mencari ${shortsCount.value} sorotan terbaik (kerja ${job.id})…`;
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    shortsBusy.value = false;
+  }
+}
+
+async function runMakeShorts(ids: "top" | string[] = "top") {
+  if (!info.value) return;
+  shortsBusy.value = true;
+  error.value = "";
+  try {
+    const { job } = await api.makeShorts(info.value.upload.id, {
+      highlights: ids,
+      count: shortsCount.value,
+      reframe: shortsReframe.value,
+      subtitles: true,
+      hook_caption: true,
+    });
+    shortsJobId.value = job.id;
+    msg.value = `Sedang menjana shorts (${shortsReframe.value}) — draf akan muncul di Drafts sebagai satu set.`;
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    shortsBusy.value = false;
+  }
+}
 
 /** The plan being edited (a copy of the video's plan). */
 const plan = reactive<EditPlan & { transition: TransitionSpec }>(EditPlan.parse({ clips: [{ video: 1 }] }) as EditPlan & { transition: TransitionSpec });
@@ -527,6 +568,58 @@ async function useOwnEdit(e: Event) {
         />
 
         <!-- Live AI edit in OpenChatCut (Studio Pro agent drives the OpenChatCut app on this PC) -->
+        <!-- Task 053: Jadikan shorts (videos >= 60s or with saved highlights) -->
+        <div v-if="totalVideoSec >= 60 || info.highlights?.items?.length" class="card p-3.5 space-y-3 border-accent/30 bg-accent/5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="sign flex items-center gap-1.5 font-semibold text-xs">
+              <Sparkles :size="14" class="text-accent" />
+              Jadikan shorts (9:16 + auto reframe)
+            </span>
+            <RouterLink v-if="shortsJobId" :to="`/jobs/${shortsJobId}`" class="text-xs font-medium text-accent hover:underline">
+              Lihat kerja →
+            </RouterLink>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <label class="flex items-center gap-1.5 text-muted">
+              Bilangan:
+              <input v-model.number="shortsCount" type="number" min="1" max="10" class="input h-8 w-14 text-center text-xs bg-surface" />
+            </label>
+            <label class="flex items-center gap-1.5 text-muted">
+              Reframe:
+              <select v-model="shortsReframe" class="input h-8 w-auto text-xs bg-surface">
+                <option value="auto">Auto (ikut muka)</option>
+                <option value="center">Tengah (crop)</option>
+                <option value="blur">Kabur (blur)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-sm min-h-8 text-xs" :disabled="shortsBusy" @click="runFindHighlights">
+              Cari sorotan
+            </button>
+            <button type="button" class="btn btn-sm btn-primary min-h-8 text-xs" :disabled="shortsBusy" @click="runMakeShorts('top')">
+              <LoaderCircle v-if="shortsBusy" :size="13" class="animate-spin" />
+              Jadikan shorts
+            </button>
+          </div>
+          <ul v-if="info.highlights?.items?.length" class="space-y-1.5 pt-1">
+            <li
+              v-for="hl in info.highlights.items"
+              :key="hl.id"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span class="chip chip-sm bg-accent-soft text-accent font-mono font-bold text-[10px]">{{ hl.score }}/100</span>
+                  <span class="font-semibold text-fg truncate">{{ hl.title }}</span>
+                </div>
+                <div class="text-[11px] text-muted font-mono">{{ hl.start }}s – {{ hl.end }}s · {{ hl.hook_text || hl.reason }}</div>
+              </div>
+              <button type="button" class="btn btn-sm min-h-8 text-xs" :disabled="shortsBusy" @click="runMakeShorts([hl.id])">
+                Render short
+              </button>
+            </li>
+          </ul>
+        </div>
+
         <div v-if="studioPro" class="card p-3.5 space-y-2.5 border-accent/30 bg-accent/5">
           <span class="sign flex items-center gap-1.5 font-semibold text-xs">
             <Clapperboard :size="14" class="text-accent" />

@@ -7,11 +7,13 @@ import {
   EditSuggestionsInput,
   HD_TARGETS,
   RenderInfo,
+  StoredHighlights,
   Transcript,
   VIDEO_PRESETS,
   VideoShotIndex,
   WebPost,
   checkTikTokOriginalFit,
+  dayKey,
   type ClipCandidate,
   type ContentDraft,
   type EditSuggestions,
@@ -26,7 +28,7 @@ import { z } from "zod";
 import type { Hub } from "./core.ts";
 import { contentDrafts, editSuggestions, events, jobs, projects, runs, settings, uploads } from "./db/schema.ts";
 import { HttpError, getRun, newId } from "./repo.ts";
-import { visibleAgents } from "./scope.ts";
+import { roomBudgetLeft, visibleAgents } from "./scope.ts";
 import { toDraft } from "./content.ts";
 
 export const CAPTION_ONLY_JOB = "caption_only";
@@ -36,7 +38,8 @@ export const QuickPostInput = z.object({
   accounts: z.array(z.string().min(1)).min(1).max(20),
   caption: z.string().max(CAPTION_MAX_CHARS.tiktok).default(""),
   compress: z.boolean().default(true),
-  when: z.enum(["now", "schedule", "draft"]).default("now"),
+  brand: z.boolean().optional(),
+  when: z.enum(["now", "schedule", "draft", "queue"]).default("now"),
   publish_at: z.string().nullable().optional(),
   project_id: z.string().nullable().optional(),
 });
@@ -52,6 +55,58 @@ export const VIDEO_RENDER_JOB = "video_render";
 export const VIDEO_TRANSCRIBE_JOB = "video_transcribe";
 export const TIKTOK_HD_JOB = "tiktok_hd";
 export const VIDEO_HD_JOB = "video_hd";
+
+export const BulkQuickPostInput = z.object({
+  upload_ids: z.array(z.string().min(1)).min(1).max(20),
+  accounts: z.array(z.string().min(1)).min(1).max(20),
+  compress: z.boolean().default(true),
+  brand: z.boolean().optional(),
+  ai_caption: z.boolean().default(true),
+  notes: z.string().max(1000).optional().default(""),
+  /** Optional per-upload owner-typed caption (skips AI caption for that video). */
+  captions: z.record(z.string(), z.string().max(CAPTION_MAX_CHARS.tiktok)).optional().default({}),
+  when: z.enum(["queue", "daily", "draft"]).default("queue"),
+  /** Used when `when === "daily"`: start date YYYY-MM-DD and KL time HH:MM. */
+  start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  daily_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+  /** Override 30-day duplicate guard when owner explicitly chooses "post anyway". */
+  post_anyway: z.boolean().optional().default(false),
+  project_id: z.string().nullable().optional(),
+});
+export type BulkQuickPostRequest = z.infer<typeof BulkQuickPostInput>;
+
+export interface BulkBatchItem {
+  index: number;
+  upload_id: string;
+  name: string;
+  status: "queued" | "compressing" | "caption" | "ready" | "skipped_duplicate" | "failed";
+  hd_job_id: string | null;
+  hd_upload_id: string | null;
+  caption_job_id: string | null;
+  caption: string;
+  draft_ids: string[];
+  error: string | null;
+  warning: string | null;
+}
+
+export interface BulkBatchRecord {
+  id: string;
+  workspace_id: string;
+  set_id: string;
+  created_at: string;
+  accounts: string[];
+  compress: boolean;
+  brand?: boolean;
+  ai_caption: boolean;
+  notes: string;
+  when: "queue" | "daily" | "draft";
+  start_date: string | null;
+  daily_time: string | null;
+  project_id: string | null;
+  items: BulkBatchItem[];
+}
+
+const BULK_MAX_CONCURRENT_HD = 2;
 
 export class Studio {
   /** Optional hooks registered by TelegramBot for `/post` HD and caption jobs. */
@@ -86,6 +141,7 @@ export class Studio {
       transcribe_job: transcribing ? { id: transcribing.id, status: transcribing.status } : null,
       suggestions: this.latestSuggestions(render.attachments.map((a) => a.id), ws),
       music_beats: render.plan.music?.track ? this.beats(render.plan.music.track, ws) : null,
+      highlights: up.highlights ?? null,
     };
   }
 
@@ -99,6 +155,71 @@ export class Studio {
       .limit(60)
       .all()
       .map((v) => ({ ...v, has_transcript: !!v.has_transcript }));
+  }
+
+  /** Saved highlight windows for a video upload (Task 053). */
+  highlights(uploadId: string, ws = "owner"): StoredHighlights | null {
+    const up = this.hub.publisher.upload(uploadId);
+    if (!up || up.workspace_id !== ws) return null;
+    return up.highlights ?? null;
+  }
+
+  /** Save scored highlight windows on a video upload (Task 053). */
+  setHighlights(uploadId: string, data: StoredHighlights) {
+    this.hub.db.update(uploads).set({ highlights: data }).where(eq(uploads.id, uploadId)).run();
+  }
+
+  /** Trigger a small job to find & score highlights in a long video (Task 053). */
+  findHighlights(
+    uploadId: string,
+    opts: { count: number; min_s: number; max_s: number; language?: string },
+    ws = "owner",
+  ): Job {
+    const up = this.hub.publisher.upload(uploadId);
+    if (!up || up.workspace_id !== ws || !up.content_type.startsWith("video/")) throw new HttpError(404, "video not found");
+    const agent = this.#editor(null, ws, "find_highlights");
+    return this.hub.createJob(
+      {
+        agent_id: agent.id,
+        project_id: null,
+        type: "task",
+        title: `Find highlights: ${up.name}`.slice(0, 200),
+        input: {
+          text: `Use find_highlights on video 1 with count=${opts.count}, min_s=${opts.min_s}, max_s=${opts.max_s}${opts.language ? `, language="${opts.language}"` : ""}.`,
+          attachments: [{ id: up.id, name: up.name, content_type: up.content_type }],
+          source_upload_id: up.id,
+        },
+        trigger: "manual",
+      },
+      ws,
+    );
+  }
+
+  /** Direct job (0 tokens) to render 9:16 shorts from highlights (Task 053). */
+  makeShorts(
+    uploadId: string,
+    opts: { highlights: "top" | string[]; count: number; reframe: "auto" | "center" | "blur"; subtitles: boolean; hook_caption: boolean },
+    ws = "owner",
+  ): Job {
+    const up = this.hub.publisher.upload(uploadId);
+    if (!up || up.workspace_id !== ws || !up.content_type.startsWith("video/")) throw new HttpError(404, "video not found");
+    const agent = this.#editor(null, ws, "make_shorts");
+    return this.hub.createJob(
+      {
+        agent_id: agent.id,
+        project_id: null,
+        type: "make_shorts",
+        title: `Make shorts: ${up.name}`.slice(0, 200),
+        input: {
+          text: `Render shorts from "${up.name}"`,
+          attachments: [{ id: up.id, name: up.name, content_type: up.content_type }],
+          source_upload_id: up.id,
+          params: opts,
+        },
+        trigger: "manual",
+      },
+      ws,
+    );
   }
 
   /** "Transcribe": whisper on the runner PC for the video's source files (no AI). Returns the job. */
@@ -253,13 +374,22 @@ export class Studio {
   }
 
   /** "Video HD": remux or re-encode a finished video for one or more targets (no AI). Returns created jobs. */
-  videoHd(uploadId: string, targets: (HdTarget | HdOutputGroup)[], mode: TikTokHdMode, ws = "owner"): Job[] {
+  videoHd(
+    uploadId: string,
+    targets: (HdTarget | HdOutputGroup)[],
+    mode: TikTokHdMode,
+    ws = "owner",
+    opts?: { brand?: boolean; project_id?: string | null },
+  ): Job[] {
     const up = this.hub.publisher.upload(uploadId);
     if (!up || up.workspace_id !== ws || !up.content_type.startsWith("video/")) throw new HttpError(404, "video not found");
     const agent = this.#editor(null, ws, "video_hd");
     const byTarget = new Map<HdTarget, SocialPlacement[]>();
+    const hasVertical = targets.some((item) => (typeof item === "string" ? item : item.target) === "vertical");
     for (const item of targets) {
-      const target = typeof item === "string" ? item : item.target;
+      const rawTarget = typeof item === "string" ? item : item.target;
+      // 039 review #4: deduplicate tiktok and vertical when both are requested
+      const target: HdTarget = rawTarget === "tiktok" && hasVertical ? "vertical" : rawTarget;
       const covers = typeof item === "string" ? [] : item.covers;
       const existing = byTarget.get(target);
       if (existing) {
@@ -273,7 +403,7 @@ export class Studio {
       return this.hub.createJob(
         {
           agent_id: agent.id,
-          project_id: null,
+          project_id: opts?.project_id ?? null,
           type: VIDEO_HD_JOB,
           title: `${label}: ${up.name}`.slice(0, 200),
           input: {
@@ -283,6 +413,7 @@ export class Studio {
             target,
             ...(covers.length ? { covers } : {}),
             mode,
+            ...(opts?.brand ? { brand: true } : {}),
           },
           trigger: "manual",
         },
@@ -496,6 +627,8 @@ export class Studio {
         void this.hub.afterApprove(draft).catch((err) => console.error(`[quick-post] posting ${draft.id} failed: ${(err as Error).message}`));
       } else if (data.when === "schedule" && data.publish_at) {
         draft = this.hub.content.decideDraft(draft.id, { decision: "approve", publish_at: data.publish_at });
+      } else if (data.when === "queue") {
+        draft = this.hub.queueDraft(draft.id, ws);
       }
       out.push(draft);
     }
@@ -533,10 +666,29 @@ export class Studio {
     if (data.when === "schedule") {
       if (!data.publish_at) throw new HttpError(400, "pilih tarikh dan masa jadual dahulu");
       publishAt = this.#validateScheduleTime(data.publish_at);
+    } else if (data.when === "queue") {
+      for (const acc of data.accounts) {
+        const q = this.hub.social.getQueue(ws, acc);
+        if (!q.queue.slots.length) throw new HttpError(400, "set posting times first");
+        if (q.queue.paused) throw new HttpError(400, "posting queue is paused for this account");
+        if (!q.next.length) throw new HttpError(400, "no free posting slots in the next 60 days");
+      }
     }
     // Validate project & agent exist before doing work
-    this.#pickQuickPostProject(ws, data.accounts[0]!, data.project_id);
+    const projId = this.#pickQuickPostProject(ws, data.accounts[0]!, data.project_id);
     this.#pickQuickPostAgent(ws);
+
+    const resolveBrandDefault = (): boolean => {
+      if (typeof data.brand === "boolean") return data.brand;
+      try {
+        const pr = this.hub.content.project(projId);
+        const brief = this.hub.content.readBrief(pr);
+        const v = brief?.brand?.video;
+        return Boolean(v?.watermark?.enabled || v?.intro?.enabled || v?.outro?.enabled);
+      } catch {
+        return false;
+      }
+    };
 
     if (!data.compress) {
       const fullPath = join(this.hub.config.filesDir, up.path);
@@ -549,11 +701,12 @@ export class Studio {
       return { drafts, posting: data.when === "now" };
     }
 
+    const useBrand = resolveBrandDefault();
     const agent = this.#editor(null, ws, "video_hd");
     const job = this.hub.createJob(
       {
         agent_id: agent.id,
-        project_id: data.project_id ?? null,
+        project_id: projId,
         type: VIDEO_HD_JOB,
         title: `Quick Post HD: ${up.name}`.slice(0, 200),
         input: {
@@ -562,12 +715,13 @@ export class Studio {
           source_upload_id: up.id,
           target: "tiktok",
           mode: "auto",
+          ...(useBrand ? { brand: true } : {}),
           quick_post: {
             accounts: data.accounts,
             caption: data.caption,
             when: data.when,
             publish_at: publishAt,
-            project_id: data.project_id ?? null,
+            project_id: projId,
           },
         },
         trigger: "manual",
@@ -583,7 +737,7 @@ export class Studio {
     if (!made) return;
 
     const qp = job.input.quick_post as
-      | { accounts?: string[]; caption?: string; when?: "now" | "schedule" | "draft"; publish_at?: string | null; project_id?: string | null }
+      | { accounts?: string[]; caption?: string; when?: "now" | "schedule" | "draft" | "queue"; publish_at?: string | null; project_id?: string | null }
       | undefined;
     if (qp && Array.isArray(qp.accounts) && qp.accounts.length > 0) {
       try {
@@ -608,6 +762,11 @@ export class Studio {
       } catch (err) {
         console.error(`[studio] afterHd quick_post for ${job.id} failed: ${(err as Error).message}`);
       }
+    }
+
+    const bb = job.input.bulk_batch as { batch_id?: string; index?: number } | undefined;
+    if (bb?.batch_id && typeof bb.index === "number") {
+      this.#onBulkHdDone(bb.batch_id, bb.index, made.id, runId);
     }
 
     if (job.input.telegram_post) {
@@ -675,9 +834,338 @@ export class Studio {
 
   /** Called by Hub.#afterRun when a `caption_only` run finishes. */
   afterCaption(runId: string, job: { id: string; workspace_id: string; input: Record<string, unknown> }, status: string, error?: string): void {
-    if (!job.input.telegram_post) return;
     const text = (this.hub.store.state.runs[runId]?.output ?? "").trim();
+    const bb = job.input.bulk_batch as { batch_id?: string; index?: number } | undefined;
+    if (bb?.batch_id && typeof bb.index === "number") {
+      this.#onBulkCaptionDone(bb.batch_id, bb.index, text, status === "done" ? null : (error ?? status), runId);
+    }
+    if (job.input.evergreen_pick && this.hub.evergreen) {
+      this.hub.evergreen.onCaptionDone(job, text, status === "done" ? null : (error ?? status), runId);
+    }
+    if (!job.input.telegram_post) return;
     this.onTelegramCaptionDone?.(job, text, status === "done" ? null : (error ?? status));
+  }
+
+  // ---------------------------------------------------------------- Bulk Quick Post (Task 048 Part B)
+
+  #bulkKey(batchId: string) {
+    return `bulk.batch.${batchId}`;
+  }
+
+  #readBulk(batchId: string): BulkBatchRecord | null {
+    const row = this.hub.db.select().from(settings).where(eq(settings.key, this.#bulkKey(batchId))).get();
+    return (row?.value as BulkBatchRecord | undefined) ?? null;
+  }
+
+  #saveBulk(batch: BulkBatchRecord): void {
+    const k = this.#bulkKey(batch.id);
+    this.hub.db.insert(settings).values({ key: k, value: batch }).onConflictDoUpdate({ target: settings.key, set: { value: batch } }).run();
+  }
+
+  /** Estimate remaining AI token budget for `caption_only` in `ws`. Returns <= 0 when exhausted. */
+  #captionBudgetLeft(ws: string): number {
+    const agentId = this.#pickQuickPostAgent(ws);
+    const agent = visibleAgents(this.hub.db, ws).find((a) => a.id === agentId);
+    const since = new Date(`${dayKey(new Date().toISOString())}T00:00:00+08:00`).toISOString();
+    let agentLeft = Number.MAX_SAFE_INTEGER;
+    if (agent && agent.daily_token_budget > 0) {
+      const used =
+        this.hub.db
+          .select({ n: sql<number>`coalesce(sum(${runs.tokens_in} + ${runs.tokens_out}), 0)` })
+          .from(runs)
+          .where(and(eq(runs.agent_id, agent.id), sql`${runs.started_at} >= ${since}`))
+          .get()?.n ?? 0;
+      agentLeft = Math.max(0, agent.daily_token_budget - used);
+    }
+    const rLeft = roomBudgetLeft(this.hub.db, ws);
+    return rLeft === null ? agentLeft : Math.min(agentLeft, rLeft);
+  }
+
+  /** Start a bulk upload batch (up to 20 videos): max 2 concurrent HD jobs, AI captions obeying budget, duplicate guard. */
+  bulkQuickPost(input: z.input<typeof BulkQuickPostInput>, ws = "owner"): { batch: BulkBatchRecord } {
+    const data = BulkQuickPostInput.parse(input);
+    const targets = this.hub.social.tiktokTargets(ws);
+    const validIds = new Set(targets.map((t) => t.id));
+    for (const acc of data.accounts) {
+      if (!validIds.has(acc)) throw new HttpError(400, `akaun TikTok "${acc}" tidak disambung atau dimatikan`);
+    }
+    if (data.when === "queue") {
+      for (const acc of data.accounts) {
+        const q = this.hub.social.getQueue(ws, acc);
+        if (!q.queue.slots.length) throw new HttpError(400, "set posting times first");
+        if (q.queue.paused) throw new HttpError(400, "posting queue is paused for this account");
+      }
+    } else if (data.when === "daily") {
+      if (!data.start_date || !data.daily_time) throw new HttpError(400, "pilih tarikh mula dan masa harian dahulu");
+    }
+    this.#pickQuickPostProject(ws, data.accounts[0]!, data.project_id);
+    this.#pickQuickPostAgent(ws);
+
+    const uploadRows = data.upload_ids.map((uid) => {
+      const up = this.hub.publisher.upload(uid);
+      if (!up || up.workspace_id !== ws || !up.content_type.startsWith("video/")) {
+        throw new HttpError(404, `video not found: ${uid}`);
+      }
+      return up;
+    });
+
+    const batchId = newId("blk");
+    const items: BulkBatchItem[] = uploadRows.map((up, index) => {
+      const hash = this.hub.social.uploadHash(up.id);
+      const dupAccs = !data.post_anyway && hash ? data.accounts.filter((a) => this.hub.social.hasRecentHash(ws, a, hash)) : [];
+      if (dupAccs.length === data.accounts.length) {
+        return {
+          index,
+          upload_id: up.id,
+          name: up.name,
+          status: "skipped_duplicate",
+          hd_job_id: null,
+          hd_upload_id: null,
+          caption_job_id: null,
+          caption: (data.captions[up.id] ?? "").trim(),
+          draft_ids: [],
+          error: null,
+          warning: "Video sama sudah disiarkan ke akaun ini dalam 30 hari lepas (dilangkau; aktifkan 'Post anyway' jika mahu siar juga).",
+        };
+      }
+      return {
+        index,
+        upload_id: up.id,
+        name: up.name,
+        status: "queued",
+        hd_job_id: null,
+        hd_upload_id: null,
+        caption_job_id: null,
+        caption: (data.captions[up.id] ?? "").trim(),
+        draft_ids: [],
+        error: null,
+        warning: dupAccs.length ? `Video sama sudah disiarkan ke ${dupAccs.length} akaun dalam 30 hari lepas.` : null,
+      };
+    });
+
+    const batch: BulkBatchRecord = {
+      id: batchId,
+      workspace_id: ws,
+      set_id: `bulk:${batchId}`,
+      created_at: new Date().toISOString(),
+      accounts: data.accounts,
+      compress: data.compress,
+      ai_caption: data.ai_caption,
+      notes: data.notes,
+      when: data.when,
+      start_date: data.start_date ?? null,
+      daily_time: data.daily_time ?? null,
+      project_id: data.project_id ?? null,
+      brand: data.brand,
+      items,
+    };
+    this.#saveBulk(batch);
+    this.#advanceBulk(batchId);
+    return { batch: this.#readBulk(batchId)! };
+  }
+
+  #advanceBulk(batchId: string): void {
+    const batch = this.#readBulk(batchId);
+    if (!batch) return;
+    let activeHd = batch.items.filter((i) => i.status === "compressing").length;
+    let changed = false;
+
+    for (const item of batch.items) {
+      if (item.status !== "queued") continue;
+      if (batch.compress) {
+        if (activeHd >= BULK_MAX_CONCURRENT_HD) break;
+        try {
+          const up = this.hub.publisher.upload(item.upload_id);
+          if (!up) throw new Error("video not found");
+          const projId = this.#pickQuickPostProject(batch.workspace_id, batch.accounts[0]!, batch.project_id);
+          let useBrand = typeof batch.brand === "boolean" ? batch.brand : false;
+          if (batch.brand === undefined) {
+            try {
+              const pr = this.hub.content.project(projId);
+              const v = this.hub.content.readBrief(pr)?.brand?.video;
+              useBrand = Boolean(v?.watermark?.enabled || v?.intro?.enabled || v?.outro?.enabled);
+            } catch {
+              useBrand = false;
+            }
+          }
+          const agent = this.#editor(null, batch.workspace_id, "video_hd");
+          const job = this.hub.createJob(
+            {
+              agent_id: agent.id,
+              project_id: projId,
+              type: VIDEO_HD_JOB,
+              title: `Bulk HD (${item.index + 1}/${batch.items.length}): ${up.name}`.slice(0, 200),
+              input: {
+                text: `Prepare "${up.name}" for TikTok HD (Bulk ${batch.id})`,
+                attachments: [{ id: up.id, name: up.name, content_type: up.content_type }],
+                source_upload_id: up.id,
+                target: "tiktok",
+                mode: "auto",
+                ...(useBrand ? { brand: true } : {}),
+                bulk_batch: { batch_id: batch.id, index: item.index },
+              },
+              trigger: "manual",
+            },
+            batch.workspace_id,
+          );
+          item.hd_job_id = job.id;
+          item.status = "compressing";
+          activeHd++;
+          changed = true;
+        } catch (err) {
+          item.status = "failed";
+          item.error = (err as Error).message;
+          changed = true;
+        }
+      } else {
+        // Compress OFF -> move directly to caption or draft creation
+        item.hd_upload_id = item.upload_id;
+        this.#proceedAfterBulkHd(batch, item, null);
+        changed = true;
+      }
+    }
+    if (changed) this.#saveBulk(batch);
+  }
+
+  #onBulkHdDone(batchId: string, index: number, hdUploadId: string, runId: string): void {
+    const batch = this.#readBulk(batchId);
+    const item = batch?.items[index];
+    if (!batch || !item) return;
+    item.hd_upload_id = hdUploadId;
+    this.#proceedAfterBulkHd(batch, item, runId);
+    this.#saveBulk(batch);
+    this.#advanceBulk(batchId);
+  }
+
+  #proceedAfterBulkHd(batch: BulkBatchRecord, item: BulkBatchItem, runId: string | null): void {
+    const videoId = item.hd_upload_id ?? item.upload_id;
+    if (batch.ai_caption && !item.caption.trim()) {
+      const left = this.#captionBudgetLeft(batch.workspace_id);
+      if (left <= 0) {
+        // Over daily AI budget -> save pending drafts with empty caption and a clear note
+        item.warning = "Bajet token AI harian tamat — draf disimpan sebagai draf tanpa kapsyen.";
+        this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, "Melebihi had bajet token harian — tulis kapsyen sebelum luluskan.");
+        return;
+      }
+      try {
+        const capJob = this.captionOnly(videoId, batch.notes, batch.workspace_id, {
+          bulk_batch: { batch_id: batch.id, index: item.index },
+        });
+        item.caption_job_id = capJob.id;
+        item.status = "caption";
+      } catch (err) {
+        item.warning = `Kapsyen AI gagal dimulakan (${(err as Error).message}) — draf disimpan sebagai draf.`;
+        this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, `Kapsyen AI gagal: ${(err as Error).message}`);
+      }
+      return;
+    }
+    this.#finalizeBulkDrafts(batch, item, videoId, item.caption.trim(), runId, false, "Bulk Quick Post (owner)");
+  }
+
+  #onBulkCaptionDone(batchId: string, index: number, caption: string, error: string | null, runId: string): void {
+    const batch = this.#readBulk(batchId);
+    const item = batch?.items[index];
+    if (!batch || !item) return;
+    const videoId = item.hd_upload_id ?? item.upload_id;
+    if (error) {
+      item.warning = `Kapsyen AI gagal (${error}) — draf disimpan sebagai draf tanpa kapsyen.`;
+      this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, `Kapsyen AI gagal: ${error}`);
+    } else {
+      item.caption = caption.slice(0, CAPTION_MAX_CHARS.tiktok);
+      this.#finalizeBulkDrafts(batch, item, videoId, item.caption, runId, false, "Bulk Quick Post (AI caption)");
+    }
+    this.#saveBulk(batch);
+  }
+
+  #finalizeBulkDrafts(
+    batch: BulkBatchRecord,
+    item: BulkBatchItem,
+    videoUploadId: string,
+    caption: string,
+    runId: string | null,
+    forcePending: boolean,
+    note: string,
+  ): void {
+    try {
+      const agentId = this.#pickQuickPostAgent(batch.workspace_id);
+      const title = (caption.split(/\r?\n/)[0] || item.name || "Bulk Post").trim().slice(0, 120);
+      const draftIds: string[] = [];
+
+      for (const accId of batch.accounts) {
+        const projectId = this.#pickQuickPostProject(batch.workspace_id, accId, batch.project_id);
+        const row = this.hub.store.transact((tx, emit) =>
+          this.hub.content.insertDraft(tx, emit, {
+            project_id: projectId,
+            agent_id: agentId,
+            run_id: runId ?? "",
+            platform: "tiktok",
+            kind: "video",
+            title,
+            body: caption,
+            self_check: {
+              facts_match_brief: true,
+              only_released_features: true,
+              no_overclaims: true,
+              tone_and_language_match: true,
+              notes: note,
+            },
+            feature_id: null,
+            meta: WebPost.parse({
+              post_type: "social",
+              video_upload_id: videoUploadId,
+              social_account: accId,
+              placement: "tiktok",
+              set_id: batch.set_id,
+              source: "owner",
+            }),
+          }),
+        );
+        if (!forcePending) {
+          if (batch.when === "queue") {
+            this.hub.queueDraft(row.id, batch.workspace_id);
+          } else if (batch.when === "daily" && batch.start_date && batch.daily_time) {
+            const baseMs = Date.parse(`${batch.start_date}T${batch.daily_time}:00+08:00`);
+            const targetIso = new Date(baseMs + item.index * 86_400_000).toISOString();
+            this.hub.content.decideDraft(row.id, { decision: "approve", publish_at: targetIso });
+          }
+        }
+        draftIds.push(row.id);
+      }
+      item.draft_ids = draftIds;
+      item.status = "ready";
+      item.error = null;
+    } catch (err) {
+      item.status = "failed";
+      item.error = (err as Error).message;
+    }
+  }
+
+  /** Read bulk batch progress (room-scoped) including current draft objects. */
+  bulkStatus(batchId: string, ws = "owner") {
+    const batch = this.#readBulk(batchId);
+    if (!batch || batch.workspace_id !== ws) throw new HttpError(404, "batch not found");
+    const drafts = batch.items
+      .flatMap((i) => i.draft_ids)
+      .map((id) => this.hub.content.draft(id))
+      .filter((d): d is ContentDraft => !!d);
+    return { batch, drafts };
+  }
+
+  /** Retry a single failed or skipped_duplicate item in a bulk batch. */
+  retryBulkItem(batchId: string, index: number, ws = "owner") {
+    const batch = this.#readBulk(batchId);
+    if (!batch || batch.workspace_id !== ws) throw new HttpError(404, "batch not found");
+    const item = batch.items[index];
+    if (!item) throw new HttpError(404, "item not found");
+    if (item.status !== "failed" && item.status !== "skipped_duplicate") {
+      throw new HttpError(409, `item is already ${item.status}`);
+    }
+    item.status = "queued";
+    item.error = null;
+    item.warning = null;
+    this.#saveBulk(batch);
+    this.#advanceBulk(batchId);
+    return this.bulkStatus(batchId, ws);
   }
 
   /** Read the generated caption text for a `caption_only` job. */

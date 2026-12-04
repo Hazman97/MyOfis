@@ -51,7 +51,7 @@ export async function renderHtmlToPng(opts: {
   height: number;
   outPath: string;
   cwd: string;
-  signal: AbortSignal;
+  signal?: AbortSignal;
   workerPath?: string;
 }): Promise<{ ok: boolean; out: string; width: number; height: number; error?: string }> {
   const worker = opts.workerPath || process.env.AGENT_OFFICE_BROWSER_WORKER || DEFAULT_WORKER;
@@ -59,7 +59,7 @@ export async function renderHtmlToPng(opts: {
   const req = { html_path: opts.htmlPath, width: opts.width, height: opts.height, out: opts.outPath };
   const r = await execArgv([node, worker, JSON.stringify(req)], {
     cwd: opts.cwd,
-    signal: opts.signal,
+    signal: opts.signal ?? new AbortController().signal,
     timeoutMs: 60_000,
     env: { ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}) },
   }).catch((err: Error) => {
@@ -90,12 +90,26 @@ function resolveProjectBrand(ctx: ToolContext, projectRef: string | undefined, o
 
 const IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 
+function sniffImageMime(bytes: Buffer, fallback: string): string {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    bytes.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return fallback;
+}
+
 async function attachmentToDataUrl(ctx: ToolContext, id: string, contentType: string, dest: string): Promise<string | null> {
   if (!IMAGE_MIME.has(contentType)) return null;
   try {
     await ctx.downloadAttachment(id, dest);
-    const b64 = readFileSync(dest).toString("base64");
-    return `data:${contentType};base64,${b64}`;
+    const bytes = readFileSync(dest);
+    const realMime = sniffImageMime(bytes, contentType);
+    return `data:${realMime};base64,${bytes.toString("base64")}`;
   } catch {
     return null;
   }

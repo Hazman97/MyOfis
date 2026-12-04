@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { and, desc, eq, inArray, isNotNull, lte, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, lte, ne, sql } from "drizzle-orm";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   ProjectBrief,
@@ -191,6 +191,22 @@ export class Content {
       .map(toDraft);
   }
 
+  /** Query all drafts belonging to `setId` directly in SQLite (no 500-row cap; 042 review #8). */
+  listDraftsBySet(workspaceId: string, setId: string, projectId?: string): ContentDraft[] {
+    const conds = [
+      eq(contentDrafts.workspace_id, workspaceId),
+      sql`json_extract(${contentDrafts.meta}, '$.set_id') = ${setId}`,
+    ];
+    if (projectId) conds.push(eq(contentDrafts.project_id, projectId));
+    return this.db
+      .select()
+      .from(contentDrafts)
+      .where(and(...conds))
+      .orderBy(desc(contentDrafts.created_at), desc(contentDrafts.id))
+      .all()
+      .map(toDraft);
+  }
+
   insertDraft(
     tx: Db,
     emit: Emit,
@@ -256,13 +272,16 @@ export class Content {
     const approve = decision.decision === "approve" ? decision : null;
     const body = approve?.body ?? row.body;
     const title = approve?.title ?? row.title;
-    // website posts: the owner may change any field before approving; a cover must be one of the uploads
+    // website & social posts: the owner may change fields before approving; every image/cover must belong to this room (040 review #1)
     let meta = row.meta;
-    if (approve?.meta && row.meta) {
-      meta = WebPost.parse({ ...row.meta, ...approve.meta });
-      if (meta.cover_upload_id && !this.db.select({ id: uploads.id }).from(uploads).where(eq(uploads.id, meta.cover_upload_id)).get()) {
-        throw new HttpError(400, "unknown cover photo");
-      }
+    if (approve?.meta) {
+      meta = WebPost.parse({ ...(row.meta ?? { post_type: "social" }), ...approve.meta });
+      const checkRoomUpload = (uploadId: string, label: string) => {
+        const up = this.db.select({ id: uploads.id, ws: uploads.workspace_id }).from(uploads).where(eq(uploads.id, uploadId)).get();
+        if (!up || up.ws !== row.workspace_id) throw new HttpError(400, label);
+      };
+      if (meta.cover_upload_id) checkRoomUpload(meta.cover_upload_id, "unknown cover photo");
+      for (const imgId of meta.images ?? []) checkRoomUpload(imgId, "unknown image upload");
     }
     const changed = body.trim() !== row.original_body.trim() || title !== row.title || JSON.stringify(meta) !== JSON.stringify(row.meta);
     const status = !approve ? "rejected" : changed ? "edited" : "approved";

@@ -13,6 +13,7 @@ import {
   buildHdArgs,
   captionsAss,
   evaluateReview,
+  ffmpegBin,
   isHdPrepared,
   isTiktokHdPrepared,
   parseBlackdetect,
@@ -659,4 +660,69 @@ describe("Task 039: buildHdArgs for vertical, story, feed_4x5, square", () => {
     expect(fcSq).toContain("1080");
     expect(sq.args[sq.args.indexOf("-maxrate") + 1]).toBe("12M");
   });
+
+  test("039 review fix #3: video_hd story on a 65 s lavfi clip outputs 2 files with part/parts", async () => {
+    const ffmpeg = ffmpegBin();
+    if (!ffmpeg) return;
+    const dir = mkdtempSync(join(tmpdir(), "ao-039-story-"));
+    try {
+      const srcPath = join(dir, "long-65s.mp4");
+      const mk = Bun.spawnSync(
+        [
+          ffmpeg,
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=navy:s=360x640:r=10:d=65",
+          "-f",
+          "lavfi",
+          "-i",
+          "anullsrc=r=44100:cl=stereo",
+          "-t",
+          "65",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          srcPath,
+        ],
+        { stdout: "ignore", stderr: "pipe" },
+      );
+      expect(mk.exitCode).toBe(0);
+
+      const { ctx } = makeCtx(dir);
+      ctx.attachments = [{ id: "att_65s", name: "long-65s.mp4", content_type: "video/mp4" }];
+      ctx.downloadAttachment = async (_id, dest) => {
+        copyFileSync(srcPath, dest);
+      };
+      const uploaded: string[] = [];
+      let seq = 0;
+      ctx.uploadVideo = async (_p, name) => {
+        uploaded.push(name);
+        return { id: `upl_st_${++seq}`, size: 1234 };
+      };
+
+      const res = await runTool(TOOL_REGISTRY.video_hd!, { video: 1, target: "story", mode: "auto" }, ctx);
+      expect(res.ok).toBe(true);
+      const out = res.output as { files?: { part: number; parts: number; video_id: string }[] };
+      expect(out.files?.length).toBe(2);
+      expect(out.files?.map((p) => [p.part, p.parts])).toEqual([
+        [1, 2],
+        [2, 2],
+      ]);
+      expect(uploaded.length).toBe(2);
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
+      } catch {}
+    }
+  }, 60_000);
 });

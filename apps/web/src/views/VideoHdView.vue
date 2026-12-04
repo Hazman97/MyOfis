@@ -43,6 +43,9 @@ const router = useRouter();
 const office = useOffice();
 
 const items = ref<VideoHdItem[]>([]);
+const projects = ref<{ id: string; name: string }[]>([]);
+const useBrand = ref(false);
+const brandProjectId = ref("");
 const error = ref("");
 const progress = ref<number | null>(null);
 const mode = ref<"auto" | "remux" | "reencode">("auto");
@@ -149,7 +152,9 @@ function watchJobs() {
 
 onMounted(async () => {
   try {
-    await load();
+    const [, pr] = await Promise.all([load(), api.projects().catch(() => ({ projects: [] }))]);
+    projects.value = pr.projects.map((p) => ({ id: p.id, name: p.name }));
+    if (projects.value.length === 1) brandProjectId.value = projects.value[0]!.id;
     if (busy.value) watchJobs();
   } catch (e) {
     error.value = (e as Error).message;
@@ -166,7 +171,15 @@ async function add(e: Event) {
   progress.value = 0;
   try {
     const up = await api.uploadVideo(file, (p) => (progress.value = p));
-    await api.videoHd(up.id, { placements: selectedPlacements.value }, mode.value);
+    await api.videoHd(
+      up.id,
+      {
+        placements: selectedPlacements.value,
+        brand: useBrand.value,
+        project_id: useBrand.value ? brandProjectId.value || null : null,
+      },
+      mode.value,
+    );
     await load();
     watchJobs();
   } catch (err) {
@@ -266,6 +279,18 @@ function splitNote(note: string): { main: string; warnings: string | null } {
             }}</span>
           </span>
         </label>
+      </div>
+
+      <!-- Brand watermark + intro/outro (Task 052) -->
+      <div v-if="projects.length" class="flex flex-wrap items-center gap-3 rounded-xl border border-line bg-surface-2/30 px-3.5 py-2.5 text-xs">
+        <label class="inline-flex items-center gap-2 font-medium text-fg cursor-pointer select-none">
+          <input v-model="useBrand" type="checkbox" class="size-4 accent-accent rounded" />
+          <span>Letak logo &amp; kad jenama (watermark / intro / outro)</span>
+        </label>
+        <select v-if="useBrand && projects.length > 1" v-model="brandProjectId" class="input h-8 w-auto text-xs bg-surface">
+          <option value="">Projek lalai</option>
+          <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
       </div>
 
       <!-- Plan preview line -->

@@ -17,7 +17,9 @@ import { clipFindTool, clipRenderTool, clipScoreTool } from "./clipFactory.ts";
 import { analyzeTrackBeats, montagePlanTool, musicBeatsTool } from "./beats.ts";
 import { explainerRenderTool } from "./explainer.ts";
 import { designRenderTool, embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
-import { ComfyManager, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, stopComfy } from "./comfy.ts";
+import { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, killComfyNow, stopComfy } from "./comfy.ts";
+import { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
+import { GMAIL_TOOLS } from "./gmail.ts";
 import { withGpuLock } from "./gpuLock.ts";
 import type { ToolDef } from "./types.ts";
 
@@ -70,7 +72,9 @@ export { buildHyperframesArgs, hyperframesBinary, motionEnv, motionRenderTool } 
 export { chooseClips, clipKey, musicTracks, readIndex, scanFolder, type ClipEntry } from "./clips.ts";
 export { analyzeTrackBeats, montagePlanTool, musicBeatsTool } from "./beats.ts";
 export { designRenderTool, embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
-export { ComfyManager, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, stopComfy } from "./comfy.ts";
+export { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, killComfyNow, stopComfy } from "./comfy.ts";
+export { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
+export { McpHttpClient, buildMcpTools, type McpListedTool } from "./mcp.ts";
 export { withGpuLock } from "./gpuLock.ts";
 
 /** Every tool an agent can be granted, by name. Agents list the names they may use in `agents.tools`. */
@@ -105,6 +109,9 @@ export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(
     explainerRenderTool,
     designRenderTool,
     imageGenerateTool,
+    findHighlightsTool,
+    makeShortsTool,
+    ...GMAIL_TOOLS,
   ].map((t) => [t.name, t as unknown as ToolDef]),
 );
 

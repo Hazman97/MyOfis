@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import type { AgentConfig, EditSuggestionsInput, PublishInfo, RenderInfo, SelfCheck, Transcript, WebPost } from "@agent-office/shared";
+import type { AgentConfig, EditSuggestionsInput, PublishInfo, RenderInfo, SelfCheck, StoredHighlights, Transcript, TriggerConfig, WebPost } from "@agent-office/shared";
 
 export interface ProjectPublish {
   url: string;
@@ -353,6 +353,8 @@ export const uploads = sqliteTable("uploads", {
   render: json<RenderInfo>("render"),
   /** Videos: the speech, word by word (whisper.cpp on the runner; video_transcribe). */
   transcript: json<Transcript>("transcript"),
+  /** Videos: scored highlight windows (Task 053 find_highlights). */
+  highlights: json<StoredHighlights>("highlights"),
   created_at: text("created_at").notNull().default(now),
 });
 
@@ -413,4 +415,103 @@ export const projectLog = sqliteTable(
     done_at: text("done_at"),
   },
   (t) => [index("project_log_ws_idx").on(t.workspace_id, t.status, t.due_date)],
+);
+
+/** Public link-in-bio page per project (Task 049), served at GET /l/:slug when published. */
+export const bioPages = sqliteTable(
+  "bio_pages",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: ws(),
+    project_id: text("project_id")
+      .notNull()
+      .unique()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    slug: text("slug").notNull().unique(),
+    title: text("title").notNull(),
+    intro: text("intro").notNull().default(""),
+    avatar_upload_id: text("avatar_upload_id"),
+    theme: json<Record<string, unknown>>("theme").notNull().default({}),
+    published: integer("published", { mode: "boolean" }).notNull().default(false),
+    show_latest_posts: integer("show_latest_posts", { mode: "boolean" }).notNull().default(true),
+    shorten_links: integer("shorten_links", { mode: "boolean" }).notNull().default(true),
+    created_at: text("created_at").notNull().default(now),
+    updated_at: text("updated_at").notNull().default(now),
+  },
+  (t) => [uniqueIndex("bio_pages_project_unique").on(t.project_id), uniqueIndex("bio_pages_slug_unique").on(t.slug)],
+);
+
+/** Individual links on a project's link-in-bio page (each routes through a short link for click tracking). */
+export const bioLinks = sqliteTable(
+  "bio_links",
+  {
+    id: text("id").primaryKey(),
+    page_id: text("page_id")
+      .notNull()
+      .references(() => bioPages.id, { onDelete: "cascade" }),
+    short_id: text("short_id").notNull(),
+    label: text("label").notNull(),
+    url: text("url").notNull(),
+    icon: text("icon").notNull().default("star"),
+    kind: text("kind", { enum: ["link", "product", "booking", "whatsapp"] }).notNull().default("link"),
+    price_text: text("price_text"),
+    image_upload_id: text("image_upload_id"),
+    sort: integer("sort").notNull().default(0),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+  },
+  (t) => [index("bio_links_page_idx").on(t.page_id, t.sort)],
+);
+
+/** 6-char base62 short links (for bio links and caption URLs), served at GET /l/s/:id. */
+export const shortLinks = sqliteTable(
+  "short_links",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: ws(),
+    project_id: text("project_id"),
+    draft_id: text("draft_id"),
+    target_url: text("target_url").notNull(),
+    label: text("label").notNull().default(""),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("short_links_ws_proj_idx").on(t.workspace_id, t.project_id), index("short_links_draft_idx").on(t.draft_id)],
+);
+
+/** Privacy-preserving click log: daily salted visitor hash (no raw IP, no cookies), minute precision, country, referrer host, bot flag. */
+export const linkClicks = sqliteTable(
+  "link_clicks",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    short_id: text("short_id")
+      .notNull()
+      .references(() => shortLinks.id, { onDelete: "cascade" }),
+    at_minute: text("at_minute").notNull(),
+    country: text("country").notNull().default(""),
+    referrer_host: text("referrer_host").notNull().default(""),
+    visitor_hash: text("visitor_hash").notNull(),
+    is_bot: integer("is_bot", { mode: "boolean" }).notNull().default(false),
+  },
+  (t) => [index("link_clicks_short_time_idx").on(t.short_id, t.at_minute)],
+);
+
+/** Task 054: webhook, RSS/Atom, and email triggers that create normal jobs when external events arrive. */
+export const triggers = sqliteTable(
+  "triggers",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: ws(),
+    agent_id: text("agent_id")
+      .notNull()
+      .references(() => agents.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["webhook", "rss", "email"] }).notNull(),
+    name: text("name").notNull(),
+    enabled: bool("enabled").notNull().default(true),
+    config: json<TriggerConfig>("config").notNull().default(sql`'{}'`),
+    /** Encrypted HMAC secret or hashed URL token (never exposed after creation). */
+    secret_enc: text("secret_enc"),
+    last_fired_at: text("last_fired_at"),
+    fire_count_today: integer("fire_count_today").notNull().default(0),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("triggers_ws_agent_idx").on(t.workspace_id, t.agent_id)],
 );

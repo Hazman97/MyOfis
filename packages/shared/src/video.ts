@@ -83,7 +83,7 @@ export function mediaTypeFromName(name: string): string | null {
  * Jobs the runner does without the AI (no provider, key or tokens): the one tool each may use.
  * video_render = the Video Studio's "Render again"; video_transcribe = its "Transcribe".
  */
-export const DIRECT_JOBS: Record<string, string> = { video_render: "video_edit", video_transcribe: "video_transcribe", tiktok_hd: "video_tiktok_hd", video_hd: "video_hd", design_render: "design_render", image_generate: "image_generate" };
+export const DIRECT_JOBS: Record<string, string> = { video_render: "video_edit", video_transcribe: "video_transcribe", tiktok_hd: "video_tiktok_hd", video_hd: "video_hd", design_render: "design_render", image_generate: "image_generate", make_shorts: "make_shorts" };
 
 // ---------------------------------------------------------------- TikTok HD (owner request 2026-10-20, like zilemmethod.com)
 
@@ -354,10 +354,70 @@ export interface HdPlan extends TikTokHdPlan {
   warnings: string[];
 }
 
+export interface HdBrandWatermarkOption {
+  enabled: boolean;
+  position: "tl" | "tr" | "bl" | "br";
+  size_pct: number;
+  opacity: number;
+  margin_pct: number;
+}
+
+export interface HdBrandOption {
+  watermark?: HdBrandWatermarkOption;
+  logoFile?: string | null;
+  intro?: { enabled: boolean; seconds: number; cardFile?: string | null };
+  outro?: { enabled: boolean; seconds: number; cardFile?: string | null };
+}
+
+/**
+ * Pure ffmpeg watermark sizing & corner positioning for a target frame (W×H).
+ * Enforces clamps (size 6–20 %, opacity 0.3–1, margin 1–20 %) and keeps ≥ 12 % from
+ * the bottom edge on vertical 9:16 frames (TikTok / Reels UI safe zone).
+ */
+export function watermarkOverlaySpec(
+  W: number,
+  H: number,
+  wm: HdBrandWatermarkOption,
+): { logoW: number; opacity: number; x: string; y: string; marginX: number; marginY: number } {
+  const sizePct = Math.max(6, Math.min(20, wm.size_pct));
+  const opacity = Math.round(Math.max(0.3, Math.min(1, wm.opacity)) * 100) / 100;
+  const marginPct = Math.max(1, Math.min(20, wm.margin_pct));
+  const rawW = Math.max(16, Math.round((W * sizePct) / 100));
+  const logoW = rawW - (rawW % 2);
+  const marginX = Math.round((W * marginPct) / 100);
+  const baseMarginY = Math.round((H * marginPct) / 100);
+  const isVertical = H > W;
+  const isBottom = wm.position === "bl" || wm.position === "br";
+  const marginY = isVertical && isBottom ? Math.max(baseMarginY, Math.round(H * 0.12)) : baseMarginY;
+  const x = wm.position === "tl" || wm.position === "bl" ? String(marginX) : `W-w-${marginX}`;
+  const y = wm.position === "tl" || wm.position === "tr" ? String(marginY) : `H-h-${marginY}`;
+  return { logoW, opacity, x, y, marginX, marginY };
+}
+
 const near = (a: number, b: number) => Math.abs(a - b) <= 0.5;
 
-export function hdPlan(p: TikTokHdFacts, target: HdTarget = "tiktok", mode: TikTokHdMode = "auto"): HdPlan {
+export function hdPlan(p: TikTokHdFacts, target: HdTarget = "tiktok", mode: TikTokHdMode = "auto", brand?: HdBrandOption): HdPlan {
   const warnings: string[] = [];
+  const hasWatermark = Boolean(brand?.watermark?.enabled && brand?.logoFile);
+  const hasIntro = Boolean(brand?.intro?.enabled && brand?.intro?.cardFile && brand.intro.seconds > 0);
+  const hasOutro = Boolean(brand?.outro?.enabled && brand?.outro?.cardFile && brand.outro.seconds > 0);
+  if (brand?.watermark?.enabled && !brand.logoFile) {
+    warnings.push("Logo jenama tiada; watermark dilangkau.");
+  }
+  const needsBrand = hasWatermark || hasIntro || hasOutro;
+  const finalize = (reasons: string[], fps: 30 | 60, fit: "crop" | "blur"): HdPlan => {
+    if (needsBrand) {
+      const parts: string[] = [];
+      if (hasWatermark) parts.push("watermark");
+      if (hasIntro) parts.push("intro");
+      if (hasOutro) parts.push("outro");
+      reasons.push(`brand ${parts.join(" + ")}`);
+      return { mode: "reencode", reasons, fps, fit, warnings };
+    }
+    if (mode === "remux") return { mode: "remux", reasons: [], fps, fit, warnings };
+    if (mode === "reencode") return { mode: "reencode", reasons: reasons.length ? reasons : ["re-encode asked for"], fps, fit, warnings };
+    return { mode: reasons.length ? "reencode" : "remux", reasons, fps, fit, warnings };
+  };
   const spec = HD_TARGETS[target];
   if (target === "tiktok" || target === "vertical") {
     const who = target === "tiktok" ? "TikTok" : "Menegak HD";
@@ -376,9 +436,7 @@ export function hdPlan(p: TikTokHdFacts, target: HdTarget = "tiktok", mode: TikT
     if (p.rotation) reasons.push(`rotated ${p.rotation}° by metadata`);
     if ((p.mbps ?? 0) > TIKTOK_HD_MAX_MBPS) reasons.push(`${p.mbps} Mbit/s is more than ${who} keeps`);
     if (p.size_bytes > TIKTOK_HD_MAX_MB * 1024 ** 2) reasons.push(`${Math.round(p.size_bytes / 1024 ** 2)} MB, ${who} compresses big files harder`);
-    if (mode === "remux") return { mode: "remux", reasons: [], fps, fit, warnings };
-    if (mode === "reencode") return { mode: "reencode", reasons: reasons.length ? reasons : ["re-encode asked for"], fps, fit, warnings };
-    return { mode: reasons.length ? "reencode" : "remux", reasons, fps, fit, warnings };
+    return finalize(reasons, fps, fit);
   }
 
   if (target === "story" || target === "feed_4x5" || target === "square") {
@@ -400,9 +458,7 @@ export function hdPlan(p: TikTokHdFacts, target: HdTarget = "tiktok", mode: TikT
       const parts = storyParts(p.duration).length;
       warnings.push(`${Math.round(p.duration)} s melebihi ${STORY_MAX_SECONDS} s; dipecah kepada ${parts} bahagian`);
     }
-    if (mode === "remux") return { mode: "remux", reasons: [], fps, fit, warnings };
-    if (mode === "reencode") return { mode: "reencode", reasons: reasons.length ? reasons : ["re-encode asked for"], fps, fit, warnings };
-    return { mode: reasons.length ? "reencode" : "remux", reasons, fps, fit, warnings };
+    return finalize(reasons, fps, fit);
   }
 
   const fps: 30 | 60 = 30;
@@ -431,9 +487,7 @@ export function hdPlan(p: TikTokHdFacts, target: HdTarget = "tiktok", mode: TikT
     warnings.push(`${Math.round(p.size_bytes / 1024 ** 2)} MB is over ${WA_MAX_MB} MB; WhatsApp may reject or compress it`);
   }
 
-  if (mode === "remux") return { mode: "remux", reasons: [], fps, fit, warnings };
-  if (mode === "reencode") return { mode: "reencode", reasons: reasons.length ? reasons : ["re-encode asked for"], fps, fit, warnings };
-  return { mode: reasons.length ? "reencode" : "remux", reasons, fps, fit, warnings };
+  return finalize(reasons, fps, fit);
 }
 
 export function tiktokHdPlan(p: TikTokHdFacts, mode: TikTokHdMode = "auto"): TikTokHdPlan {
@@ -453,6 +507,12 @@ export const Clip = z.object({
   zoom: z.enum(["none", "in", "out"]).default("none").describe("Slow zoom over the clip (Ken Burns): brings still shots and scenery to life"),
   fit: z.enum(["crop", "blur", "pad"]).optional().describe("Per-clip override for fit (e.g. 'blur' when the shot has burned-in text or faces near the edges)"),
   crop: z.string().regex(/^\d+:\d+:\d+:\d+$/).optional().describe("Optional w:h:x:y crop applied before reframing (e.g. to strip letterbox bars)"),
+  reframe: z
+    .object({
+      keyframes: z.array(z.object({ t: z.number().min(0), x: z.number().min(0) })).max(120),
+    })
+    .optional()
+    .describe("Dynamic horizontal crop keyframes for speaker-tracking 9:16 reframe (Task 053)"),
 });
 
 export type Clip = z.infer<typeof Clip>;

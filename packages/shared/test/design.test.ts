@@ -27,6 +27,7 @@ const SHORT_FIELDS: Record<DesignTemplateId, Record<string, unknown>> = {
   testimonial: { body: "Gelanggang sangat selesa dan bersih!", author: "Aina", role: "Ahli Mingguan", rating: 5 },
   story_frame: { headline: "Slot Malam Ada!", body: "Baki 2 gelanggang.", cta: "Tempah Cepat" },
   highlight_cover: { icon: "trophy", label: "Harga" },
+  video_card: { title: "SmashPoint", subtitle: "@smashpointmy" },
 };
 
 const LONG_FIELDS: Record<DesignTemplateId, Record<string, unknown>> = {
@@ -78,6 +79,7 @@ const LONG_FIELDS: Record<DesignTemplateId, Record<string, unknown>> = {
     cta: "Klik Pautan Tempahan",
   },
   highlight_cover: { icon: "calendar", label: "Kejohanan" },
+  video_card: { title: "Tempah Gelanggang di Link Bio Sekarang", subtitle: "@smashpointmy" },
 };
 
 describe("Task 040 & 043: Brand Kit & Pure Offline Design Templates", () => {

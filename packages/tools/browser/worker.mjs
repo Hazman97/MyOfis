@@ -35,26 +35,89 @@ function compare(currentPath, baselinePath) {
   return diff;
 }
 
+async function detectFacesMode(req) {
+  const fps = Math.max(0.5, Math.min(5, Number(req.fps) || 2));
+  // Check optional onnxruntime-node + pinned YuNet ONNX model (MIT license; see assets/models/LICENSES)
+  let ort;
+  try {
+    ort = await import("onnxruntime-node");
+  } catch {
+    return {
+      ok: true,
+      mode: "faces",
+      fps,
+      fallback: "center",
+      reason: "onnxruntime-node is not installed on this runner; falling back to centre crop.",
+      frames: [],
+    };
+  }
+  const { join } = await import("node:path");
+  const { createHash } = await import("node:crypto");
+  const baseDir = process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, "MyOfis", "models")
+    : join(process.env.HOME || ".", ".cache", "myofis", "models");
+  const modelPath = join(baseDir, "face_detection_yunet_2023mar.onnx");
+  const PINNED_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
+  if (!existsSync(modelPath)) {
+    return {
+      ok: true,
+      mode: "faces",
+      fps,
+      fallback: "center",
+      reason: `YuNet ONNX model not present at ${modelPath}; falling back to centre crop.`,
+      frames: [],
+    };
+  }
+  const actualSha = createHash("sha256").update(readFileSync(modelPath)).digest("hex");
+  if (actualSha !== PINNED_SHA256) {
+    return {
+      ok: true,
+      mode: "faces",
+      fps,
+      fallback: "center",
+      reason: "YuNet model SHA-256 mismatch; refusing to load and falling back to centre crop.",
+      frames: [],
+    };
+  }
+  try {
+    await ort.InferenceSession.create(modelPath);
+    return { ok: true, mode: "faces", fps, fallback: null, frames: [] };
+  } catch (err) {
+    return {
+      ok: true,
+      mode: "faces",
+      fps,
+      fallback: "center",
+      reason: `YuNet session failed (${String(err?.message ?? err)}); falling back to centre crop.`,
+      frames: [],
+    };
+  }
+}
+
 async function main() {
   const req = JSON.parse(process.argv[2] ?? "{}");
+  if (req.mode === "faces") {
+    return await detectFacesMode(req);
+  }
   const consoleErrors = [];
   const failed = [];
   const started = Date.now();
   const browser = await chromium.launch();
   try {
-    // Offline HTML-to-PNG render mode (Task 040 design_render)
+    // Offline HTML-to-PNG render mode (Task 040 design_render + 040 review #4 defence in depth)
     if (req.html_path) {
       const width = Number(req.width) || 1080;
       const height = Number(req.height) || 1350;
-      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 });
+      const targetUrl = pathToFileURL(req.html_path).href;
+      const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, javaScriptEnabled: false });
       const page = await context.newPage();
       await page.route("**/*", (route) => {
         const u = route.request().url();
-        if (u.startsWith("file:") || u.startsWith("data:")) return route.continue();
+        if (u === targetUrl || u.startsWith("data:")) return route.continue();
         return route.abort();
       });
-      await page.goto(pathToFileURL(req.html_path).href, { waitUntil: "load", timeout: req.timeout_ms ?? 30000 });
-      await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve()));
+      await page.goto(targetUrl, { waitUntil: "load", timeout: req.timeout_ms ?? 30000 });
+      await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve())).catch(() => {});
       mkdirSync(dirname(req.out), { recursive: true });
       await page.screenshot({ path: req.out, type: "png", fullPage: false });
       return { ok: true, out: req.out, width, height, load_ms: Date.now() - started };

@@ -165,7 +165,7 @@ export const editorAgent: AgentInput = {
  * only when the owner never changed it (it still equals an older built-in prompt).
  */
 export const editorUpgrade = {
-  tools: ["video_transcribe", "suggest_edits", "video_tiktok_hd", "video_hd", "video_index", "video_review", "motion_render", "clip_find", "clip_score", "clip_render", "music_beats", "montage_plan", "design_render", "image_generate"],
+  tools: ["video_transcribe", "suggest_edits", "video_tiktok_hd", "video_hd", "video_index", "video_review", "motion_render", "clip_find", "clip_score", "clip_render", "music_beats", "montage_plan", "design_render", "image_generate", "find_highlights", "make_shorts"],
   previousPrompts: [EDITOR_PROMPT_V1, EDITOR_PROMPT_V2, EDITOR_PROMPT_V3, EDITOR_PROMPT_V4, EDITOR_PROMPT_V5],
 };
 

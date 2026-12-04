@@ -7,7 +7,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { visionUsage } from "./vision.ts";
 import { generateText, isStepCount, streamText, tool, type LanguageModel, type StopCondition, type ToolSet } from "ai";
 import { AUTO_MODEL, AUTO_TRIES, MARKETING_JOB_TYPES, accountError, modelGroup, MEMORY_LIMITS, freshFetchImpl, modelCandidates, tolerantFetchImpl, memoryPromptSection, preferencesPrompt, type ProviderRuntimeConfig } from "@agent-office/shared";
-import { TOOL_REGISTRY, runTool } from "@agent-office/tools";
+import { TOOL_REGISTRY, buildMcpTools, runTool } from "@agent-office/tools";
 import { Script, scriptedModel } from "./scripted.ts";
 import { MessageStreamer, jobText } from "./text.ts";
 import { attachmentsOf, makeToolContext } from "./toolContext.ts";
@@ -45,9 +45,9 @@ export function languageModel(provider: ProviderRuntimeConfig, model: string, in
   }
 }
 
-/** Wraps our tools (validate → risk → approval → execute → events) as AI SDK tools. */
-function buildTools(ctx: RunContext): ToolSet {
-  const { agent } = ctx.assignment;
+/** Wraps our tools (validate → risk → approval → execute → events) + MCP server tools as AI SDK tools. */
+async function buildTools(ctx: RunContext): Promise<ToolSet> {
+  const { agent, mcp_servers } = ctx.assignment;
   const toolCtx = makeToolContext(ctx);
   const set: ToolSet = {};
   for (const name of agent.tools) {
@@ -58,6 +58,19 @@ function buildTools(ctx: RunContext): ToolSet {
       inputSchema: def.input,
       execute: async (input: unknown) => (await runTool(def, input, toolCtx)).output,
     });
+  }
+  if (mcp_servers?.length) {
+    const { tools: mcpTools, errors } = await buildMcpTools(mcp_servers, ctx.signal);
+    for (const err of errors) {
+      ctx.emit({ type: "agent.thinking", payload: { summary: err.slice(0, 500) } });
+    }
+    for (const def of mcpTools) {
+      set[def.name] = tool({
+        description: def.description,
+        inputSchema: def.input,
+        execute: async (input: unknown) => (await runTool(def, input, toolCtx)).output,
+      });
+    }
   }
   return set;
 }
@@ -226,7 +239,7 @@ export const aiSdkRuntime: AgentRuntime = {
   id: "ai-sdk",
   async execute(ctx: RunContext): Promise<RunResult> {
     const { agent, provider, job } = ctx.assignment;
-    const tools = buildTools(ctx);
+    const tools = await buildTools(ctx);
     // "auto" = the provider's best models, one after another when one fails (limit, payment, down)
     const candidates = modelCandidates(agent.model, provider.models);
     if (!candidates.length) throw new Error(`model "auto" needs a model list: open Settings → AI providers and press "Scan models" for ${provider.slug}`);

@@ -1,6 +1,7 @@
 import type { Server, ServerWebSocket } from "bun";
+import { Cron } from "croner";
 import { eq } from "drizzle-orm";
-import { HubToWeb, PROTOCOL_VERSION, RunnerToHub, WebToHub, dayKey, parseMessage, type HubToRunner } from "@agent-office/shared";
+import { HubToWeb, PROTOCOL_VERSION, RunnerToHub, TIMEZONE, WebToHub, dayKey, parseMessage, type HubToRunner } from "@agent-office/shared";
 import { createAuthenticator } from "./auth.ts";
 import { Content } from "./content.ts";
 import { Learning } from "./learning.ts";
@@ -23,6 +24,11 @@ import { Docs } from "./docs.ts";
 import { OpencutWatch } from "./opencutWatch.ts";
 import { Publisher } from "./publisher.ts";
 import { Social } from "./social.ts";
+import { BioLinksService } from "./bio.ts";
+import { EvergreenService } from "./evergreen.ts";
+import { TriggerService } from "./triggers.ts";
+import { McpService } from "./mcp.ts";
+import { GmailService } from "./gmail.ts";
 import { Scheduler } from "./scheduler.ts";
 import { seed } from "./seed.ts";
 import { BUILTIN_SKILLS } from "@agent-office/agents";
@@ -76,6 +82,11 @@ export function startHub(
   hub.studio = new Studio(hub);
   hub.docs = new Docs(db, hub.publisher);
   hub.social = new Social(db, store, secrets, hub.publisher, config.facebookGraphBase, config.threadsGraphBase, undefined, config.zernioApiBase);
+  hub.bio = new BioLinksService(db, hub.content, hub.publisher, config.secretsKey, config.publicBaseUrl);
+  hub.evergreen = new EvergreenService(hub);
+  hub.triggers = new TriggerService(hub);
+  hub.mcp = new McpService(db, secrets);
+  hub.gmail = new GmailService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
   hub.boot();
   hub.backfillIndex();
@@ -298,6 +309,22 @@ export function startHub(
       .catch((err) => console.error(`[hub] OpenCut check failed: ${(err as Error).message}`));
   }, opts.opencutCheckMs ?? 3 * 3600_000);
   const tokenFirst = setTimeout(() => void checkTokens(), opts.tokenCheckMs ? 0 : 60_000);
+  // Weekly evergreen repost selector: Sunday 21:30 Asia/Kuala_Lumpur (Task 050)
+  const evergreenCron = new Cron("30 21 * * 0", { timezone: TIMEZONE, protect: true }, () => {
+    try {
+      hub.evergreen.runWeekly();
+    } catch (err) {
+      console.error(`[hub] weekly evergreen failed: ${(err as Error).message}`);
+    }
+  });
+  // RSS trigger poller: every 15 minutes (Task 054)
+  const rssCron = new Cron("*/15 * * * *", { timezone: TIMEZONE, protect: true }, () => {
+    void hub.triggers.pollRss().catch((err: Error) => console.error(`[hub] rss poll failed: ${err.message}`));
+  });
+  // Gmail inbox poller: every 5 minutes (Task 055)
+  const gmailCron = new Cron("*/5 * * * *", { timezone: TIMEZONE, protect: true }, () => {
+    void hub.gmail.pollInbox("owner").catch((err: Error) => console.error(`[hub] gmail poll failed: ${err.message}`));
+  });
 
   return {
     url: `http://${config.host}:${server.port}`,
@@ -314,6 +341,9 @@ export function startHub(
       clearInterval(remindTimer);
       clearInterval(publishTimer);
       clearTimeout(tokenFirst);
+      evergreenCron.stop();
+      rssCron.stop();
+      gmailCron.stop();
       scheduler.stop();
       releases.stop();
       telegram.stop();

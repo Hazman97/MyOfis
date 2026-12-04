@@ -25,15 +25,16 @@ import ProjectLog from "./ProjectLog.vue";
 import FacebookSettings from "./FacebookSettings.vue";
 import SocialSettings from "./SocialSettings.vue";
 import TikTokSettings from "./TikTokSettings.vue";
+import BioSettings from "./BioSettings.vue";
 import { api } from "../api/http.ts";
 import { isOwner } from "../me.ts";
 import { fmtDateTime } from "../format.ts";
 
 /** Brief editor (projects/<slug>/brief.yaml) and the project's feature log. */
-const props = defineProps<{ project: Project; tab?: "brief" | "brand" | "features" }>();
+const props = defineProps<{ project: Project; tab?: "brief" | "brand" | "bio" | "features" }>();
 const emit = defineEmits<{ close: [] }>();
 
-const tab = ref<"brief" | "brand" | "features" | "website" | "docs" | "log">(props.tab ?? "brief");
+const tab = ref<"brief" | "brand" | "bio" | "features" | "website" | "docs" | "log">(props.tab ?? "brief");
 const loaded = ref(false);
 const exists = ref(false);
 const path = ref("");
@@ -80,8 +81,23 @@ const form = reactive({
     style: DEFAULT_BRAND_KIT.style as BrandStyle,
     handle: "",
     highlights: [] as BrandHighlight[],
+    video: {
+      watermark: { ...DEFAULT_BRAND_KIT.video.watermark },
+      intro: { ...DEFAULT_BRAND_KIT.video.intro },
+      outro: { ...DEFAULT_BRAND_KIT.video.outro, text: DEFAULT_BRAND_KIT.video.outro.text ?? "" },
+    },
   } as BrandKit,
+  hashtag_sets: [] as { name: string; tagsText: string; platforms: ("facebook" | "instagram" | "threads" | "tiktok" | "youtube")[] }[],
+  first_comment_template: "",
 });
+const ZERNIO_PLATS = ["tiktok", "instagram", "facebook", "threads", "youtube"] as const;
+function toggleSetPlatform(setIdx: number, p: (typeof ZERNIO_PLATS)[number]) {
+  const s = form.hashtag_sets[setIdx];
+  if (!s) return;
+  const i = s.platforms.indexOf(p);
+  if (i >= 0) s.platforms.splice(i, 1);
+  else s.platforms.push(p);
+}
 const brandLogoBusy = ref(false);
 const brandContrast = computed(() => contrastRatio(form.brand.colors.text, form.brand.colors.background));
 const BRAND_STYLES: BrandStyle[] = ["minimal", "bold", "soft", "playful"];
@@ -133,7 +149,18 @@ function fill(b: ProjectBriefInput) {
       style: (b.brand?.style ?? DEFAULT_BRAND_KIT.style) as BrandStyle,
       handle: b.brand?.handle ?? "",
       highlights: (b.brand?.highlights ?? []).map((h) => ({ ...h })),
+      video: {
+        watermark: { ...DEFAULT_BRAND_KIT.video.watermark, ...(b.brand?.video?.watermark ?? {}) },
+        intro: { ...DEFAULT_BRAND_KIT.video.intro, ...(b.brand?.video?.intro ?? {}) },
+        outro: { ...DEFAULT_BRAND_KIT.video.outro, ...(b.brand?.video?.outro ?? {}), text: b.brand?.video?.outro?.text ?? "" },
+      },
     },
+    hashtag_sets: (b.hashtag_sets ?? []).map((s) => ({
+      name: s.name,
+      tagsText: (s.tags ?? []).map((t) => `#${t}`).join(" "),
+      platforms: [...(s.platforms ?? [])],
+    })),
+    first_comment_template: b.first_comment_template ?? "",
   });
 }
 
@@ -189,7 +216,37 @@ async function save() {
         style: form.brand.style,
         handle: form.brand.handle.trim(),
         highlights: form.brand.highlights.filter((h) => h.label.trim()).map((h) => ({ label: h.label.trim(), icon: h.icon })),
+        video: {
+          watermark: {
+            enabled: form.brand.video.watermark.enabled,
+            position: form.brand.video.watermark.position,
+            size_pct: Number(form.brand.video.watermark.size_pct) || 12,
+            opacity: Number(form.brand.video.watermark.opacity) || 0.85,
+            margin_pct: Number(form.brand.video.watermark.margin_pct) || 4,
+          },
+          intro: {
+            enabled: form.brand.video.intro.enabled,
+            seconds: Number(form.brand.video.intro.seconds) || 2,
+          },
+          outro: {
+            enabled: form.brand.video.outro.enabled,
+            seconds: Number(form.brand.video.outro.seconds) || 2.5,
+            ...(form.brand.video.outro.text?.trim() ? { text: form.brand.video.outro.text.trim() } : {}),
+          },
+        },
       },
+      hashtag_sets: form.hashtag_sets
+        .filter((s) => s.name.trim())
+        .map((s) => ({
+          name: s.name.trim(),
+          tags: s.tagsText
+            .split(/[\s,]+/)
+            .map((t) => t.trim().replace(/^#/, ""))
+            .filter(Boolean)
+            .slice(0, 30),
+          ...(s.platforms.length ? { platforms: s.platforms } : {}),
+        })),
+      first_comment_template: form.first_comment_template.trim(),
     });
     exists.value = true;
     saved.value = true;
@@ -245,6 +302,15 @@ const briefIsEmpty = computed(() => !form.one_liner && !form.target && !form.pri
         @click="tab = 'brand'"
       >
         Brand
+      </button>
+      <button
+        role="tab"
+        class="flex-1 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all duration-150 text-center"
+        :class="tab === 'bio' ? 'bg-accent text-accent-ink shadow-sm' : 'text-muted hover:text-fg hover:bg-surface-2'"
+        :aria-selected="tab === 'bio'"
+        @click="tab = 'bio'"
+      >
+        Bio
       </button>
       <button
         role="tab"
@@ -408,6 +474,65 @@ const briefIsEmpty = computed(() => !form.one_liner && !form.target && !form.pri
           </p>
         </div>
       </fieldset>
+
+      <!-- Section: Hashtag sets & First comment template (Task 051) -->
+      <fieldset class="card p-4 space-y-3.5 bg-surface/70 border-line">
+        <legend class="sign text-[10px] tracking-wider text-accent px-1">Hashtag &amp; Komen Pertama</legend>
+        <p class="text-xs text-muted leading-relaxed">
+          Simpan set hashtag mengikut projek untuk dimasukkan dengan satu ketikan di Drafts &amp; Quick Post (maksimum 20 set, 30 tag setiap set).
+        </p>
+
+        <div v-for="(s, idx) in form.hashtag_sets" :key="idx" class="rounded-xl border border-line bg-surface p-3 space-y-2">
+          <div class="flex items-center gap-2">
+            <input v-model="s.name" class="input h-8 text-xs font-semibold flex-1" maxlength="40" placeholder="Nama set (cth. Utama, Promo)" />
+            <button type="button" class="btn btn-ghost btn-sm size-8 p-0 text-muted hover:text-danger" aria-label="Buang set" @click="form.hashtag_sets.splice(idx, 1)">
+              <Trash2 :size="13" />
+            </button>
+          </div>
+          <textarea
+            v-model="s.tagsText"
+            rows="2"
+            class="input font-mono text-xs"
+            placeholder="#kopikl #fypmalaysia #kedaikopi (dipisahkan ruang atau koma)"
+          />
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="zp in ZERNIO_PLATS"
+              :key="zp"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize transition-colors"
+              :class="s.platforms.includes(zp) ? 'border-accent bg-accent text-accent-ink' : 'border-line bg-surface-2/40 text-muted hover:text-fg'"
+              @click="toggleSetPlatform(idx, zp)"
+            >
+              {{ zp }}
+            </button>
+            <span class="text-[10px] text-faint self-center ml-1">(kosong = semua platform)</span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="form.hashtag_sets.length >= 20"
+          @click="form.hashtag_sets.push({ name: '', tagsText: '', platforms: [] })"
+        >
+          <Plus :size="13" /> Tambah set hashtag
+        </button>
+
+        <div class="pt-2 border-t border-line/60 space-y-1.5">
+          <label class="label text-xs" for="b-fc-tpl">Templat komen pertama lalai (IG / FB / YouTube / Threads)</label>
+          <input
+            id="b-fc-tpl"
+            v-model="form.first_comment_template"
+            class="input h-9 text-xs font-mono"
+            maxlength="1000"
+            placeholder="Tempah di sini: {bio_link} {hashtags:Utama}"
+          />
+          <p class="text-[11px] text-faint">
+            Pemegang tempat disokong: <code>{bio_link}</code>, <code>{short_link}</code>, <code>{hashtags:NamaSet}</code>. Tidak digunakan pada TikTok atau Story.
+          </p>
+        </div>
+      </fieldset>
     </form>
 
     <!-- FEATURE LOG -->
@@ -454,6 +579,9 @@ const briefIsEmpty = computed(() => !form.one_liner && !form.target && !form.pri
         <li v-if="!features.length" class="text-xs text-faint">No releases yet.</li>
       </ol>
     </div>
+
+    <!-- Bio Tab (Task 049) -->
+    <BioSettings v-if="tab === 'bio'" :project="project" />
 
     <!-- Brand Kit Tab (Task 040) -->
     <form v-if="tab === 'brand'" id="brand-form" class="space-y-5" @submit.prevent="save">
@@ -562,6 +690,138 @@ const briefIsEmpty = computed(() => !form.one_liner && !form.target && !form.pri
             <button type="button" class="btn btn-sm h-9 text-danger" @click="form.brand.highlights.splice(idx, 1)">
               <Trash2 :size="13" />
             </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Video (Watermark + Intro/Outro + Live Browser Preview, Task 052) -->
+      <div class="rounded-xl border border-line bg-surface-2/25 p-4 space-y-4">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-accent">Video</h3>
+            <p class="text-[11px] text-muted">Logo watermark dan kad intro/outro ditambah secara automatik semasa compress HD.</p>
+          </div>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-[1fr_140px] items-start">
+          <div class="space-y-3">
+            <!-- Watermark -->
+            <div class="space-y-2.5 rounded-lg border border-line bg-surface p-3">
+              <label class="flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer">
+                <input v-model="form.brand.video.watermark.enabled" type="checkbox" class="size-4 accent-accent rounded" />
+                <span>Letak watermark logo pada video</span>
+              </label>
+              <p v-if="form.brand.video.watermark.enabled && !form.brand.logo_upload_id" class="text-[11px] text-signal">
+                Muat naik logo di atas dahulu. Jika tiada logo, watermark akan dilangkau tanpa gagal.
+              </p>
+              <div v-if="form.brand.video.watermark.enabled" class="space-y-2.5 pt-1">
+                <div class="space-y-1">
+                  <span class="text-[11px] font-medium text-muted">Penjuru (TikTok: atas kiri disyorkan; bawah kekal ≥ 12% dari tepi)</span>
+                  <div class="grid grid-cols-4 gap-1.5">
+                    <button
+                      v-for="pos in ([{ id: 'tl', label: 'Atas Kiri' }, { id: 'tr', label: 'Atas Kanan' }, { id: 'bl', label: 'Bawah Kiri' }, { id: 'br', label: 'Bawah Kanan' }] as const)"
+                      :key="pos.id"
+                      type="button"
+                      class="btn btn-sm min-h-8 text-[11px] px-1.5"
+                      :class="form.brand.video.watermark.position === pos.id ? 'border-accent bg-accent text-accent-ink font-semibold' : ''"
+                      @click="form.brand.video.watermark.position = pos.id"
+                    >
+                      {{ pos.label }}
+                    </button>
+                  </div>
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                  <label class="space-y-1 text-[11px] text-muted">
+                    <span>Saiz: {{ form.brand.video.watermark.size_pct }}%</span>
+                    <input v-model.number="form.brand.video.watermark.size_pct" type="range" min="6" max="20" step="1" class="w-full accent-accent" />
+                  </label>
+                  <label class="space-y-1 text-[11px] text-muted">
+                    <span>Kelegapan: {{ Math.round(form.brand.video.watermark.opacity * 100) }}%</span>
+                    <input v-model.number="form.brand.video.watermark.opacity" type="range" min="0.3" max="1" step="0.05" class="w-full accent-accent" />
+                  </label>
+                  <label class="space-y-1 text-[11px] text-muted">
+                    <span>Jarak tepi: {{ form.brand.video.watermark.margin_pct }}%</span>
+                    <input v-model.number="form.brand.video.watermark.margin_pct" type="range" min="1" max="15" step="1" class="w-full accent-accent" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Intro -->
+            <div class="space-y-2 rounded-lg border border-line bg-surface p-3">
+              <div class="flex items-center justify-between gap-2">
+                <label class="flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer">
+                  <input v-model="form.brand.video.intro.enabled" type="checkbox" class="size-4 accent-accent rounded" />
+                  <span>Kad intro jenama</span>
+                </label>
+                <div v-if="form.brand.video.intro.enabled" class="flex items-center gap-1.5 text-xs">
+                  <input v-model.number="form.brand.video.intro.seconds" type="number" min="1" max="3" step="0.5" class="input h-8 w-16 text-xs text-center" />
+                  <span class="text-muted">saat</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Outro -->
+            <div class="space-y-2 rounded-lg border border-line bg-surface p-3">
+              <div class="flex items-center justify-between gap-2">
+                <label class="flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer">
+                  <input v-model="form.brand.video.outro.enabled" type="checkbox" class="size-4 accent-accent rounded" />
+                  <span>Kad outro jenama</span>
+                </label>
+                <div v-if="form.brand.video.outro.enabled" class="flex items-center gap-1.5 text-xs">
+                  <input v-model.number="form.brand.video.outro.seconds" type="number" min="1" max="4" step="0.5" class="input h-8 w-16 text-xs text-center" />
+                  <span class="text-muted">saat</span>
+                </div>
+              </div>
+              <input
+                v-if="form.brand.video.outro.enabled"
+                v-model="form.brand.video.outro.text"
+                type="text"
+                maxlength="60"
+                class="input h-8 text-xs"
+                placeholder="Teks outro (pilihan, ≤ 60 aksara, cth. Tempah di link bio)"
+              />
+            </div>
+          </div>
+
+          <!-- Live 9:16 browser preview -->
+          <div class="mx-auto w-[132px] space-y-1.5">
+            <div
+              class="relative aspect-9/16 w-full overflow-hidden rounded-xl border border-line shadow-sm"
+              :style="{ background: `linear-gradient(160deg, ${form.brand.colors.secondary} 0%, ${form.brand.colors.primary} 100%)` }"
+            >
+              <!-- Subtle TikTok bottom UI safe zone guide (12%) -->
+              <div class="pointer-events-none absolute inset-x-0 bottom-0 h-[12%] border-t border-dashed border-white/30 bg-black/25 flex items-center justify-center">
+                <span class="text-[8px] font-mono uppercase tracking-wider text-white/60">UI TikTok</span>
+              </div>
+              <!-- Watermark overlay preview -->
+              <div
+                v-if="form.brand.video.watermark.enabled"
+                class="pointer-events-none absolute flex items-center justify-center rounded"
+                :style="{
+                  width: `${form.brand.video.watermark.size_pct}%`,
+                  opacity: form.brand.video.watermark.opacity,
+                  left: form.brand.video.watermark.position === 'tl' || form.brand.video.watermark.position === 'bl' ? `${form.brand.video.watermark.margin_pct}%` : undefined,
+                  right: form.brand.video.watermark.position === 'tr' || form.brand.video.watermark.position === 'br' ? `${form.brand.video.watermark.margin_pct}%` : undefined,
+                  top: form.brand.video.watermark.position === 'tl' || form.brand.video.watermark.position === 'tr' ? `${form.brand.video.watermark.margin_pct}%` : undefined,
+                  bottom: form.brand.video.watermark.position === 'bl' || form.brand.video.watermark.position === 'br' ? `${Math.max(12, form.brand.video.watermark.margin_pct)}%` : undefined,
+                }"
+              >
+                <img
+                  v-if="form.brand.logo_upload_id"
+                  :src="api.uploadUrl(form.brand.logo_upload_id)"
+                  alt="Pratonton watermark"
+                  class="w-full h-auto object-contain drop-shadow"
+                />
+                <span
+                  v-else
+                  class="w-full aspect-square rounded bg-white/90 text-[7px] font-bold text-slate-900 flex items-center justify-center shadow"
+                >
+                  LOGO
+                </span>
+              </div>
+            </div>
+            <div class="text-center text-[10px] text-muted">Pratonton 9:16</div>
           </div>
         </div>
       </div>

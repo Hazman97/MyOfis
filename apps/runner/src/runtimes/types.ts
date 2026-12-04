@@ -34,8 +34,9 @@ export interface RunContext {
   videoData(action: string, params: Record<string, unknown>): Promise<unknown>;
   clipAttach(path: string, name: string, contentType: string, uploadId?: string | null): Promise<{ id: string; name: string; content_type: string; number: number }>;
   /** Data a project's website shares with Agent Office (through the hub, which holds its secret). */
-  siteData(projectId: string, resource: "bookings", params: Record<string, string>): Promise<unknown>;
+  siteData(projectId: string, resource: "bookings" | "bio_links", params: Record<string, string>): Promise<unknown>;
   webPost(action: "update" | "take_down", draftId: string, edits: { title?: string; body?: string; meta?: Record<string, unknown> }): Promise<unknown>;
+  gmail(action: "read" | "search" | "label" | "draft_reply", params: Record<string, unknown>): Promise<unknown>;
   /** Ask another agent (by slug) and wait for its answer, up to `timeoutMs`. Never throws. */
   consult(toAgent: string, question: string, timeoutMs: number): Promise<ConsultAnswer>;
   /** Runner-owned folder (outside the workspace) for this agent's screenshot baselines. */

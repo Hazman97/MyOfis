@@ -16,6 +16,7 @@ import {
   type RenderInfo,
 } from "@agent-office/shared";
 import { defineTool, ToolDenied, type ToolContext } from "./types.ts";
+import { withGpuLock } from "./gpuLock.ts";
 import {
   buildEditArgs,
   captionsAss,
@@ -327,11 +328,12 @@ export const explainerRenderTool = defineTool({
         ? "nvenc"
         : "x264";
       let args = buildEditArgs(plan, clipInputs, enc, finalMp4Name, cues.length > 0 ? assName : null, useMusic ? musicFile : null);
-      let res = await spawn([ffmpeg, ...args], dir, ctx.signal, undefined, 5 * 60_000);
+      const runEncode = () => spawn([ffmpeg, ...args], dir, ctx.signal, undefined, 5 * 60_000);
+      let res = enc === "nvenc" ? await withGpuLock("explainer:nvenc", runEncode) : await runEncode();
       if (res.code !== 0 && enc === "nvenc" && !ctx.signal.aborted) {
         enc = "x264";
         args = buildEditArgs(plan, clipInputs, enc, finalMp4Name, cues.length > 0 ? assName : null, useMusic ? musicFile : null);
-        res = await spawn([ffmpeg, ...args], dir, ctx.signal, undefined, 5 * 60_000);
+        res = await runEncode();
       }
       if (res.code !== 0 || !existsSync(finalMp4Path)) {
         throw new ToolDenied(`Gagal menyusun video penerangan: ${res.stderr.slice(-500)}`);

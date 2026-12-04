@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { events, jobs, uploads } from "../src/db/schema.ts";
+import { agents, events, jobs, runners, runs, uploads } from "../src/db/schema.ts";
+import { ffmpegBin } from "@agent-office/tools";
 import { startHub, type HubServer } from "../src/server.ts";
 import { PublicHd, sniffContainer } from "../src/publicHd.ts";
 import { publicHdSettings } from "../src/integrations.ts";
@@ -582,5 +583,96 @@ describe("Task 038: Public Video HD (/video-hd/public)", () => {
       expect((await dl.arrayBuffer()).byteLength).toBeGreaterThan(1000);
     }
   }, 180_000);
+
+  test("039 review fixes: owner placements->covers, tiktok+vertical dedupe, Studio story part ordering, and public max_files real story count", async () => {
+    const { dir, srv } = startIsolatedHub();
+    await fetch(`${srv.url}/api/settings/integrations/public-hd`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, max_mb: 500, max_minutes: 10, max_files: 2 }),
+    });
+    const db = srv.hub.db;
+    const filesDir = join(dir, "files");
+    mkdirSync(filesDir, { recursive: true });
+    const srcId = "upl_039_src";
+    writeFileSync(join(filesDir, "src.mp4"), new Uint8Array(64));
+    db.insert(uploads).values({ id: srcId, workspace_id: "owner", name: "src.mp4", content_type: "video/mp4", size: 64, path: "src.mp4" }).run();
+
+    // 1) Owner POST /api/videos/:id/hd { placements } -> jobs carry covers
+    const resPl = await fetch(`${srv.url}/api/videos/${srcId}/hd`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ placements: ["tiktok", "ig_reels", "ig_story", "fb_story"] }),
+    });
+    expect(resPl.status).toBe(201);
+    const plJobs = ((await resPl.json()) as { jobs: { id: string; input: { target: string; covers?: string[] } }[] }).jobs;
+    expect(plJobs.length).toBe(2);
+    expect(plJobs.find((j) => j.input.target === "vertical")?.input.covers).toEqual(["tiktok", "ig_reels"]);
+    expect(plJobs.find((j) => j.input.target === "story")?.input.covers).toEqual(["ig_story", "fb_story"]);
+
+    // 2) Owner targets: ["tiktok", "vertical"] deduplicated into 1 job
+    const resDedup = await fetch(`${srv.url}/api/videos/${srcId}/hd`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ targets: ["tiktok", "vertical"] }),
+    });
+    expect(resDedup.status).toBe(201);
+    const ddJobs = ((await resDedup.json()) as { jobs: { id: string; input: { target: string } }[] }).jobs;
+    expect(ddJobs.length).toBe(1);
+    expect(ddJobs[0]!.input.target).toBe("vertical");
+
+    // 3) Studio videoHdList orders Story part uploads in ascending order (1..N)
+    const storyJob = plJobs.find((j) => j.input.target === "story")!;
+    const runId = "run_039_story_order";
+    db.insert(runners).values({ id: "runr_039", name: "r", token_hash: "h_039" }).run();
+    db.insert(runs).values({ id: runId, job_id: storyJob.id, agent_id: db.select().from(agents).get()!.id, runner_id: "runr_039", status: "done" }).run();
+    const sameTs = "2026-12-03T07:00:00.000Z";
+    db.insert(uploads).values({ id: "upl_part_01", workspace_id: "owner", run_id: runId, name: "clip-story_1.mp4", content_type: "video/mp4", size: 100, path: "p1.mp4", created_at: sameTs }).run();
+    db.insert(uploads).values({ id: "upl_part_02", workspace_id: "owner", run_id: runId, name: "clip-story_2.mp4", content_type: "video/mp4", size: 100, path: "p2.mp4", created_at: sameTs }).run();
+    const list = srv.hub.studio.videoHdList("owner");
+    const item = list.find((x) => x.job_id === storyJob.id);
+    expect(item?.results?.map((r) => r.name)).toEqual(["clip-story_1.mp4", "clip-story_2.mp4"]);
+
+    // 4) Public route: targets=tiktok,vertical deduplicates to 1 target, and 125s story refuses when real file count (3) > max_files (2)
+    const longMp4 = join(dir, "long-125s.mp4");
+    const mk = Bun.spawnSync(
+      [
+        ffmpegBin()!,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=320x180:r=10:d=125",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        longMp4,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    expect(mk.exitCode).toBe(0);
+    const bytes = readFileSync(longMp4);
+    const key = "storyovermaxfiles12345";
+    const up = await fetch(
+      `${srv.url}/api/public/hd/parts/${key}?name=long.mp4&total=${bytes.byteLength}&offset=0&targets=story&mode=auto`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream", "cf-connecting-ip": "198.51.100.88" },
+        body: bytes,
+      },
+    );
+    expect(up.status).toBe(200);
+    const { id } = (await up.json()) as { id: string };
+    await srv.hub.publicHd.waitIdle();
+    const j = (await (await fetch(`${srv.url}/api/public/hd/jobs/${id}`)).json()) as { status: string; error: string | null };
+    expect(j.status).toBe("failed");
+    expect(j.error).toContain("3 fail");
+  }, 60_000);
 });
 

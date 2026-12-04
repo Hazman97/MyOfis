@@ -4,9 +4,11 @@ MyOfis generates photos and backgrounds locally on the owner's GPU (RTX 3060 12 
 
 ## When ComfyUI runs (On-demand lifecycle)
 - **Never stays running in the background:** ComfyUI starts only on the first `image_generate` request (`python_embeded\python.exe -s ComfyUI\main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch`).
-- **Auto-stop after 5 idle minutes:** once no image jobs are active for 5 minutes, the runner calls `POST /free { unload_models: true, free_memory: true }` and stops the process tree (`killTree`), returning VRAM to ~1 GB and closing port 8188.
-- **Runner exit:** stopping the runner also stops ComfyUI immediately.
-- **One GPU job at a time:** a runner-wide FIFO GPU mutex (`withGpuLock`) serialises `image_generate`, Whisper (`video_transcribe`, `meeting_transcribe`), and NVENC encodes (`video_edit` / `video_hd`).
+- **After each generation:** calls `POST /free { unload_models: true, free_memory: true }` right after saving the PNG so ~9 GB of model weights are not held resident during idle minutes (reloading on the next request takes ~10 s).
+- **Auto-stop after 5 idle minutes:** stops the ComfyUI process tree (`killTree`), closing port 8188.
+- **Runner exit & startup cleanup:** stopping the runner (`SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK`) awaits `stopComfy()`, with a synchronous `killComfyNow()` fallback on `process.on("exit")` and stale PID-file cleanup on runner startup.
+- **One GPU job at a time:** a runner-wide FIFO GPU mutex (`withGpuLock`) serialises `image_generate`, Whisper (`video_transcribe`, `meeting_transcribe`), and NVENC encodes (`video_edit`, `video_hd`, `explainer_render`).
+- **Note on Public Video HD (`/video-hd/public`):** Public HD encodes run inside the **hub** process (a separate OS process outside the runner's `withGpuLock`). When the owner is gaming on the same PC, Public HD should use software `libx264` or be paused in Settings → Public Video HD.
 
 ## Game Guard (VRAM & GPU utilization)
 Z-Image Turbo uses ~11.5 GB of 12 GB VRAM. Before every generation, the runner queries `nvidia-smi`:

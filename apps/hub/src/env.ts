@@ -35,6 +35,8 @@ const EnvSchema = z
     FACEBOOK_GRAPH_BASE: z.string().default("https://graph.facebook.com/v21.0"),
     THREADS_GRAPH_BASE: z.string().default("https://graph.threads.net/v1.0"),
     ZERNIO_API_BASE: z.string().default("https://zernio.com/api/v1"),
+    /** Tests point Gmail API calls at a fake Google server. */
+    GOOGLE_API_BASE: z.string().default("https://gmail.googleapis.com"),
     /** Tests point the OpenCut watcher at a fake GitHub API. */
     OPENCUT_API_BASE: z.string().default("https://api.github.com"),
     BACKUP_DIR: z.string().default("./data/backups"),
@@ -110,6 +112,7 @@ export interface HubConfig {
   facebookGraphBase: string;
   threadsGraphBase: string;
   zernioApiBase: string;
+  googleApiBase: string;
   telegramApiBase: string;
   seed: {
     anthropicApiKey: string;
@@ -168,6 +171,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     facebookGraphBase: e.FACEBOOK_GRAPH_BASE.replace(/\/$/, ""),
     threadsGraphBase: e.THREADS_GRAPH_BASE.replace(/\/$/, ""),
     zernioApiBase: e.ZERNIO_API_BASE.replace(/\/$/, ""),
+    googleApiBase: e.GOOGLE_API_BASE.replace(/\/$/, ""),
     telegramApiBase: e.TELEGRAM_API_BASE.replace(/\/$/, ""),
     seed: {
       anthropicApiKey: e.ANTHROPIC_API_KEY,

@@ -28,11 +28,18 @@ import {
   hdOutputsFor,
   hdPlan,
   storyParts,
+  watermarkOverlaySpec,
+  buildCropXExpr,
+  type HdBrandOption,
   type VideoPreset,
   type VideoPresetId,
   emojiFontName,
   wrapAssEmoji,
+  renderDesignPages,
+  DEFAULT_BRAND_KIT,
+  type BrandKit,
 } from "@agent-office/shared";
+import { embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
 import { scrubbedEnv } from "./safety.ts";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
 
@@ -154,10 +161,25 @@ export function buildEditArgs(plan: EditPlan, inputs: ClipInput[], encoder: Enco
     args.push("-i", ovIn.file);
   });
   const parts: string[] = [];
-  const frame = (src: string, dst: string, fitMode: "crop" | "blur" | "pad", preCrop?: string | null) => {
+  const frame = (
+    src: string,
+    dst: string,
+    fitMode: "crop" | "blur" | "pad",
+    preCrop?: string | null,
+    reframe?: { keyframes: { t: number; x: number }[] } | null,
+    probeSize?: { width: number; height: number },
+  ) => {
     const s = preCrop ? `${src}crop=${preCrop},` : src;
     if (preset.keep_aspect) {
       return `${s}scale='if(gt(iw,ih),${W},if(eq(iw,ih),720,-2))':'if(lt(iw,ih),${H},if(eq(iw,ih),720,-2))'${dst}`;
+    }
+    if (fitMode === "crop" && reframe?.keyframes?.length && probeSize && probeSize.width > 0 && probeSize.height > 0) {
+      const cropH = Math.max(2, Math.floor(probeSize.height / 2) * 2);
+      const cropW = Math.max(2, Math.min(probeSize.width, Math.floor((cropH * (W / H)) / 2) * 2));
+      if (probeSize.width > cropW) {
+        const xExpr = buildCropXExpr(reframe.keyframes, Math.round((probeSize.width - cropW) / 2));
+        return `${s}crop=${cropW}:${cropH}:x='${xExpr}':y=0,scale=${W}:${H}${dst}`;
+      }
     }
     if (fitMode === "crop") return `${s}scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}${dst}`;
     if (fitMode === "pad") return `${s}scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black${dst}`;
@@ -167,7 +189,7 @@ export function buildEditArgs(plan: EditPlan, inputs: ClipInput[], encoder: Enco
   plan.clips.forEach((c, i) => {
     const fitMode = c.fit ?? plan.fit;
     const preCrop = c.crop ?? inputs[i]?.crop ?? null;
-    parts.push(frame(`[${i}:v]setpts=(PTS-STARTPTS)/${c.speed},`, `[f${i}]`, fitMode, preCrop));
+    parts.push(frame(`[${i}:v]setpts=(PTS-STARTPTS)/${c.speed},`, `[f${i}]`, fitMode, preCrop, c.reframe, inputs[i]?.probe));
     if (c.zoom === "none") parts.push(`[f${i}]setsar=1,fps=${plan.fps},format=yuv420p[v${i}]`);
     else {
       // Ken Burns: grow (or shrink) the picture by 12 % over the clip, centred, frame by frame
@@ -927,7 +949,7 @@ export const HD_PRESET: Record<HdTarget, VideoPresetId> = {
   whatsapp_status: "whatsapp_v",
 };
 
-/** Detect silence midpoints to use as preferred Story split points near 60 s. */
+/** Detect silence midpoints first, then scene changes, as preferred Story split points near 60 s (039 review #4). */
 export async function detectStoryCutPoints(
   bin: string,
   inputFile: string,
@@ -936,6 +958,7 @@ export async function detectStoryCutPoints(
   duration: number,
   inputFormat?: "mov" | "matroska",
 ): Promise<number[]> {
+  const silences: number[] = [];
   try {
     const args = [
       bin,
@@ -952,11 +975,56 @@ export async function detectStoryCutPoints(
       "-",
     ];
     const r = await spawn(args, cwd, signal, undefined, 120_000);
-    if (r.code !== 0) return [];
-    return parseSilences(r.stderr, duration).map((s) => Math.round(((s.s + s.e) / 2) * 1000) / 1000);
+    if (r.code === 0) {
+      for (const s of parseSilences(r.stderr, duration)) {
+        silences.push(Math.round(((s.s + s.e) / 2) * 1000) / 1000);
+      }
+    }
   } catch {
-    return [];
+    /* ignore silence detection failure */
   }
+  const scenes: number[] = [];
+  try {
+    const args = [
+      bin,
+      "-hide_banner",
+      "-nostdin",
+      ...(inputFormat ? ["-f", inputFormat] : []),
+      "-i",
+      inputFile,
+      "-an",
+      "-vf",
+      "scale=320:-2,select='gt(scene,0.32)',showinfo",
+      "-f",
+      "null",
+      "-",
+    ];
+    const r = await spawn(args, cwd, signal, undefined, 120_000);
+    if (r.code === 0) {
+      for (const m of r.stderr.matchAll(/pts_time:([\d.]+)/g)) {
+        const t = Math.round(Number(m[1]) * 1000) / 1000;
+        if (Number.isFinite(t) && t > 0 && t < duration && !silences.some((s) => Math.abs(s - t) < 1)) {
+          scenes.push(t);
+        }
+      }
+    }
+  } catch {
+    /* ignore scene detection failure */
+  }
+  // Silence points first, then scene-change points (storyParts prefers earlier/closer cuts)
+  return [...silences, ...scenes];
+}
+
+/** Compute exact output frame dimensions (even pixels) for a target preset + source probe. Pure. */
+export function hdOutputSize(before: Pick<VideoProbe, "width" | "height">, target: HdTarget): { width: number; height: number } {
+  const preset = VIDEO_PRESETS[HD_PRESET[target]];
+  if (!preset.keep_aspect) return { width: preset.width, height: preset.height };
+  const maxEdge = preset.width;
+  const srcW = Math.max(2, before.width || maxEdge);
+  const srcH = Math.max(2, before.height || maxEdge);
+  const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+  const even = (n: number) => Math.max(2, Math.floor((n * scale) / 2) * 2);
+  return { width: even(srcW), height: even(srcH) };
 }
 
 /** Pure plan + ffmpeg argument builder for Video HD (shared by video_hd tool and PublicHd). */
@@ -968,18 +1036,118 @@ export function buildHdArgs(
   mode: TikTokHdMode,
   encoder: Encoder = "x264",
   segment?: { start: number; end: number },
-): { plan: ReturnType<typeof hdPlan>; args: string[]; editPlan: EditPlan | null } {
-  const plan = hdPlan(before, target, mode);
-  if (plan.mode === "remux" && !segment) {
-    return { plan, args: remuxArgs(inputFile, outFile), editPlan: null };
+  brand?: HdBrandOption,
+): { plan: ReturnType<typeof hdPlan>; args: string[]; editPlan: EditPlan | null; finishedSeconds: number } {
+  const plan = hdPlan(before, target, mode, brand);
+  const mainDur = segment ? Math.max(0.1, round2(segment.end - segment.start)) : before.duration;
+  const hasWatermark = Boolean(brand?.watermark?.enabled && brand?.logoFile);
+  const introSec = brand?.intro?.enabled && brand?.intro?.cardFile ? Math.max(1, Math.min(3, brand.intro.seconds)) : 0;
+  const outroSec = brand?.outro?.enabled && brand?.outro?.cardFile ? Math.max(1, Math.min(4, brand.outro.seconds)) : 0;
+  const totalSec = round2(mainDur + introSec + outroSec);
+
+  if (!hasWatermark && introSec === 0 && outroSec === 0) {
+    if (plan.mode === "remux" && !segment) {
+      return { plan, args: remuxArgs(inputFile, outFile), editPlan: null, finishedSeconds: totalSec };
+    }
+    const clip = segment ? { video: 1, start: segment.start, end: segment.end } : { video: 1 };
+    const editPlan = EditPlan.parse({ clips: [clip], preset: HD_PRESET[target], fit: plan.fit, fps: plan.fps, name: "hd" });
+    const args = buildEditArgs(editPlan, [{ file: inputFile, probe: before, crop: null }], encoder, outFile, null);
+    return {
+      plan: segment ? { ...plan, mode: "reencode", reasons: plan.reasons.length ? plan.reasons : ["split into ≤ 60 s Story parts"] } : plan,
+      args,
+      editPlan,
+      finishedSeconds: totalSec,
+    };
   }
+
+  const preset = VIDEO_PRESETS[HD_PRESET[target]];
+  const { width: W, height: H } = hdOutputSize(before, target);
+  const args: string[] = ["-hide_banner", "-nostdin", "-y"];
+  if (segment) args.push("-ss", String(segment.start), "-t", String(mainDur));
+  args.push("-i", inputFile);
+
+  let nextIdx = 1;
+  let logoIdx = -1;
+  let introIdx = -1;
+  let outroIdx = -1;
+  if (hasWatermark) {
+    logoIdx = nextIdx++;
+    args.push("-i", brand!.logoFile!);
+  }
+  if (introSec > 0) {
+    introIdx = nextIdx++;
+    args.push("-loop", "1", "-t", String(introSec), "-framerate", String(plan.fps), "-i", brand!.intro!.cardFile!);
+  }
+  if (outroSec > 0) {
+    outroIdx = nextIdx++;
+    args.push("-loop", "1", "-t", String(outroSec), "-framerate", String(plan.fps), "-i", brand!.outro!.cardFile!);
+  }
+
+  const parts: string[] = [];
+  if (preset.keep_aspect) {
+    parts.push(`[0:v]scale=${W}:${H},fps=${plan.fps},setsar=1,setpts=PTS-STARTPTS[vmain0]`);
+  } else if (plan.fit === "blur") {
+    parts.push("[0:v]split=2[bg][fg]");
+    parts.push(`[bg]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:6,setsar=1[b]`);
+    parts.push(`[fg]scale=${W}:${H}:force_original_aspect_ratio=decrease,setsar=1[f]`);
+    parts.push(`[b][f]overlay=(W-w)/2:(H-h)/2,fps=${plan.fps},setsar=1,setpts=PTS-STARTPTS[vmain0]`);
+  } else {
+    parts.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},fps=${plan.fps},setsar=1,setpts=PTS-STARTPTS[vmain0]`);
+  }
+
+  if (hasWatermark) {
+    const wm = watermarkOverlaySpec(W, H, brand!.watermark!);
+    parts.push(`[${logoIdx}:v]scale=${wm.logoW}:-1,format=rgba,colorchannelmixer=aa=${wm.opacity}[wm]`);
+    parts.push(`[vmain0][wm]overlay=x=${wm.x}:y=${wm.y},format=yuv420p[vmain]`);
+  } else {
+    parts.push("[vmain0]format=yuv420p[vmain]");
+  }
+
+  if (before.has_audio) {
+    parts.push("[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[amain]");
+  } else {
+    parts.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${mainDur}[amain]`);
+  }
+
+  if (introSec > 0 || outroSec > 0) {
+    const concatIn: string[] = [];
+    if (introSec > 0) {
+      parts.push(`[${introIdx}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${plan.fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[vintro]`);
+      parts.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${introSec}[aintro]`);
+      concatIn.push("[vintro][aintro]");
+    }
+    concatIn.push("[vmain][amain]");
+    if (outroSec > 0) {
+      parts.push(`[${outroIdx}:v]scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${plan.fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[voutro]`);
+      parts.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${outroSec}[aoutro]`);
+      concatIn.push("[voutro][aoutro]");
+    }
+    parts.push(`${concatIn.join("")}concat=n=${concatIn.length}:v=1:a=1[vo][ac]`);
+    parts.push(before.has_audio ? "[ac]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[ao]" : "[ac]anull[ao]");
+  } else {
+    parts.push("[vmain]null[vo]");
+    parts.push(before.has_audio ? "[amain]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[ao]" : "[amain]anull[ao]");
+  }
+
+  args.push("-filter_complex", parts.join(";"), "-map", "[vo]", "-map", "[ao]");
+  const max = Math.min(preset.max_mbps, HD_TARGETS[target].max_mbps);
+  const gop = String(plan.fps * 2);
+  const targetMbps = Math.round(max * 0.75);
+  if (encoder === "nvenc") {
+    args.push("-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "21", "-b:v", `${targetMbps}M`, "-maxrate", `${max}M`, "-bufsize", `${max * 2}M`, "-profile:v", "high", "-spatial-aq", "1", "-g", gop, "-bf", "2");
+  } else {
+    args.push("-c:v", "libx264", "-preset", "medium", "-crf", "20", "-maxrate", `${max}M`, "-bufsize", `${max * 2}M`, "-profile:v", "high", "-level", "4.2", "-g", gop);
+  }
+  args.push("-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", `${preset.audio_kbps}k`, "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "-max_muxing_queue_size", "2048");
+  args.push("-progress", "pipe:1", "-nostats", outFile);
+
   const clip = segment ? { video: 1, start: segment.start, end: segment.end } : { video: 1 };
   const editPlan = EditPlan.parse({ clips: [clip], preset: HD_PRESET[target], fit: plan.fit, fps: plan.fps, name: "hd" });
-  const args = buildEditArgs(editPlan, [{ file: inputFile, probe: before, crop: null }], encoder, outFile, null);
   return {
     plan: segment ? { ...plan, mode: "reencode", reasons: plan.reasons.length ? plan.reasons : ["split into ≤ 60 s Story parts"] } : plan,
     args,
     editPlan,
+    finishedSeconds: totalSec,
   };
 }
 
@@ -1013,12 +1181,126 @@ interface HdFileOutput {
   after: { size: string; fps: number; codec: string; mb: number; seconds: number };
 }
 
+/** Resolve project brand kit, download logo (room-scoped), and render intro/outro video_card PNGs if enabled. */
+async function prepareBrandForHd(
+  ctx: ToolContext,
+  before: VideoProbe,
+  target: HdTarget,
+  dir: string,
+  projectRef?: string,
+): Promise<{ brandOpt?: HdBrandOption; warnings: string[] }> {
+  const pc = ctx.projectContext;
+  const p = pc?.projects.length
+    ? projectRef
+      ? pc.projects.find((x) => x.slug === projectRef || x.id === projectRef)
+      : pc.projects.find((x) => x.id === ctx.projectId) ?? pc.projects[0]
+    : undefined;
+  const brand: BrandKit = p?.brief?.brand ?? DEFAULT_BRAND_KIT;
+  const v = brand.video;
+  const wantWm = Boolean(v?.watermark?.enabled);
+  const wantIntro = Boolean(v?.intro?.enabled);
+  const wantOutro = Boolean(v?.outro?.enabled);
+  if (!wantWm && !wantIntro && !wantOutro) return { warnings: [] };
+
+  const warnings: string[] = [];
+  let logoFile: string | null = null;
+  let logoDataUrl: string | null = null;
+  if (brand.logo_upload_id) {
+    const dest = join(dir, "brand-logo.png");
+    try {
+      await ctx.downloadAttachment(brand.logo_upload_id, dest);
+      if (existsSync(dest) && statSync(dest).size > 0) {
+        logoFile = dest;
+        logoDataUrl = `data:image/png;base64,${readFileSync(dest).toString("base64")}`;
+      }
+    } catch {
+      // Missing or inaccessible logo: skip watermark with a note, never fail the render.
+    }
+  }
+
+  const { width: W, height: H } = hdOutputSize(before, target);
+  const projectName = (p?.name ?? "").trim();
+  const renderCard = async (kind: "intro" | "outro", title: string, subtitle: string): Promise<string | null> => {
+    try {
+      const fontCss = embedBrandFontsCss(brand);
+      const rendered = renderDesignPages("video_card", brand, { title, subtitle }, "story", {
+        fontCss,
+        logoDataUrl,
+        projectName,
+        width: W,
+        height: H,
+      });
+      const htmlPath = join(dir, `brand-${kind}.html`);
+      const pngPath = join(dir, `brand-${kind}.png`);
+      writeFileSync(htmlPath, rendered.pages[0]!, "utf8");
+      await renderHtmlToPng({ htmlPath, width: W, height: H, outPath: pngPath, cwd: dir, signal: ctx.signal });
+      return pngPath;
+    } catch (err) {
+      warnings.push(`Kad ${kind} gagal dijana (${(err as Error).message}); dilangkau.`);
+      return null;
+    }
+  };
+
+  let introCard: string | null = null;
+  let outroCard: string | null = null;
+  if (wantIntro) {
+    introCard = await renderCard("intro", projectName || brand.handle || "MyOfis", brand.handle && brand.handle !== projectName ? brand.handle : "");
+  }
+  if (wantOutro) {
+    const outroText = v.outro.text?.trim() || projectName || brand.handle || "Terima kasih!";
+    outroCard = await renderCard("outro", outroText, brand.handle && brand.handle !== outroText ? brand.handle : projectName && projectName !== outroText ? projectName : "");
+  }
+
+  const brandOpt: HdBrandOption = {
+    watermark: wantWm ? v.watermark : undefined,
+    logoFile,
+    intro: wantIntro && introCard ? { enabled: true, seconds: v.intro.seconds, cardFile: introCard } : undefined,
+    outro: wantOutro && outroCard ? { enabled: true, seconds: v.outro.seconds, cardFile: outroCard } : undefined,
+  };
+  return { brandOpt, warnings };
+}
+
+/** Run ffmpeg for buildHdArgs with GPU lock + NVENC -> x264 fallback. */
+async function execHdRender(
+  bin: string,
+  inputFile: string,
+  outFile: string,
+  before: VideoProbe,
+  target: HdTarget,
+  mode: TikTokHdMode,
+  dir: string,
+  ctx: ToolContext,
+  segment?: { start: number; end: number },
+  brand?: HdBrandOption,
+): Promise<{ plan: ReturnType<typeof hdPlan>; editPlan: EditPlan | null }> {
+  if (nvencOk === null) {
+    nvencOk = (await spawn([bin, "-hide_banner", "-encoders"], dir, ctx.signal, undefined, 30_000)).stdout.includes("h264_nvenc");
+  }
+  const runWith = (enc: Encoder) => {
+    const built = buildHdArgs(inputFile, outFile, before, target, mode, enc, segment, brand);
+    return { built, run: () => spawn([bin, ...built.args], dir, ctx.signal) };
+  };
+  let encoder: Encoder = nvencOk ? "nvenc" : "x264";
+  let attempt = runWith(encoder);
+  let r = encoder === "nvenc" ? await withGpuLock("video_hd:nvenc", attempt.run) : await attempt.run();
+  if (r.code !== 0 && encoder === "nvenc" && !ctx.signal.aborted) {
+    nvencOk = false;
+    encoder = "x264";
+    attempt = runWith("x264");
+    r = await attempt.run();
+  }
+  if (r.code !== 0) throw new ToolDenied(`ffmpeg failed: ${r.stderr.slice(-600)}`);
+  return { plan: attempt.built.plan, editPlan: attempt.built.editPlan };
+}
+
 async function runVideoHd(
   video: number,
   target: HdTarget,
   mode: TikTokHdMode,
   ctx: ToolContext,
   covers?: SocialPlacement[],
+  brandEnabled = false,
+  projectRef?: string,
 ): Promise<{ summary: string; output: HdFileOutput & { files?: HdFileOutput[] } }> {
   const bin = ffmpegBin();
   if (!bin) throw new ToolDenied("ffmpeg is not installed on the runner PC (ffmpeg.org). Tell the owner.");
@@ -1026,46 +1308,83 @@ async function runVideoHd(
   const before = await probe(ctx, file);
   const facts = (p: VideoProbe) => ({ size: `${p.width}×${p.height}`, fps: p.fps, codec: p.video_codec, mb: round2(p.size_bytes / 1024 ** 2), seconds: p.duration });
   const label = HD_TARGETS[target].label;
-  // already prepared for this target: use that very file, no second copy or re-encode
+  const dir = mediaDir(ctx);
+
+  const preparedBrand = brandEnabled ? await prepareBrandForHd(ctx, before, target, dir, projectRef) : { brandOpt: undefined, warnings: [] };
+  const brandOpt = preparedBrand.brandOpt;
+  const hasActiveBrand = Boolean(
+    (brandOpt?.watermark?.enabled && brandOpt.logoFile) ||
+      (brandOpt?.intro?.enabled && brandOpt.intro.cardFile) ||
+      (brandOpt?.outro?.enabled && brandOpt.outro.cardFile),
+  );
+
+  // already prepared for this target: use that very file, no second copy or re-encode (unless brand overlay/cards requested)
   const attached = ctx.attachments[video - 1];
-  if (mode === "auto" && isHdPrepared(name, target) && attached && !(target === "story" && before.duration > STORY_MAX_SECONDS)) {
-    const plan = hdPlan(before, target, "remux");
+  if (!hasActiveBrand && mode === "auto" && isHdPrepared(name, target) && attached && !(target === "story" && before.duration > STORY_MAX_SECONDS)) {
+    const plan = hdPlan(before, target, "remux", brandOpt);
+    const warnings = [...plan.warnings, ...preparedBrand.warnings];
     return {
       summary: `${label}: ${name} is already prepared`,
-      output: { video_id: attached.id, target, ...(covers ? { covers } : {}), mode: "remux" as const, reasons: [] as string[], warnings: plan.warnings, before: facts(before), after: facts(before) },
+      output: { video_id: attached.id, target, ...(covers ? { covers } : {}), mode: "remux" as const, reasons: [] as string[], warnings, before: facts(before), after: facts(before) },
     };
   }
   let plan: ReturnType<typeof hdPlan>;
   try {
-    plan = hdPlan(before, target, mode);
+    plan = hdPlan(before, target, mode, brandOpt);
   } catch (err) {
     throw new ToolDenied((err as Error).message);
   }
+  const allWarnings = [...plan.warnings, ...preparedBrand.warnings];
   const base = name.replace(/\.[^.]+$/, "").replace(/[^\w.-]+/g, "_").slice(0, 60) || `video-${video}`;
   const outBase = `${base}${HD_SUFFIX[target]}`;
 
   // Story > 60 s: split into ≤ 60 s parts using silence cut points when available
   if (target === "story" && before.duration > STORY_MAX_SECONDS) {
-    const dir = mediaDir(ctx);
     const cuts = before.has_audio ? await detectStoryCutPoints(bin, file, dir, ctx.signal, before.duration) : [];
     const segs = storyParts(before.duration, cuts);
     const files: HdFileOutput[] = [];
     for (let idx = 0; idx < segs.length; idx++) {
       const seg = segs[idx]!;
       const partName = `${outBase}_${idx + 1}`;
-      const edit = EditPlan.parse({ clips: [{ video, start: seg.start, end: seg.end }], preset: HD_PRESET[target], fit: plan.fit, fps: plan.fps, name: partName });
-      const r = await videoEditTool.execute(edit, ctx);
-      const out = r.output as { video_id: string; file: string; size_mb: number };
-      const after = await probe(ctx, out.file);
+      // Story parts: intro on first part only, outro on last part only, watermark on every part
+      const partBrand: HdBrandOption | undefined = brandOpt
+        ? {
+            watermark: brandOpt.watermark,
+            logoFile: brandOpt.logoFile,
+            intro: idx === 0 ? brandOpt.intro : undefined,
+            outro: idx === segs.length - 1 ? brandOpt.outro : undefined,
+          }
+        : undefined;
+      const partHasBrand = Boolean(
+        (partBrand?.watermark?.enabled && partBrand.logoFile) ||
+          (partBrand?.intro?.enabled && partBrand.intro.cardFile) ||
+          (partBrand?.outro?.enabled && partBrand.outro.cardFile),
+      );
+      let videoId: string;
+      let outFile: string;
+      if (partHasBrand) {
+        outFile = `${partName}.mp4`;
+        const { editPlan } = await execHdRender(bin, file, outFile, before, target, mode, dir, ctx, seg, partBrand);
+        const up = await ctx.uploadVideo(join(dir, outFile), outFile, { plan: editPlan ?? EditPlan.parse({ clips: [{ video, start: seg.start, end: seg.end }], name: partName }), attachments: ctx.attachments });
+        ctx.renders.push({ id: up.id, name: outFile, content_type: "video/mp4" });
+        videoId = up.id;
+      } else {
+        const edit = EditPlan.parse({ clips: [{ video, start: seg.start, end: seg.end }], preset: HD_PRESET[target], fit: plan.fit, fps: plan.fps, name: partName });
+        const r = await videoEditTool.execute(edit, ctx);
+        const out = r.output as { video_id: string; file: string; size_mb: number };
+        videoId = out.video_id;
+        outFile = out.file;
+      }
+      const after = await probe(ctx, outFile);
       files.push({
-        video_id: out.video_id,
+        video_id: videoId,
         target,
         ...(covers ? { covers } : {}),
         part: idx + 1,
         parts: segs.length,
         mode: "reencode",
         reasons: plan.reasons.length ? plan.reasons : ["split into ≤ 60 s Story parts"],
-        warnings: plan.warnings,
+        warnings: allWarnings,
         before: facts(before),
         after: facts(after),
       });
@@ -1077,6 +1396,18 @@ async function runVideoHd(
     };
   }
 
+  if (hasActiveBrand) {
+    const outFile = `${outBase}.mp4`;
+    const { editPlan } = await execHdRender(bin, file, outFile, before, target, mode, dir, ctx, undefined, brandOpt);
+    const after = await probe(ctx, outFile);
+    const up = await ctx.uploadVideo(join(dir, outFile), outFile, { plan: editPlan ?? EditPlan.parse({ clips: [{ video }], name: outBase }), attachments: ctx.attachments });
+    ctx.renders.push({ id: up.id, name: outFile, content_type: "video/mp4" });
+    return {
+      summary: `${label} (re-encoded): ${outFile}`,
+      output: { video_id: up.id, target, ...(covers ? { covers } : {}), mode: "reencode" as const, reasons: plan.reasons, warnings: allWarnings, before: facts(before), after: facts(after) },
+    };
+  }
+
   if (plan.mode === "reencode") {
     const edit = EditPlan.parse({ clips: [{ video }], preset: HD_PRESET[target], fit: plan.fit, fps: plan.fps, name: outBase });
     const r = await videoEditTool.execute(edit, ctx);
@@ -1084,10 +1415,9 @@ async function runVideoHd(
     const after = await probe(ctx, out.file);
     return {
       summary: `${label} (re-encoded): ${out.file}`,
-      output: { video_id: out.video_id, target, ...(covers ? { covers } : {}), mode: "reencode" as const, reasons: plan.reasons, warnings: plan.warnings, before: facts(before), after: facts(after) },
+      output: { video_id: out.video_id, target, ...(covers ? { covers } : {}), mode: "reencode" as const, reasons: plan.reasons, warnings: allWarnings, before: facts(before), after: facts(after) },
     };
   }
-  const dir = mediaDir(ctx);
   const out = `${outBase}.mp4`;
   const r = await spawn([bin, ...remuxArgs(file, out)], dir, ctx.signal);
   if (r.code !== 0) throw new ToolDenied(`ffmpeg could not remux the video: ${r.stderr.slice(-400)}`);
@@ -1097,7 +1427,7 @@ async function runVideoHd(
   ctx.renders.push({ id: up.id, name: out, content_type: "video/mp4" });
   return {
     summary: `${label} (no re-encode): ${out}`,
-    output: { video_id: up.id, target, ...(covers ? { covers } : {}), mode: "remux" as const, reasons: plan.reasons, warnings: plan.warnings, before: facts(before), after: facts(after) },
+    output: { video_id: up.id, target, ...(covers ? { covers } : {}), mode: "remux" as const, reasons: plan.reasons, warnings: allWarnings, before: facts(before), after: facts(after) },
   };
 }
 
@@ -1105,13 +1435,15 @@ export const videoHdTool = defineTool({
   name: "video_hd",
   description:
     "Prepare a video for one target (vertical, story, feed_4x5, square, tiktok, whatsapp, whatsapp_status) or a list of social placements (tiktok, ig_reels, ig_story, ig_feed, fb_reels, fb_story, fb_feed, yt_shorts, threads, whatsapp, whatsapp_status). " +
-    "Platforms sharing the same format produce one file labeled with `covers`. Story clips over 60 s are split into ≤ 60 s parts.",
+    "Platforms sharing the same format produce one file labeled with `covers`. Story clips over 60 s are split into ≤ 60 s parts. Set brand: true to apply the project's Brand Kit watermark and intro/outro cards.",
   category: "write",
   input: z.object({
     video: z.number().int().min(1).max(10).describe("Which file (1 = first)"),
     target: HdTarget.optional(),
     placements: z.array(SocialPlacement).min(1).max(11).optional(),
     mode: TikTokHdMode.default("auto"),
+    brand: z.boolean().default(false).describe("Apply the project's Brand Kit watermark and intro/outro cards"),
+    project: z.string().max(64).optional().describe("Project slug/id to read the Brand Kit from (defaults to the job's project)"),
   }),
   risk: () => "safe",
   describe: (i) =>
@@ -1124,7 +1456,7 @@ export const videoHdTool = defineTool({
       const files: HdFileOutput[] = [];
       const summaries: string[] = [];
       for (const g of groups) {
-        const res = await runVideoHd(i.video, g.target, i.mode, ctx, g.covers);
+        const res = await runVideoHd(i.video, g.target, i.mode, ctx, g.covers, i.brand, i.project);
         summaries.push(res.summary);
         if (res.output.files?.length) files.push(...res.output.files);
         else files.push(res.output);
@@ -1139,7 +1471,7 @@ export const videoHdTool = defineTool({
         },
       };
     }
-    const res = await runVideoHd(i.video, i.target ?? "tiktok", i.mode, ctx);
+    const res = await runVideoHd(i.video, i.target ?? "tiktok", i.mode, ctx, undefined, i.brand, i.project);
     return { ok: true, ...res };
   },
 });

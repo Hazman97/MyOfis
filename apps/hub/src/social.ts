@@ -1,10 +1,20 @@
-import { eq } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, asc, eq, inArray, isNotNull } from "drizzle-orm";
 import { z } from "zod";
 import {
+  DEFAULT_DISABLED_ZERNIO_PLATFORMS,
+  EMPTY_QUEUE,
+  QueueConfig,
   ZERNIO_PLATFORMS,
   buildZernioPostBody,
+  defaultPlacementFor,
   freshFetch,
   isZernioPlatform,
+  nextSlots,
+  supportsFirstComment,
+  withSignature,
+  type AccountSignature,
+  type ContentDraft,
   type WebPost,
   type ZernioMediaItem,
   type ZernioPlatform,
@@ -28,7 +38,7 @@ import type { Publisher } from "./publisher.ts";
 export type SocialPlatform = ZernioPlatform;
 
 export const ProjectSocialAccountsInput = z.object({
-  accounts: z.record(z.enum(ZERNIO_PLATFORMS), z.string().max(100).nullable()),
+  accounts: z.partialRecord(z.enum(ZERNIO_PLATFORMS), z.string().max(100).nullable()),
 });
 
 export const FacebookSettingsInput = z.object({
@@ -50,8 +60,24 @@ export const ZernioConnectInput = z.object({
 });
 export const ZernioConnectionPatch = z.object({
   label: z.string().trim().min(1).max(60).optional(),
-  /** Per account: a name the owner knows it by, and on/off (off = never posted to). */
-  accounts: z.record(z.string().max(100), z.object({ label: z.string().trim().max(60).optional(), enabled: z.boolean().optional() })).optional(),
+  /** Per account: a name the owner knows it by, on/off (off = never posted to), and optional fixed signature. */
+  accounts: z
+    .record(
+      z.string().max(100),
+      z.object({
+        label: z.string().trim().max(60).optional(),
+        enabled: z.boolean().optional(),
+        signature: z
+          .object({
+            text: z.string().trim().max(300),
+            platforms_only: z.boolean().optional(),
+            position: z.literal("end").default("end"),
+          })
+          .nullable()
+          .optional(),
+      }),
+    )
+    .optional(),
 });
 export interface ZernioAccount {
   id: string;
@@ -63,6 +89,7 @@ export interface ZernioAccount {
   /** The owner's name for it (defaults to the display name). */
   label: string;
   enabled: boolean;
+  signature?: AccountSignature | null;
 }
 interface StoredZernio {
   id: string;
@@ -491,7 +518,13 @@ export class Social {
       key_enc: this.secrets.encrypt(data.api_key),
       key_hint: keyHint(data.api_key),
       profile_id,
-      accounts: found.filter((a) => !taken.has(a.id)).map((a) => ({ ...a, label: a.display_name || a.username, enabled: true })),
+      accounts: found
+        .filter((a) => !taken.has(a.id))
+        .map((a) => ({
+          ...a,
+          label: a.display_name || a.username,
+          enabled: !DEFAULT_DISABLED_ZERNIO_PLATFORMS.has(a.platform),
+        })),
       checked_at: new Date().toISOString(),
     };
     this.#saveConns(ws, [...conns, conn]);
@@ -689,7 +722,12 @@ export class Social {
     if (!c) throw new HttpError(404, "connection not found");
     const found = await this.#zernioAccounts(this.secrets.decrypt(c.key_enc));
     const old = new Map(c.accounts.map((a) => [a.id, a]));
-    c.accounts = found.map((a) => ({ ...a, label: old.get(a.id)?.label ?? (a.display_name || a.username), enabled: old.get(a.id)?.enabled ?? true }));
+    c.accounts = found.map((a) => ({
+      ...a,
+      label: old.get(a.id)?.label ?? (a.display_name || a.username),
+      enabled: old.get(a.id)?.enabled ?? !DEFAULT_DISABLED_ZERNIO_PLATFORMS.has(a.platform),
+      signature: old.get(a.id)?.signature ?? null,
+    }));
     c.checked_at = new Date().toISOString();
     this.#saveConns(ws, conns);
     return this.#publicConn(c);
@@ -706,6 +744,7 @@ export class Social {
       if (!a) throw new HttpError(404, `account ${accId} is not in this connection`);
       if (patch.label !== undefined) a.label = patch.label;
       if (patch.enabled !== undefined) a.enabled = patch.enabled;
+      if (patch.signature !== undefined) a.signature = patch.signature;
     }
     this.#saveConns(ws, conns);
     return this.#publicConn(c);
@@ -755,7 +794,7 @@ export class Social {
       return null;
     }
 
-    if (usable.length === 1) {
+    if (platform === "tiktok" && usable.length === 1) {
       const pick = usable[0]!;
       return { apiKey: this.secrets.decrypt(pick.c.key_enc), accountId: pick.a.id, connId: pick.c.id };
     }
@@ -796,6 +835,175 @@ export class Social {
   /** Backwards-compatible wrapper for TikTok drafts. */
   canPostTikTok(draft: { project_id: string; meta?: { social_account?: string | null } | null }): boolean {
     return this.canPost({ ...draft, platform: "tiktok" });
+  }
+
+  // ---------------------------------------------------------------- Posting queue (Task 048 Part A)
+
+  /** Whether `accountId` belongs to `ws` (a Zernio account in this room, or a project target `project:<id>:<kind>`). */
+  ownsAccount(ws: string, accountId: string): boolean {
+    if (this.#conns(ws).some((c) => c.accounts.some((a) => a.id === accountId))) return true;
+    const pm = accountId.match(/^project:([^:]+):(facebook|web_post|instagram|threads|tiktok)$/);
+    if (pm) {
+      const p = this.db.select({ id: projects.id, workspace_id: projects.workspace_id }).from(projects).where(eq(projects.id, pm[1]!)).get();
+      return !!p && p.workspace_id === ws;
+    }
+    // Legacy per-project TikTok account id
+    const roomProjects = this.db.select({ id: projects.id }).from(projects).where(eq(projects.workspace_id, ws)).all();
+    for (const p of roomProjects) {
+      if (this.#tt(p.id)?.accountId === accountId) return true;
+    }
+    return false;
+  }
+
+  #queueKey(ws: string, accountId: string) {
+    return `queue.${ws}.${accountId}`;
+  }
+
+  /** Resolve which queue account id a draft belongs to (null when unrouted). */
+  queueAccountIdFor(draft: { project_id: string; platform: string; kind?: string; meta?: Partial<WebPost> | null }, ws?: string): string | null {
+    if (draft.kind === "web_post") return `project:${draft.project_id}:web_post`;
+    if (draft.meta?.social_account) return draft.meta.social_account;
+    if (!isZernioPlatform(draft.platform)) return null;
+    const room = ws ?? this.#wsOf(draft.project_id);
+    const target = this.#socialTarget(room, draft.platform, null, draft.project_id);
+    if (target) return target.accountId;
+    if (this.#canUseLegacyMeta(draft)) return `project:${draft.project_id}:${draft.platform}`;
+    return null;
+  }
+
+  #readQueue(ws: string, accountId: string): QueueConfig {
+    const row = this.db.select().from(settings).where(eq(settings.key, this.#queueKey(ws, accountId))).get();
+    const parsed = QueueConfig.safeParse(row?.value);
+    return parsed.success ? parsed.data : EMPTY_QUEUE;
+  }
+
+  #scheduledForAccount(tx: Db, ws: string, accountId: string) {
+    const rows = tx
+      .select()
+      .from(contentDrafts)
+      .where(
+        and(
+          eq(contentDrafts.workspace_id, ws),
+          inArray(contentDrafts.status, ["approved", "edited"]),
+          isNotNull(contentDrafts.publish_at),
+        ),
+      )
+      .orderBy(asc(contentDrafts.publish_at), asc(contentDrafts.created_at))
+      .all();
+    return rows.filter((r) => this.queueAccountIdFor({ project_id: r.project_id, platform: r.platform, kind: r.kind, meta: r.meta }, ws) === accountId);
+  }
+
+  getQueue(ws: string, accountId: string, now = new Date()): { queue: QueueConfig; next: string[]; taken: string[] } {
+    if (!this.ownsAccount(ws, accountId)) throw new HttpError(404, "account not found");
+    const queue = this.#readQueue(ws, accountId);
+    const taken = this.#scheduledForAccount(this.db, ws, accountId).map((r) => r.publish_at!);
+    return { queue, next: nextSlots(queue, taken, now, 10), taken };
+  }
+
+  setQueue(ws: string, accountId: string, input: unknown, now = new Date()): { queue: QueueConfig; next: string[]; taken: string[] } {
+    if (!this.ownsAccount(ws, accountId)) throw new HttpError(404, "account not found");
+    const queue = QueueConfig.parse(input);
+    const k = this.#queueKey(ws, accountId);
+    this.db.insert(settings).values({ key: k, value: queue }).onConflictDoUpdate({ target: settings.key, set: { value: queue } }).run();
+    return this.getQueue(ws, accountId, now);
+  }
+
+  /**
+   * Atomically approve a pending draft into the next free slot of its account's queue.
+   * Runs inside a SQLite transaction so concurrent calls never double-book a slot.
+   */
+  queueDraft(draftId: string, ws: string, canPublish: (d: ContentDraft) => boolean, now = new Date()): ContentDraft {
+    const updated = this.store.transact((tx, emit) => {
+      const row = tx.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
+      if (!row || row.workspace_id !== ws) throw new HttpError(404, "draft not found");
+      if (row.status !== "draft") throw new HttpError(409, `draft is already ${row.status}`);
+      const draft = toDraft(row);
+      if (!canPublish(draft)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
+      const accountId = this.queueAccountIdFor(draft, ws);
+      if (!accountId) throw new HttpError(400, "select a social account for this draft first");
+
+      const qRow = tx.select().from(settings).where(eq(settings.key, this.#queueKey(ws, accountId))).get();
+      const parsed = QueueConfig.safeParse(qRow?.value);
+      const queue = parsed.success ? parsed.data : EMPTY_QUEUE;
+      if (!queue.slots.length) throw new HttpError(400, "set posting times first");
+      if (queue.paused) throw new HttpError(400, "posting queue is paused for this account");
+
+      const taken = this.#scheduledForAccount(tx, ws, accountId).map((r) => r.publish_at!);
+      const slot = nextSlots(queue, taken, now, 1)[0];
+      if (!slot) throw new HttpError(400, "no free posting slots in the next 60 days");
+
+      const publishAtUtc = new Date(slot).toISOString();
+      const r = tx
+        .update(contentDrafts)
+        .set({ status: "approved", decided_at: now.toISOString(), publish_at: publishAtUtc })
+        .where(eq(contentDrafts.id, draftId))
+        .returning()
+        .get()!;
+      emit({ type: "draft.decided", payload: { draft_id: draftId, status: "approved" } }, { agent_id: row.agent_id });
+      return r;
+    });
+    return toDraft(updated);
+  }
+
+  /**
+   * "Rapatkan queue": move future queued/scheduled drafts for an account up into earlier free slots.
+   */
+  compactQueue(ws: string, accountId: string, now = new Date()): { moved: number; drafts: ContentDraft[] } {
+    if (!this.ownsAccount(ws, accountId)) throw new HttpError(404, "account not found");
+    const queue = this.#readQueue(ws, accountId);
+    if (!queue.slots.length) throw new HttpError(400, "set posting times first");
+
+    return this.store.transact((tx) => {
+      const nowIso = now.toISOString();
+      const future = this.#scheduledForAccount(tx, ws, accountId).filter((r) => r.publish_at! > nowIso);
+      if (!future.length) return { moved: 0, drafts: [] };
+
+      const slots = nextSlots(queue, [], now, future.length, { ignorePaused: true });
+      let moved = 0;
+      const out: ContentDraft[] = [];
+      for (let i = 0; i < future.length; i++) {
+        const row = future[i]!;
+        const target = slots[i] ? new Date(slots[i]!).toISOString() : row.publish_at!;
+        if (target !== row.publish_at) {
+          const r = tx.update(contentDrafts).set({ publish_at: target }).where(eq(contentDrafts.id, row.id)).returning().get()!;
+          moved++;
+          out.push(toDraft(r));
+        } else {
+          out.push(toDraft(row));
+        }
+      }
+      return { moved, drafts: out };
+    });
+  }
+
+  // ---------------------------------------------------------------- Duplicate-content hash guard (30 days)
+
+  #hashKey(ws: string, accountId: string) {
+    return `social.posted_hashes.${ws}.${accountId}`;
+  }
+
+  /** Record a file's SHA-256 hash as posted to `(ws, accountId)`, pruning entries older than 30 days. */
+  recordPostedHash(ws: string, accountId: string, hash: string, draftId: string, now = Date.now()): void {
+    const k = this.#hashKey(ws, accountId);
+    const cutoff = now - 30 * 86_400_000;
+    const prev = (this.db.select().from(settings).where(eq(settings.key, k)).get()?.value as { hash: string; at: number; draft_id: string }[] | undefined) ?? [];
+    const next = [...prev.filter((e) => e.at >= cutoff && e.hash !== hash), { hash, at: now, draft_id: draftId }].slice(-500);
+    this.db.insert(settings).values({ key: k, value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } }).run();
+  }
+
+  /** True if `hash` was already posted to `(ws, accountId)` within the last 30 days. */
+  hasRecentHash(ws: string, accountId: string, hash: string, now = Date.now()): boolean {
+    const k = this.#hashKey(ws, accountId);
+    const cutoff = now - 30 * 86_400_000;
+    const prev = (this.db.select().from(settings).where(eq(settings.key, k)).get()?.value as { hash: string; at: number; draft_id: string }[] | undefined) ?? [];
+    return prev.some((e) => e.at >= cutoff && e.hash === hash);
+  }
+
+  /** Compute SHA-256 hex digest of an upload's bytes on disk (null if missing). */
+  uploadHash(uploadId: string): string | null {
+    const f = this.publisher.readUpload(uploadId);
+    if (!f) return null;
+    return createHash("sha256").update(f.bytes).digest("hex");
   }
 
   #wsOf(projectId: string): string {
@@ -1093,17 +1301,37 @@ export class Social {
         tiktokPrivacy = !levels.length || levels.includes("PUBLIC_TO_EVERYONE") ? "PUBLIC_TO_EVERYONE" : levels[0]!;
       }
 
+      const accObj = this.#conns(ws).flatMap((c) => c.accounts).find((a) => a.id === cfg.accountId);
+      const signedBody = withSignature(row.body, accObj?.signature ?? null, platform).caption;
       const payload = buildZernioPostBody(
-        { platform, title: row.title, body: row.body, meta },
+        { platform, title: row.title, body: signedBody, meta },
         { accountId: cfg.accountId, mediaItems, tiktokPrivacy },
       );
 
-      type PostOut = { post?: { _id?: string; status?: string; platforms?: { status?: string; platformPostUrl?: string | null; errorMessage?: string }[] } };
+      type PostOut = {
+        post?: {
+          _id?: string;
+          status?: string;
+          platforms?: { status?: string; platformPostUrl?: string | null; errorMessage?: string; firstCommentError?: string }[];
+        };
+      };
       const { status, body } = await this.#zernio<PostOut>(cfg.apiKey, "/posts", { method: "POST", body: payload });
       const plat = body.post?.platforms?.[0];
       // 207 = Zernio accepted the request but the post failed
       if (status === 207 || body.post?.status === "failed" || plat?.status === "failed") {
         throw new Error(plat?.errorMessage ?? `${platLabel} refused the post`);
+      }
+      // Record first_comment_status on draft meta (Task 051)
+      const requestedFc = (meta?.first_comment ?? "").trim();
+      if (requestedFc) {
+        const placement = defaultPlacementFor({ platform, title: row.title, body: row.body, meta });
+        const fcStatus: NonNullable<WebPost["first_comment_status"]> = !supportsFirstComment(platform, placement)
+          ? { status: "not_supported", message: `${platLabel} tidak menyokong komen pertama melalui Zernio` }
+          : plat?.firstCommentError
+            ? { status: "failed", message: plat.firstCommentError.slice(0, 300) }
+            : { status: "posted" };
+        const nextMeta = { ...(meta ?? { post_type: "social", excerpt: "", tags: [], event_date: "", event_time: "", location: "", video_url: "", cover_upload_id: null, video_upload_id: null, social_account: null, images: [] }), first_comment_status: fcStatus } as WebPost;
+        this.db.update(contentDrafts).set({ meta: nextMeta }).where(eq(contentDrafts.id, draftId)).run();
       }
       if (body.post?._id && !plat?.platformPostUrl) {
         const pending: PendingZernioPost = {
@@ -1120,6 +1348,10 @@ export class Social {
           .values({ key: `${ZERNIO_PENDING}${draftId}`, value: pending })
           .onConflictDoUpdate({ target: settings.key, set: { value: pending } })
           .run();
+      }
+      if (meta?.video_upload_id) {
+        const h = this.uploadHash(meta.video_upload_id);
+        if (h) this.recordPostedHash(ws, cfg.accountId, h, draftId);
       }
       return this.#finish(draftId, row.agent_id, plat?.platformPostUrl ?? "posted", null);
     } catch (err) {

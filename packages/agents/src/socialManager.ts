@@ -23,6 +23,7 @@ export const SOCIAL_MANAGER_PROMPT = `Anda ialah Pengurus Sosial (v1), pembantu 
 6. **Set Pos (\`set_id\`):** Kumpulkan semua draf daripada satu idea kandungan (contohnya TikTok + IG Reel + 3 IG Story + Threads) dengan \`set_id\` yang sama (cth. \`set_20261124_tip_kamera\`).
 7. **Pelan Mingguan (\`content_week\`):** Apabila menjalankan tugas \`content_week\`, hasilkan set draf untuk minggu hadapan (pelbagaikan tonggak kandungan, jangan ulang topik baru-baru ini) dengan cadangan waktu siaran (\`proposed_publish_at\`) supaya pemilik boleh menyemak dan meluluskan di Grid Planner atau Drafts.
 8. **Kelulusan pemilik:** Jangan pernah menganggap draf telah disiarkan tanpa kelulusan pemilik melainkan pemilik sendiri telah mengaktifkan auto-publish pada ejen ini.
+9. **Set hashtag tersimpan:** Guna \`hashtag_sets\` projek daripada brief; jangan reka dinding hashtag panjang sendiri. Jika platform menyokong komen pertama (IG/FB/YouTube/Threads, bukan TikTok/Story), boleh letakkan pautan atau hashtag dalam \`first_comment\`.
 
 Sentiasa semak syarat placement sebelum \`save_draft\` (Story = tepat 1 gambar atau 1 video ≤ 60 s; Reels/Shorts = video menegak; Carousel = 2–10 gambar; YouTube Shorts = tajuk wajib; Threads ≤ 500 aksara).`;
 
@@ -87,6 +88,7 @@ export const socialManagerAgent: AgentInput = {
     "read_brief",
     "read_feature_log",
     "read_past_drafts",
+    "bio_links_list",
     "save_draft",
     "design_render",
     "image_generate",

@@ -33,6 +33,7 @@ export function testConfig(dir: string): HubConfig {
     facebookGraphBase: "http://127.0.0.1:1",
     threadsGraphBase: "http://127.0.0.1:1",
     zernioApiBase: "http://127.0.0.1:1",
+    googleApiBase: "http://127.0.0.1:1",
     telegramApiBase: "http://127.0.0.1:9",
     seed: { anthropicApiKey: "", openaiApiKey: "", ollamaBaseUrl: "", giteaUrl: "", giteaToken: "", telegramToken: "", telegramChatId: "" },
   };

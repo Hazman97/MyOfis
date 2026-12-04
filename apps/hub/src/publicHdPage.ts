@@ -480,12 +480,19 @@ export function renderPublicHdHtml(): string {
         return groups;
       }
 
+      let allPlatformsSkipped = [];
+
       function updateBtn() {
         const groups = renderPlan();
         const maxFiles = (cfg && cfg.limits && cfg.limits.max_files) || 4;
-        const allCount = cfg && cfg.placements ? cfg.placements.length : 0;
-        allPlatformsBtn.classList.toggle("on", allCount > 0 && selected.size === allCount);
-        allPlatformsBtn.textContent = allCount > 0 && selected.size === allCount ? "✓ Semua platform" : "Semua platform";
+        const allTargets = cfg && cfg.placements ? new Set(cfg.placements.map((p) => cfg.placement_target[p.id])).size : 0;
+        const capCount = Math.min(allTargets, maxFiles);
+        const isAllSelected = capCount > 0 && groups.length >= capCount;
+        allPlatformsBtn.classList.toggle("on", isAllSelected);
+        allPlatformsBtn.textContent = isAllSelected ? "✓ Semua platform" : "Semua platform";
+        if (allPlatformsSkipped.length && !planLine.hidden) {
+          planLine.textContent += " · tidak dipilih (had " + maxFiles + " fail): " + allPlatformsSkipped.join(", ");
+        }
         submitBtn.disabled = !cfg || !cfg.enabled || !chosenFile || groups.length === 0 || groups.length > maxFiles;
       }
 
@@ -531,18 +538,24 @@ export function renderPublicHdHtml(): string {
       allPlatformsBtn.onclick = () => {
         if (!cfg || !cfg.placements) return;
         const maxFiles = (cfg.limits && cfg.limits.max_files) || 4;
-        if (selected.size === cfg.placements.length) {
+        const allTargets = new Set(cfg.placements.map((p) => cfg.placement_target[p.id])).size;
+        const curTargets = new Set([...selected].map((id) => cfg.placement_target[id])).size;
+        const capCount = Math.min(allTargets, maxFiles);
+        if (curTargets >= capCount) {
           selected.clear();
           selected.add("tiktok");
+          allPlatformsSkipped = [];
         } else {
           selected.clear();
-          // Select up to max_files distinct targets (or all if max_files >= 5)
+          allPlatformsSkipped = [];
           const usedTargets = new Set();
           for (const p of cfg.placements) {
             const t = cfg.placement_target[p.id];
             if (usedTargets.has(t) || usedTargets.size < maxFiles) {
               usedTargets.add(t);
               selected.add(p.id);
+            } else {
+              allPlatformsSkipped.push(p.label);
             }
           }
         }

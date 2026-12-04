@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { dirname, resolve } from "node:path";
 import { z } from "zod";
+import { cleanupStaleComfy, killComfyNow } from "@agent-office/tools";
 import { RunnerClient } from "./client.ts";
 import { loadState, pair } from "./pairing.ts";
 
@@ -52,24 +53,33 @@ async function main() {
     token = state.token;
   }
 
+  const dataDir = resolve(dirname(statePath));
+  cleanupStaleComfy(dataDir);
+
   const client = new RunnerClient({
     hubUrl: env.HUB_URL,
     token,
     name: env.RUNNER_NAME,
     workspacesDir: resolve(env.WORKSPACES_DIR),
-    dataDir: resolve(dirname(statePath)),
+    dataDir,
     maxConcurrentRuns: env.RUNNER_MAX_CONCURRENT,
     extraHeaders,
   });
   console.log(`[runner] "${env.RUNNER_NAME}" connecting to ${env.HUB_URL}`);
   void client.start();
 
-  const shutdown = () => {
-    client.stop();
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await client.stop();
     process.exit(0);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGHUP", () => void shutdown());
+  process.on("SIGBREAK", () => void shutdown());
+  process.on("exit", () => killComfyNow());
 }
 
 main().catch((err) => {

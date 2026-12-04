@@ -83,5 +83,33 @@ describe("Task 041 Step 1: fillWorkflow & VRAM Game Guard", () => {
       ownPids: new Set([1234]),
     });
     expect(wddmGameActive.action).toBe("wait");
+
+    // 8) Task 041 review fix #2 (WDDM baseline table):
+    // 8a) Game started BEFORE ComfyUI (ownPids empty, 60-fps capped game at 45% util, 5200 MB VRAM) -> wait
+    const gameBefore = evaluateGpuGuard({
+      stats: parseGpuStats("5200, 45"),
+      apps: [],
+      ownPids: new Set(),
+    });
+    expect(gameBefore.action).toBe("wait");
+
+    // 8b) Game started WHILE ComfyUI is loaded (WDDM [N/A] -> ownVram=0, baseline=1400 MB after /free, now 5200 MB @ 45% util) -> wait!
+    const gameWhileLoaded = evaluateGpuGuard({
+      stats: parseGpuStats("5200, 45"),
+      apps: parseComputeApps("1234, python.exe, [N/A]"),
+      ownPids: new Set([1234]),
+      baselineVramMb: 1400,
+    });
+    expect(gameWhileLoaded.action).toBe("wait");
+    expect(gameWhileLoaded.reason).toContain("3800 MB");
+
+    // 8c) No game while ComfyUI is loaded (WDDM [N/A], baseline=1400 MB, now 1800 MB @ 12% util -> 400 MB foreign) -> run
+    const noGameWhileLoaded = evaluateGpuGuard({
+      stats: parseGpuStats("1800, 12"),
+      apps: parseComputeApps("1234, python.exe, [N/A]"),
+      ownPids: new Set([1234]),
+      baselineVramMb: 1400,
+    });
+    expect(noGameWhileLoaded.action).toBe("run");
   });
 });

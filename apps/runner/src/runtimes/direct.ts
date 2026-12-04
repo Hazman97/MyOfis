@@ -33,7 +33,16 @@ export const directRuntime: AgentRuntime = {
       const n = toolCtx.attachments.findIndex((a) => !!VIDEO_TYPES[a.content_type]);
       if (n < 0) throw new Error("no video to prepare");
       const target: HdTarget = tool === "video_tiktok_hd" ? "tiktok" : ((job.input.target as HdTarget | undefined) ?? "tiktok");
-      const args = tool === "video_hd" ? { video: n + 1, target, mode: job.input.mode ?? "auto" } : { video: n + 1, mode: job.input.mode ?? "auto" };
+      const args =
+        tool === "video_hd"
+          ? {
+              video: n + 1,
+              target,
+              mode: job.input.mode ?? "auto",
+              ...(job.input.brand ? { brand: true } : {}),
+              ...(typeof job.input.project === "string" ? { project: job.input.project } : {}),
+            }
+          : { video: n + 1, mode: job.input.mode ?? "auto" };
       const out = await runTool(def, args, toolCtx);
       if (!out.ok) throw new Error(out.summary);
       const o = out.output as {
@@ -60,6 +69,13 @@ export const directRuntime: AgentRuntime = {
       const out = await runTool(def, job.input.params ?? job.input, toolCtx);
       if (!out.ok) throw new Error(out.summary);
       msg.push(JSON.stringify(out.output));
+    } else if (tool === "make_shorts") {
+      const n = toolCtx.attachments.findIndex((a) => !!VIDEO_TYPES[a.content_type]);
+      if (n < 0) throw new Error("no video to make shorts from");
+      const params = (job.input.params as Record<string, unknown> | undefined) ?? job.input;
+      const out = await runTool(def, { ...params, video: n + 1 }, toolCtx);
+      if (!out.ok) throw new Error(out.summary);
+      msg.push(out.summary);
     } else {
       const out = await runTool(def, job.input.plan, toolCtx);
       if (!out.ok) throw new Error(out.summary);

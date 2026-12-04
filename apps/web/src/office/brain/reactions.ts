@@ -32,4 +32,5 @@ export const REACTIONS: Record<EventType, string | null> = {
   "skill.decided": null, // the owner decides in the Skills inbox; nothing moves in the office
   "budget.exceeded": "the agent walks out through the entrance",
   "agent.idle": "the agent goes back to the pantry",
+  "trigger.fired": null, // the created job (job.created) already sends the agent to its desk
 };

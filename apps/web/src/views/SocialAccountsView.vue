@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { AlertTriangle, Check, ChevronDown, ExternalLink, Link2, LoaderCircle, Plus, RefreshCw, Trash2, X } from "lucide-vue-next";
-import { linkResultMessage, type Project } from "@agent-office/shared";
+import { AlertTriangle, Check, ChevronDown, Clock, ExternalLink, Link2, LoaderCircle, Plus, RefreshCw, Repeat, Trash2, X } from "lucide-vue-next";
+import { QUEUE_PRESETS, linkResultMessage, type Project, type QueueConfig, type QueueSlot } from "@agent-office/shared";
 import ConfirmButton from "../components/ConfirmButton.vue";
 import PageHeader from "../components/PageHeader.vue";
 import SettingsTabs from "../components/SettingsTabs.vue";
@@ -22,6 +22,10 @@ const PLATFORMS: { id: ZernioPlatform; label: string }[] = [
   { id: "facebook", label: "Facebook" },
   { id: "threads", label: "Threads" },
   { id: "youtube", label: "YouTube" },
+  { id: "linkedin", label: "LinkedIn" },
+  { id: "twitter", label: "X (Twitter)" },
+  { id: "bluesky", label: "Bluesky" },
+  { id: "pinterest", label: "Pinterest" },
 ];
 const PLAT_LABEL = Object.fromEntries(PLATFORMS.map((p) => [p.id, p.label])) as Record<ZernioPlatform, string>;
 
@@ -39,6 +43,161 @@ const form = reactive({ label: "Zernio Utama", api_key: "" });
 const addingAnother = ref(false);
 const toastDismissed = ref(false);
 
+// Queue slots editor per account (Task 048)
+const DAY_LABELS: { value: QueueSlot["day"]; label: string }[] = [
+  { value: "daily", label: "Setiap hari" },
+  { value: 1, label: "Isn" },
+  { value: 2, label: "Sel" },
+  { value: 3, label: "Rab" },
+  { value: 4, label: "Kha" },
+  { value: 5, label: "Jum" },
+  { value: 6, label: "Sab" },
+  { value: 0, label: "Ahd" },
+];
+const openQueueId = ref<string | null>(null);
+const queues = reactive<Record<string, { config: QueueConfig; next: string[]; taken: string[] }>>({});
+const newSlotDay = reactive<Record<string, QueueSlot["day"]>>({});
+const newSlotTime = reactive<Record<string, string>>({});
+const queueFeedback = ref<string>("");
+
+// Evergreen "Repost auto" settings per account (Task 050)
+const openEvergreenId = ref<string | null>(null);
+const evergreens = reactive<
+  Record<string, { config: { enabled: boolean; min_age_days: number; top_percent: number; max_per_week: number; require_approval: boolean }; can_auto_approve: boolean }>
+>({});
+const evergreenFeedback = ref("");
+
+// Account signature editor (Task 056)
+const openSigId = ref<string | null>(null);
+const sigDraft = reactive<Record<string, string>>({});
+const sigFeedback = ref("");
+
+function openSignature(accId: string, current: string) {
+  if (openSigId.value === accId) {
+    openSigId.value = null;
+    return;
+  }
+  openSigId.value = accId;
+  sigDraft[accId] = current;
+  sigFeedback.value = "";
+}
+
+async function saveSignature(c: ZernioConnection, accId: string) {
+  const text = (sigDraft[accId] ?? "").trim();
+  await run(`sig:${accId}`, () =>
+    api.patchZernio(c.id, {
+      accounts: { [accId]: { signature: text ? { text, position: "end" } : null } },
+    }),
+  );
+  sigFeedback.value = text ? "Tandatangan disimpan (ditambah semasa siar)." : "Tandatangan dipadam.";
+}
+
+async function openEvergreen(accId: string) {
+  if (openEvergreenId.value === accId) {
+    openEvergreenId.value = null;
+    return;
+  }
+  openEvergreenId.value = accId;
+  evergreenFeedback.value = "";
+  try {
+    const res = await api.getEvergreen(accId);
+    evergreens[accId] = { config: { ...res.config }, can_auto_approve: res.can_auto_approve };
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+}
+
+async function saveEvergreen(accId: string) {
+  const item = evergreens[accId];
+  if (!item) return;
+  busy.value = `eg:${accId}`;
+  error.value = "";
+  evergreenFeedback.value = "";
+  try {
+    const res = await api.saveEvergreen(accId, item.config);
+    evergreens[accId] = { config: { ...res.config }, can_auto_approve: res.can_auto_approve };
+    evergreenFeedback.value = "Tetapan Repost auto disimpan.";
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    busy.value = null;
+  }
+}
+
+function dayName(d: QueueSlot["day"]): string {
+  return DAY_LABELS.find((x) => x.value === d)?.label ?? String(d);
+}
+
+async function openQueue(accId: string) {
+  if (openQueueId.value === accId) {
+    openQueueId.value = null;
+    return;
+  }
+  openQueueId.value = accId;
+  queueFeedback.value = "";
+  if (!newSlotDay[accId]) newSlotDay[accId] = "daily";
+  if (!newSlotTime[accId]) newSlotTime[accId] = "20:00";
+  try {
+    const res = await api.getQueue(accId);
+    queues[accId] = { config: { ...res.queue, slots: [...res.queue.slots] }, next: res.next, taken: res.taken };
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+}
+
+function addSlot(accId: string) {
+  const q = queues[accId];
+  if (!q) return;
+  const day = newSlotDay[accId] ?? "daily";
+  const time = newSlotTime[accId] ?? "20:00";
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return;
+  if (q.config.slots.some((s) => s.day === day && s.time === time)) return;
+  q.config.slots.push({ day, time });
+}
+
+function removeSlot(accId: string, idx: number) {
+  queues[accId]?.config.slots.splice(idx, 1);
+}
+
+function applyPreset(accId: string, slots: QueueSlot[]) {
+  const q = queues[accId];
+  if (!q) return;
+  q.config.slots = slots.map((s) => ({ ...s }));
+}
+
+async function saveQueue(accId: string) {
+  const q = queues[accId];
+  if (!q) return;
+  busy.value = `queue:${accId}`;
+  error.value = "";
+  queueFeedback.value = "";
+  try {
+    const res = await api.saveQueue(accId, q.config);
+    queues[accId] = { config: { ...res.queue, slots: [...res.queue.slots] }, next: res.next, taken: res.taken };
+    queueFeedback.value = "Waktu post disimpan.";
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    busy.value = null;
+  }
+}
+
+async function compactAccountQueue(accId: string) {
+  busy.value = `compact:${accId}`;
+  error.value = "";
+  queueFeedback.value = "";
+  try {
+    const res = await api.compactQueue(accId);
+    const refreshed = await api.getQueue(accId);
+    queues[accId] = { config: { ...refreshed.queue, slots: [...refreshed.queue.slots] }, next: refreshed.next, taken: refreshed.taken };
+    queueFeedback.value = res.moved > 0 ? `Queue dirapatkan (${res.moved} draf dialihkan ke slot lebih awal).` : "Queue sudah rapat — tiada ruang kosong.";
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    busy.value = null;
+  }
+}
+
 const allAccounts = computed(() => connections.value.flatMap((c) => c.accounts));
 const toast = computed(() => {
   if (toastDismissed.value) return null;
@@ -54,7 +213,17 @@ const toast = computed(() => {
 });
 
 const targetsByPlatform = computed(() => {
-  const m: Record<ZernioPlatform, SocialTarget[]> = { tiktok: [], instagram: [], facebook: [], threads: [], youtube: [] };
+  const m: Record<ZernioPlatform, SocialTarget[]> = {
+    tiktok: [],
+    instagram: [],
+    facebook: [],
+    threads: [],
+    youtube: [],
+    linkedin: [],
+    twitter: [],
+    bluesky: [],
+    pinterest: [],
+  };
   for (const t of targets.value) m[t.platform]?.push(t);
   return m;
 });
@@ -333,6 +502,30 @@ async function saveProject(projectId: string) {
               </div>
 
               <div class="flex items-center justify-between sm:justify-end gap-3 pt-2 sm:pt-0 border-t sm:border-t-0 border-line/60 shrink-0">
+                <button
+                  type="button"
+                  class="btn btn-sm min-h-9 gap-1.5"
+                  :class="openQueueId === a.id ? 'btn-primary' : ''"
+                  @click="openQueue(a.id)"
+                >
+                  <Clock :size="13" /> Waktu post
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm min-h-9 gap-1.5"
+                  :class="openEvergreenId === a.id ? 'btn-primary' : ''"
+                  @click="openEvergreen(a.id)"
+                >
+                  <Repeat :size="13" /> Repost auto
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm min-h-9 gap-1.5"
+                  :class="openSigId === a.id ? 'btn-primary' : ''"
+                  @click="openSignature(a.id, a.signature?.text ?? '')"
+                >
+                  Tandatangan
+                </button>
                 <span class="text-xs font-medium text-muted sm:text-right">Aktif untuk post</span>
                 <label class="relative inline-flex items-center cursor-pointer select-none" :aria-label="`Enable @${a.username}`">
                   <input
@@ -345,6 +538,185 @@ async function saveProject(projectId: string) {
                   <div class="h-5 w-9 rounded-full bg-surface-2 border border-line peer-checked:bg-accent peer-checked:border-accent transition-colors duration-200" />
                   <div class="absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-fg peer-checked:bg-accent-ink peer-checked:translate-x-4 transition-transform duration-200 shadow-sm" />
                 </label>
+              </div>
+            </li>
+            <!-- Inline Waktu post (Queue) editor for the selected account -->
+            <li v-if="openQueueId && c.accounts.some((x) => x.id === openQueueId) && queues[openQueueId]" class="bg-surface-2/30 p-4 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="text-xs font-semibold text-fg">
+                    Waktu post (Queue) · {{ c.accounts.find((x) => x.id === openQueueId)?.label }}
+                  </div>
+                  <div class="text-[11px] text-muted">Zon masa: Asia/Kuala_Lumpur (maksimum 6 slot sehari, 42 seminggu)</div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    v-for="pr in QUEUE_PRESETS"
+                    :key="pr.id"
+                    type="button"
+                    class="btn btn-sm text-xs"
+                    @click="applyPreset(openQueueId, pr.slots)"
+                  >
+                    {{ pr.label }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Add slot row -->
+              <div class="space-y-2">
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="d in DAY_LABELS"
+                    :key="String(d.value)"
+                    type="button"
+                    class="rounded-full border px-2.5 py-1 text-xs font-medium transition-colors"
+                    :class="newSlotDay[openQueueId] === d.value ? 'border-accent bg-accent text-accent-ink' : 'border-line bg-surface text-fg hover:bg-surface-2'"
+                    @click="newSlotDay[openQueueId] = d.value"
+                  >
+                    {{ d.label }}
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <input v-model="newSlotTime[openQueueId]" type="time" class="input h-9 w-36 text-xs font-mono" />
+                  <button type="button" class="btn btn-sm min-h-9 gap-1" @click="addSlot(openQueueId)">
+                    <Plus :size="13" /> Tambah slot
+                  </button>
+                  <label class="inline-flex items-center gap-1.5 text-xs text-muted ml-2 cursor-pointer">
+                    <input v-model="queues[openQueueId]!.config.paused" type="checkbox" class="size-3.5 accent-accent" />
+                    Jeda queue
+                  </label>
+                </div>
+              </div>
+
+              <!-- Configured slots -->
+              <div v-if="queues[openQueueId]!.config.slots.length" class="flex flex-wrap gap-1.5">
+                <span
+                  v-for="(s, idx) in queues[openQueueId]!.config.slots"
+                  :key="`${s.day}-${s.time}-${idx}`"
+                  class="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-xs font-medium text-fg"
+                >
+                  <span>{{ dayName(s.day) }}</span>
+                  <span class="font-mono text-accent">{{ s.time }}</span>
+                  <button type="button" class="text-muted hover:text-danger" aria-label="Buang slot" @click="removeSlot(openQueueId, idx)">
+                    <X :size="12" />
+                  </button>
+                </span>
+              </div>
+              <div v-else class="text-xs text-muted">Belum ada slot ditetapkan. Pilih preset di atas atau tambah slot baru.</div>
+
+              <div v-if="queues[openQueueId]!.next.length" class="text-[11px] text-muted">
+                Slot kosong seterusnya: <span class="font-mono text-fg">{{ fmtDateTime(queues[openQueueId]!.next[0]!) }}</span>
+                <span v-if="queues[openQueueId]!.taken.length"> · {{ queues[openQueueId]!.taken.length }} draf sedang menunggu</span>
+              </div>
+
+              <div v-if="queueFeedback" class="text-xs font-medium text-accent">{{ queueFeedback }}</div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm min-h-9 gap-1.5"
+                  :disabled="busy === `queue:${openQueueId}`"
+                  @click="saveQueue(openQueueId)"
+                >
+                  <LoaderCircle v-if="busy === `queue:${openQueueId}`" :size="13" class="motion-safe:animate-spin" />
+                  Simpan waktu post
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm min-h-9 gap-1.5"
+                  :disabled="busy === `compact:${openQueueId}` || !queues[openQueueId]!.config.slots.length"
+                  @click="compactAccountQueue(openQueueId)"
+                >
+                  <LoaderCircle v-if="busy === `compact:${openQueueId}`" :size="13" class="motion-safe:animate-spin" />
+                  Rapatkan queue
+                </button>
+              </div>
+            </li>
+
+            <!-- Inline Tandatangan (Signature) editor (Task 056) -->
+            <li v-if="openSigId && c.accounts.some((x) => x.id === openSigId)" class="bg-surface-2/30 p-4 space-y-3">
+              <div>
+                <div class="text-xs font-semibold text-fg">
+                  Tandatangan automatik · {{ c.accounts.find((x) => x.id === openSigId)?.label }}
+                </div>
+                <div class="text-[11px] text-muted">
+                  Ditambah di hujung kapsyen semasa siar (maks 300 aksara). Mengubah tandatangan turut memberi kesan kepada pos dalam queue.
+                </div>
+              </div>
+              <textarea
+                v-model="sigDraft[openSigId]"
+                rows="3"
+                maxlength="300"
+                class="input text-xs"
+                placeholder="cth. Tempah sekarang di https://contoh.my/l/jenama"
+              />
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[11px] text-muted">{{ (sigDraft[openSigId] ?? '').length }} / 300</span>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm min-h-9 gap-1.5"
+                  :disabled="busy === `sig:${openSigId}`"
+                  @click="saveSignature(c, openSigId!)"
+                >
+                  <LoaderCircle v-if="busy === `sig:${openSigId}`" :size="13" class="motion-safe:animate-spin" />
+                  Simpan tandatangan
+                </button>
+              </div>
+              <div v-if="sigFeedback" class="text-xs font-medium text-accent">{{ sigFeedback }}</div>
+            </li>
+
+            <!-- Inline Repost auto (Evergreen) editor (Task 050) -->
+            <li v-if="openEvergreenId && c.accounts.some((x) => x.id === openEvergreenId) && evergreens[openEvergreenId]" class="bg-surface-2/30 p-4 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="text-xs font-semibold text-fg">
+                    Repost auto (Evergreen) · {{ c.accounts.find((x) => x.id === openEvergreenId)?.label }}
+                  </div>
+                  <div class="text-[11px] text-muted">Setiap Ahad 21:30 KL — pilih pos prestasi terbaik dengan kapsyen baharu.</div>
+                </div>
+                <label class="inline-flex items-center gap-2 text-xs font-semibold text-fg cursor-pointer">
+                  <input v-model="evergreens[openEvergreenId]!.config.enabled" type="checkbox" class="size-4 accent-accent rounded" />
+                  <span>Aktifkan Repost auto</span>
+                </label>
+              </div>
+
+              <div class="grid gap-3 sm:grid-cols-3">
+                <div>
+                  <label class="label text-xs">Umur minimum (hari, 30–365)</label>
+                  <input v-model.number="evergreens[openEvergreenId]!.config.min_age_days" type="number" min="30" max="365" class="input h-9 text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="label text-xs">Teratas (%)</label>
+                  <input v-model.number="evergreens[openEvergreenId]!.config.top_percent" type="number" min="1" max="100" class="input h-9 text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="label text-xs">Maksimum seminggu</label>
+                  <input v-model.number="evergreens[openEvergreenId]!.config.max_per_week" type="number" min="1" max="14" class="input h-9 text-xs font-mono" />
+                </div>
+              </div>
+
+              <label class="inline-flex items-center gap-2 text-xs text-fg cursor-pointer" :class="!evergreens[openEvergreenId]!.can_auto_approve ? 'opacity-70' : ''">
+                <input
+                  v-model="evergreens[openEvergreenId]!.config.require_approval"
+                  type="checkbox"
+                  class="size-3.5 accent-accent"
+                  :disabled="!evergreens[openEvergreenId]!.can_auto_approve"
+                />
+                <span>Perlu kelulusan pemilik (hanya boleh dimatikan untuk akaun auto_publish)</span>
+              </label>
+
+              <div v-if="evergreenFeedback" class="text-xs font-medium text-accent">{{ evergreenFeedback }}</div>
+
+              <div>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm min-h-9 gap-1.5"
+                  :disabled="busy === `eg:${openEvergreenId}`"
+                  @click="saveEvergreen(openEvergreenId)"
+                >
+                  <LoaderCircle v-if="busy === `eg:${openEvergreenId}`" :size="13" class="motion-safe:animate-spin" />
+                  Simpan Repost auto
+                </button>
               </div>
             </li>
             <li v-if="!c.accounts.length" class="p-6 text-center text-xs text-muted">
@@ -389,7 +761,7 @@ async function saveProject(projectId: string) {
         <div>
           <h3 class="text-sm font-semibold text-fg">Langkah 3 · Pilih akaun mengikut projek</h3>
           <p class="text-xs text-muted mt-0.5">
-            Pilih akaun Zernio bagi setiap platform untuk setiap projek. Jika dibiarkan lalai, sistem menggunakan satu-satunya akaun aktif platform tersebut (atau sambungan Meta lama untuk foto/teks tunggal).
+            Pilih akaun Zernio bagi setiap platform untuk setiap projek. Jika dibiarkan lalai, sistem menggunakan satu-satunya akaun aktif platform tersebut (atau sambungan Meta lama untuk foto/teks tunggal). Setiap akaun yang disambung dikira dalam pelan Zernio.
           </p>
         </div>
 

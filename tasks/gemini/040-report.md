@@ -92,3 +92,56 @@ Ran 443 tests across 82 files. [338.00s]
 
 ## What I did NOT do or could not check, and why
 - None (all unit, tool, hub, real offline PNG template renders, contact sheet, UI screenshots, typecheck, full test suite, and web build ran and passed).
+
+
+## Fixes after review (2026-12-03)
+
+1. **Room check on `decideDraft` `meta.images` & `cover_upload_id`** (`apps/hub/src/content.ts`):
+   - `decideDraft` now validates `cover_upload_id` and every id in `meta.images` against `uploads` with `workspace_id === row.workspace_id`, returning `400` on cross-room or unknown upload ids. Tested (cross-room → 400, same-room → 200).
+2. **Brand Kit logo served to runner + brief validation + real MIME sniff** (`apps/hub/src/http.ts`, `packages/tools/src/design.ts`):
+   - `GET /api/runner/uploads/:id` now also serves an image upload matching `brand.logo_upload_id` of a project in the job's workspace.
+   - `PUT /api/projects/:id/brief` validates `brand.logo_upload_id` (must be an image upload in the same room, else 400).
+   - `packages/tools/src/design.ts` sniffs actual image magic bytes (`image/png`, `image/jpeg`, `image/webp`) instead of hardcoding `image/png`, and defaults `opts.signal` in `renderHtmlToPng`.
+   - Tested in `apps/hub/test/design.test.ts` and real Playwright render in `packages/tools/test/design.test.ts`.
+3. **Image parts reject `?attach=1` and cap at 20 MB** (`apps/hub/src/http.ts`, `apps/hub/src/uploads.ts`):
+   - `PUT /api/runner/uploads/parts/:key` rejects `attach=1` for image content types (400).
+   - `UploadParts.put` enforces `MAX_IMAGE_PART_BYTES = 20 MB` for allowed image types (400). Tested both.
+4. **Worker defence in depth** (`packages/tools/browser/worker.mjs`):
+   - In `html_path` mode, creates context with `javaScriptEnabled: false` and allows ONLY the exact `targetUrl` (`pathToFileURL(req.html_path).href`) and `data:` URLs; aborts all other requests (including other `file:` paths). Tested with real Playwright worker.
+5. **Missing tests added** (`apps/hub/test/design.test.ts`, `packages/tools/test/design.test.ts`):
+   - Real (non-fake) Playwright worker render test with logo `<img src="data:image/png;base64,...">` and blocked local `file:` image.
+   - Approve with `meta.images` (same room & cross room), brief logo validation, runner logo route, image `attach=1` & 20 MB cap.
+6. **043 leftovers** (`packages/shared/src/design.ts`):
+   - `quote`: drops duplicate label from `brandFooter` when there is no logo and `author` equals the footer text (keeps the accent dot + accent bar).
+   - `testimonial`: vertically centres the quote block inside the card and raises max font size (`82` → `96`) so short testimonials fill the card cleanly.
+   - Updated after-contact-sheet (visually inspected; `0` `chrome-headless-shell` left): `C:/Users/Hazman/.gemini/antigravity/brain/83f6823f-1310-4675-97fb-781b2d3ac89e/screenshots/040/040-043-leftovers-after-sheet.png`.
+
+### Targeted Test Output (raw)
+```text
+$ $env:BUN_RUNTIME_TRANSPILER_CACHE_PATH="0"; bun test packages/shared/test/design.test.ts packages/tools/test/design.test.ts apps/hub/test/design.test.ts
+bun test v1.3.13 (bf2e2cec)
+
+apps\hub\test\design.test.ts:
+(pass) Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images scoping > parts route accepts PNG only for design_render, refuses other agents (403), and refuses video for design_render-only [437.00ms]
+(pass) Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images scoping > swap-schedule swaps publish_at within same project/room and 404s across rooms [422.00ms]
+(pass) Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images scoping > meta.images from another run is dropped while images rendered in the same run are kept in order [453.00ms]
+(pass) Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images scoping > 040 review fixes #1, #2, #3: approve room-checks meta.images/cover, runner serves brand.logo_upload_id, brief validates logo, images reject attach=1 & >20MB [531.00ms]
+
+packages\shared\test\design.test.ts:
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > BrandKit validates hex colours and contrastRatio computes WCAG contrast
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > every template x size renders cleanly without overflow warnings for normal text and contains no http URL or script
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > Task 043 font-size minima: every font-size:Npx across all 9 templates (short + long, all sizes) is >= 26px and body/list/author >= 34px [16.00ms]
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > Task 043 brand footer fallback, full-bleed photo support, and no lone placeholder icon in promo
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > 600-character quote produces an overflow warning and <script> in fields is escaped
+(pass) Task 040 & 043: Brand Kit & Pure Offline Design Templates > story_frame keeps text outside top 250px and bottom 340px safe areas
+
+packages\tools\test\design.test.ts:
+(pass) Task 040 Step 3: design_render tool (fake worker) > embedBrandFontsCss embeds bundled OFL woff2 fonts as base64 data URLs with zero http URLs
+(pass) Task 040 Step 3: design_render tool (fake worker) > design_render invokes worker with exact viewport, uploads PNGs in carousel order, and returns warnings [406.00ms]
+(pass) Task 040 Step 3: design_render tool (fake worker) > 040 review fixes #2, #4, #5, #6: real worker renders logo data-URL, aborts other file:// loads, and fixes quote/testimonial leftovers [3594.00ms]
+
+ 13 pass
+ 0 fail
+ 746 expect() calls
+Ran 13 tests across 3 files. [6.85s]
+```

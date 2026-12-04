@@ -180,7 +180,7 @@ export class TelegramBot {
   parseCallback(
     data: string,
   ):
-    | { kind: "approval" | "draft" | "set"; id: string; yes: boolean }
+    | { kind: "approval" | "draft" | "set"; id: string; yes: boolean; queue?: boolean }
     | { kind: "quickpost"; id: string; action: "now" | "8pm" | "cancel" }
     | null {
     const qm = data.match(/^q:([A-Za-z0-9_-]{3,40}):(now|8pm|cancel):([A-Za-z0-9_-]{12})$/);
@@ -189,12 +189,19 @@ export class TelegramBot {
       if (!this.#verify(`q:${id}`, action, sig)) return null;
       return { kind: "quickpost", id, action };
     }
-    const m = data.match(/^([ads]):([A-Za-z0-9_-]{3,40}):([yn]):([A-Za-z0-9_-]{12})$/);
+    const sm = data.match(/^s:([A-Za-z0-9_:-]{3,48}):([yn]):([A-Za-z0-9_-]{12})$/);
+    if (sm) {
+      const [, id, d, sig] = sm as unknown as [string, string, "y" | "n", string];
+      if (!this.#verify(`s:${id}`, d, sig)) return null;
+      return { kind: "set", id, yes: d === "y" };
+    }
+    const m = data.match(/^([ad]):([A-Za-z0-9_-]{3,40}):([ynq]):([A-Za-z0-9_-]{12})$/);
     if (!m) return null;
-    const [, k, id, d, sig] = m as unknown as [string, "a" | "d" | "s", string, "y" | "n", string];
+    const [, k, id, d, sig] = m as unknown as [string, "a" | "d", string, "y" | "n" | "q", string];
+    if (d === "q" && k !== "d") return null;
     const subject = k === "a" ? id : `${k}:${id}`;
     if (!this.#verify(subject, d, sig)) return null;
-    return { kind: k === "a" ? "approval" : k === "d" ? "draft" : "set", id, yes: d === "y" };
+    return { kind: k === "a" ? "approval" : "draft", id, yes: d === "y", ...(d === "q" ? { queue: true } : {}) };
   }
 
   quickPostCallbackData(draftId: string, action: "now" | "8pm" | "cancel"): string {
@@ -205,7 +212,7 @@ export class TelegramBot {
     return `a:${approvalId}:${d}:${this.#sign(approvalId, d)}`;
   }
 
-  draftCallbackData(draftId: string, d: "y" | "n"): string {
+  draftCallbackData(draftId: string, d: "y" | "n" | "q"): string {
     return `d:${draftId}:${d}:${this.#sign(`d:${draftId}`, d)}`;
   }
 
@@ -311,9 +318,19 @@ export class TelegramBot {
     if (!items.length) return;
     const project = this.hub.db.select({ name: projects.name }).from(projects).where(eq(projects.id, items[0]!.project_id)).get();
     const lines = items.map((d) => {
+      if (d.meta?.repost_of) {
+        const orig = this.hub.content.draft(d.meta.repost_of);
+        const origLine = (orig?.body ?? d.title).split(/\r?\n/)[0]?.slice(0, 70) ?? d.title;
+        const views = d.meta.repost_original_views ?? 0;
+        return `• 🔁 Repost: ${origLine} (asal: ${views.toLocaleString()} views)`;
+      }
       const place = d.meta?.placement ? ` (${d.meta.placement})` : "";
+      const whenIso = d.publish_at ?? d.meta?.proposed_publish_at ?? null;
+      const whenLabel = whenIso
+        ? ` · 🕒 ${new Intl.DateTimeFormat("ms-MY", { timeZone: "Asia/Kuala_Lumpur", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(whenIso))}`
+        : "";
       const preview = d.body.replace(/\s+/g, " ").slice(0, 90);
-      return `• ${d.platform}${place}: ${d.title} — ${preview}${d.body.length > 90 ? "…" : ""}`;
+      return `• ${d.platform}${place}${whenLabel}: ${d.title} — ${preview}${d.body.length > 90 ? "…" : ""}`;
     });
     const text = [
       `📦 ${agentName} menyediakan set pos (${items.length} draf) untuk ${project?.name ?? "projek"}`,
@@ -359,6 +376,7 @@ export class TelegramBot {
         inline_keyboard: [
           [
             { text: web ? "✅ Approve & publish" : social ? `✅ Approve & post to ${social[0]!.toUpperCase()}${social.slice(1)}` : "✅ Approve", callback_data: this.draftCallbackData(draftId, "y") },
+            ...(web || social ? [{ text: "📅 Queue", callback_data: this.draftCallbackData(draftId, "q") }] : []),
             { text: "❌ Reject", callback_data: this.draftCallbackData(draftId, "n") },
           ],
         ],
@@ -431,7 +449,7 @@ export class TelegramBot {
       await this.#call(token, "answerCallbackQuery", { callback_query_id: cq.id, text: "Not allowed." }).catch(() => {});
       return;
     }
-    if (parsed.kind === "draft") return this.#decideDraft(token, cq.id, cq.message, parsed.id, parsed.yes);
+    if (parsed.kind === "draft") return this.#decideDraft(token, cq.id, cq.message, parsed.id, parsed.yes, !!parsed.queue);
     if (parsed.kind === "set") return this.#decideSet(token, cq.id, cq.message, parsed.id, parsed.yes);
     if (parsed.kind === "quickpost") return this.#decideQuickPost(token, cq.id, cq.message, parsed.id, parsed.action);
     let reply: string;
@@ -470,18 +488,23 @@ export class TelegramBot {
     }
   }
 
-  async #decideDraft(token: string, callbackId: string, message: { message_id: number; chat: { id: number } } | undefined, draftId: string, yes: boolean): Promise<void> {
+  async #decideDraft(token: string, callbackId: string, message: { message_id: number; chat: { id: number } } | undefined, draftId: string, yes: boolean, queue = false): Promise<void> {
     let reply: string;
     try {
       ownDraft(this.hub.db, draftId, OWNER_WORKSPACE);
-      const draft = this.hub.content.decideDraft(draftId, yes ? { decision: "approve" } : { decision: "reject" });
-      if (!yes) reply = "❌ Rejected";
-      else {
-        // website posts are published, Facebook captions posted (when a Page is connected)
-        const after = await this.hub.afterApprove(draft);
-        if (after.published_url?.startsWith("http")) reply = `✅ Published: ${after.published_url}`;
-        else if (after.publish_error) reply = `⚠️ Approved, but not published: ${after.publish_error}. Use "Publish again" in Agent Office → Drafts.`;
-        else reply = "✅ Approved (copy it from Agent Office → Drafts)";
+      if (queue) {
+        const queued = this.hub.queueDraft(draftId, OWNER_WORKSPACE);
+        reply = `📅 Masuk queue (${queued.publish_at ?? "dijadualkan"}).`;
+      } else {
+        const draft = this.hub.content.decideDraft(draftId, yes ? { decision: "approve" } : { decision: "reject" });
+        if (!yes) reply = "❌ Rejected";
+        else {
+          // website posts are published, Facebook captions posted (when a Page is connected)
+          const after = await this.hub.afterApprove(draft);
+          if (after.published_url?.startsWith("http")) reply = `✅ Published: ${after.published_url}`;
+          else if (after.publish_error) reply = `⚠️ Approved, but not published: ${after.publish_error}. Use "Publish again" in Agent Office → Drafts.`;
+          else reply = "✅ Approved (copy it from Agent Office → Drafts)";
+        }
       }
     } catch (err) {
       reply = `Not changed: ${(err as Error).message}`;

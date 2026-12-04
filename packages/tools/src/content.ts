@@ -137,8 +137,9 @@ export const saveDraftTool = defineTool({
     images: z.array(z.string().max(64)).max(10).optional().describe("Image upload ids rendered by design_render (or attached), in carousel order"),
     video: z.string().max(64).optional().describe('A video to post with this caption: a video_id from video_edit, "last" (the newest video_edit render), or the id of a video the owner sent'),
     placement: DraftPlacement.optional().describe("Social placement: tiktok, ig_feed, ig_carousel, ig_reels, ig_story, fb_feed, fb_reels, fb_story, threads, yt_shorts"),
-    set_id: z.string().max(64).optional().describe("Group ID shared across all platform drafts of one post idea"),
+    set_id: z.string().regex(/^[A-Za-z0-9_-]{3,40}$/).optional().describe("Group ID shared across all platform drafts of one post idea (3–40 chars: letters, digits, _, -)"),
     proposed_publish_at: z.string().max(40).optional().describe("Optional proposed publish ISO timestamp (e.g. from content_week)"),
+    first_comment: z.string().trim().max(1000).optional().describe("Optional first comment to post automatically where supported (IG/FB/YouTube/Threads, not TikTok or Stories)"),
   }),
   risk: () => "safe",
   describe: (i) => `save a ${i.platform} ${i.kind} draft: ${i.title}`,
@@ -165,7 +166,7 @@ export const saveDraftTool = defineTool({
       if (rv?.unverified) unverified = true;
     }
     const images = i.images?.length ? i.images : [];
-    if (cover || video || images.length || i.placement || i.set_id || i.proposed_publish_at) {
+    if (cover || video || images.length || i.placement || i.set_id || i.proposed_publish_at || i.first_comment) {
       meta = WebPost.parse({
         post_type: "social",
         cover_upload_id: cover ?? (images[0] ?? null),
@@ -174,6 +175,7 @@ export const saveDraftTool = defineTool({
         ...(i.placement ? { placement: i.placement } : {}),
         ...(i.set_id ? { set_id: i.set_id } : {}),
         ...(i.proposed_publish_at ? { proposed_publish_at: i.proposed_publish_at } : {}),
+        ...(i.first_comment ? { first_comment: i.first_comment } : {}),
         ...(factSheet ? { fact_sheet: factSheet } : {}),
         ...(unverified ? { unverified } : {}),
       });
@@ -341,4 +343,26 @@ export const addFeatureNoteTool = defineTool({
   },
 });
 
-export const CONTENT_TOOLS = [readBriefTool, readFeatureLogTool, readPastDraftsTool, saveDraftTool, draftWebPostTool, readBookingsTool, updateWebPostTool, takeDownWebPostTool];
+export const bioLinksListTool = defineTool({
+  name: "bio_links_list",
+  description:
+    "Read-only list of a project's published link-in-bio page URL and active bio links (products, booking, WhatsApp). " +
+    "Use this so social captions say 'link in bio' accurately without guessing URLs.",
+  category: "read_docs",
+  input: z.object({
+    project: projectArg,
+  }),
+  risk: () => "safe",
+  describe: (i) => `list bio links for ${i.project ?? "project"}`,
+  async execute(i, ctx) {
+    const p = pickProject(ctx, i.project);
+    const data = (await ctx.siteData(p.id, "bio_links", {})) as { published?: boolean; public_url?: string; links?: unknown[] } | null;
+    return {
+      ok: true,
+      summary: `${data?.links?.length ?? 0} bio link(s) on ${p.name}`,
+      output: data,
+    };
+  },
+});
+
+export const CONTENT_TOOLS = [readBriefTool, readFeatureLogTool, readPastDraftsTool, saveDraftTool, draftWebPostTool, readBookingsTool, bioLinksListTool, updateWebPostTool, takeDownWebPostTool];

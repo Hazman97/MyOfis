@@ -117,6 +117,8 @@ export function evaluateGpuGuard(input: {
   stats: GpuStats | null;
   apps: GpuComputeApp[];
   ownPids?: ReadonlySet<number>;
+  /** Total VRAM (MB) recorded right after our last generation finished (for WDDM where per-process VRAM is [N/A]). */
+  baselineVramMb?: number | null;
   maxForeignVramMb?: number;
   maxForeignUtilPct?: number;
 }): GpuGuardDecision {
@@ -129,13 +131,15 @@ export function evaluateGpuGuard(input: {
   const foreignComputeVram = foreignApps.reduce((s, a) => s + a.usedMb, 0);
   // DirectX/Vulkan games often don't appear in compute-apps; estimate foreign VRAM from total - own.
   // On Windows WDDM, nvidia-smi reports [N/A] (0 MB) per-process memory even while our own ComfyUI
-  // holds ~8-10 GB of model weights in VRAM, so only subtract total - own when own is not running
-  // or when per-process ownVram is actually reported (> 0).
-  const canUseTotalVram = own.size === 0 || ownVram > 0;
-  const totalForeignVram =
-    input.stats && canUseTotalVram
-      ? Math.max(foreignComputeVram, Math.max(0, input.stats.memoryUsedMb - ownVram))
-      : foreignComputeVram;
+  // is running; in that case subtract the post-generation idle baselineVramMb when available.
+  let totalForeignVram = foreignComputeVram;
+  if (input.stats) {
+    if (own.size === 0 || ownVram > 0) {
+      totalForeignVram = Math.max(foreignComputeVram, Math.max(0, input.stats.memoryUsedMb - ownVram));
+    } else if (typeof input.baselineVramMb === "number" && Number.isFinite(input.baselineVramMb)) {
+      totalForeignVram = Math.max(foreignComputeVram, Math.max(0, input.stats.memoryUsedMb - input.baselineVramMb));
+    }
+  }
 
   if (totalForeignVram > maxVram) {
     return { action: "wait", reason: `VRAM asing ${Math.round(totalForeignVram)} MB melebihi had ${maxVram} MB` };

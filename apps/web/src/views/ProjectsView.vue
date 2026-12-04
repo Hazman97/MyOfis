@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from "vue";
-import { FileText, FolderGit2, Globe, ListChecks, Pencil, Plus } from "lucide-vue-next";
+import { FileText, FolderGit2, Globe, Link2, ListChecks, Pencil, Plus } from "lucide-vue-next";
 import type { Project } from "@agent-office/shared";
 import BriefPanel from "../components/BriefPanel.vue";
 import PageHeader from "../components/PageHeader.vue";
@@ -29,7 +29,7 @@ watch(
   },
 );
 /** Project whose brief / feature log is open. */
-const briefOf = ref<{ project: Project; tab: "brief" | "features" } | null>(null);
+const briefOf = ref<{ project: Project; tab: "brief" | "bio" | "features" } | null>(null);
 
 const load = async () => (projects.value = (await api.projects()).projects);
 onMounted(load);
@@ -127,6 +127,9 @@ const host = (u: string) => {
           >
             <FileText :size="13" /> Brief
             <span v-if="!p.brief_path" class="text-[10px] font-bold">· to-do</span>
+          </button>
+          <button class="btn btn-sm flex-1" @click="briefOf = { project: p, tab: 'bio' }">
+            <Link2 :size="13" /> Bio
           </button>
           <button class="btn btn-sm flex-1" @click="briefOf = { project: p, tab: 'features' }">
             <ListChecks :size="13" /> Feature log

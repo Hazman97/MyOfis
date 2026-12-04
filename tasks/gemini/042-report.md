@@ -109,3 +109,59 @@ Ran 456 tests across 87 files. [349.96s]
 ## What I did NOT do
 - **No real posting** to live Zernio / Meta / YouTube / TikTok accounts (per task rule; all posting tests used a local fake Zernio + fake Meta HTTP server).
 - No git commit or push.
+
+
+## Fixes after review (2026-12-03)
+
+1. **"Lulus semua" respects `proposed_publish_at`** (`apps/hub/src/core.ts`, `apps/hub/src/http.ts`, `apps/hub/src/telegram.ts`, `apps/web/src/views/DraftsView.vue`, `apps/web/src/views/GridPlannerView.vue`):
+   - `decideDraftSet` uses `input.publish_at ?? d.meta?.proposed_publish_at` when ≥ 1 min ahead and `canPublish(d)` (schedules instead of posting all at once).
+   - Past proposed times only post now when `post_now: true` is explicitly passed; otherwise they are approved without posting.
+   - Telegram `#sendSetCard`, `DraftsView.vue` set tabs, and `GridPlannerView.vue` display each draft's `proposed_publish_at` (KL time).
+2. **Non-TikTok accounts disabled by default & project-mapped routing only** (`packages/shared/src/social.ts`, `apps/hub/src/social.ts`):
+   - `DEFAULT_DISABLED_ZERNIO_PLATFORMS` now includes all non-TikTok platforms (`facebook`, `instagram`, `threads`, `youtube`, `linkedin`, `twitter`, `bluesky`, `pinterest`). `addZernio` and `refreshZernio` start new non-TikTok accounts `enabled: false` while preserving owner switches on refresh.
+   - `#socialTarget` restricts the "only enabled account" fallback strictly to `tiktok`; non-TikTok platforms route only via explicit draft `social_account` or `projectAccounts` mapping.
+   - Fixed `ProjectSocialAccountsInput` to use `z.partialRecord(z.enum(ZERNIO_PLATFORMS), ...)` so partial platform updates validate cleanly in Zod v4.
+3. **`set_id` scoped by `<run_id>:`** (`packages/shared/src/social.ts`, `apps/hub/src/core.ts`):
+   - `scopeSetId(runId, agentSetId)` prefixes `<run_id>:` on draft insert so two runs/projects reusing `"week"` never collide.
+4. **`set_id` regex & Telegram 64-byte callback safety** (`packages/shared/src/marketing.ts`, `packages/tools/src/content.ts`, `apps/hub/src/telegram.ts`):
+   - Agent `set_id` validated with `/^[A-Za-z0-9_-]{3,40}$/`; `scopeSetId` hashes the suffix when `<run_id>:<agent_set_id>` would exceed 48 bytes so `s:<id>:y:<12-sig>` always fits Telegram's 64-byte `callback_data` limit.
+   - `TelegramBridge.parseCallback` accepts `:` inside `s:` set ids and rejects forged signatures.
+5. **Hub re-checks `placementCheck` on draft insert** (`apps/hub/src/core.ts`):
+   - `#draft()` runs `placementCheck` and refuses saving drafts with placement errors.
+6. **Clearing a pending set's schedule does not approve drafts** (`apps/hub/src/core.ts`):
+   - `scheduleDraftSet(setId, ws, null)` skips drafts still in `status === "draft"`.
+7. **"Publish again" supports YouTube & all Zernio platforms** (`apps/hub/src/http.ts`):
+   - `POST /api/drafts/:id/publish` now checks `isZernioPlatform(d.platform)`.
+8. **Sets queried directly without 500-draft cap** (`apps/hub/src/content.ts`, `apps/hub/src/core.ts`):
+   - Added `Content.listDraftsBySet(workspaceId, setId)` using `json_extract(meta, '$.set_id') = ?` and wired `decideDraftSet` and `scheduleDraftSet` to it.
+9. **Tests added** (`apps/hub/test/social-all-platforms.test.ts`):
+   - Forged `s:` callback refused; refresh defaults & SmashPoint legacy FB page preservation; 3-draft `proposed_publish_at` scheduling + `publishDue`; `scheduleDraftSet(..., null)` on pending drafts; YouTube `POST /api/drafts/:id/publish`; two runs sharing `set_id: "week"` across two projects.
+
+### Targeted Test Output (raw)
+```text
+$ $env:BUN_RUNTIME_TRANSPILER_CACHE_PATH="0"; bun test apps/hub/test/social-all-platforms.test.ts packages/shared/test/social.test.ts
+bun test v1.3.13 (bf2e2cec)
+
+apps\hub\test\social-all-platforms.test.ts:
+(pass) Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, post sets & room scoping > IG carousel (order kept), IG Story (img+vid), IG Reel, FB Reel+Story, Threads (text+img), YouTube Short, 207 fail, pending link resolve, checkTokens [641.00ms]
+(pass) Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, post sets & room scoping > routing (draft account, only account, switched-off account never swapped, Meta fallback), Lulus semua idempotency, and room scoping [515.00ms]
+(pass) Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, post sets & room scoping > Pengurus Sosial agent is seeded with content_week schedule (off), and a mock-provider content_week run creates a valid post set [860.00ms]
+(pass) Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, post sets & room scoping > 042 review fixes: proposed_publish_at scheduled on Lulus semua, refresh keeps switches & disables new FB, scoped set_id across runs, scheduleDraftSet(null), YouTube publish-again [1015.00ms]
+
+packages\shared\test\social.test.ts:
+(pass) Task 042 Step 1: placementCheck, set grouping & Zernio payload builder > placementCheck validates every placement and caption length rule
+(pass) Task 042 Step 1: placementCheck, set grouping & Zernio payload builder > groupDraftSets groups drafts by set_id in stable order and leaves standalones separate
+(pass) Task 042 Step 1: placementCheck, set grouping & Zernio payload builder > buildZernioPostBody emits verified Zernio docs field names per placement
+(pass) Task 047: linkResultMessage, captionCounter, checkTikTokOriginalFit > linkResultMessage formats linked success and safe BM failure messages
+(pass) Task 047: linkResultMessage, captionCounter, checkTikTokOriginalFit > captionCounter tracks length, remaining, and overflow
+(pass) Task 047: linkResultMessage, captionCounter, checkTikTokOriginalFit > checkTikTokOriginalFit enforces H.264, 3s-10min, <= 4GB
+(pass) Task 051: HashtagSet, applyHashtags, renderFirstCommentTemplate & firstComment in Zernio body > HashtagSet validates tag regex and strips leading #
+(pass) Task 051: HashtagSet, applyHashtags, renderFirstCommentTemplate & firstComment in Zernio body > applyHashtags dedupes case-insensitively and enforces IG 30, YT 15, Threads 1 warn, TikTok 2200 chars
+(pass) Task 051: HashtagSet, applyHashtags, renderFirstCommentTemplate & firstComment in Zernio body > renderFirstCommentTemplate expands bio_link, short_link, hashtags:<name> and strips unknown placeholders
+(pass) Task 051: HashtagSet, applyHashtags, renderFirstCommentTemplate & firstComment in Zernio body > buildZernioPostBody includes firstComment ONLY for supported platforms/placements (never TikTok or Stories)
+
+ 14 pass
+ 0 fail
+ 147 expect() calls
+Ran 14 tests across 2 files. [3.88s]
+```

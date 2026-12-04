@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { BIO_CSP_HEADER } from "./bio.ts";
 import { and, desc, eq, inArray, like, lt, ne } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { serveStatic } from "hono/bun";
@@ -29,6 +30,7 @@ import {
   rankModels,
   type Agent,
   Transcript,
+  StoredHighlights,
   VideoShotIndex,
   BeatAnalysisSchema,
   ClipCandidateSchema,
@@ -240,15 +242,14 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       targets = groups.map((g) => g.target);
       coversByTarget = Object.fromEntries(groups.map((g) => [g.target, g.covers]));
     } else if (q.targets?.trim()) {
-      targets = [
-        ...new Set(
-          q.targets
-            .split(",")
-            .map((t) => t.trim())
-            .filter(Boolean)
-            .map((t) => HdTarget.parse(t)),
-        ),
-      ];
+      const rawTargets = q.targets
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .map((t) => HdTarget.parse(t));
+      // 039 review #4: deduplicate tiktok and vertical (identical 1080x1920 H.264 output)
+      const hasVertical = rawTargets.includes("vertical");
+      targets = [...new Set(rawTargets.map((t) => (t === "tiktok" && hasVertical ? "vertical" : t)))];
     }
     if (!targets.length || targets.length > maxFiles) throw new HttpError(400, `invalid targets (1..${maxFiles} files)`);
     const bytes = await partBytes(c);
@@ -496,7 +497,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     }
   });
 
-  /** Runner fetches a photo the owner sent with the job it is running (Publisher). */
+  /** Runner fetches a photo the owner sent with the job, a render from this run, or a project's Brand Kit logo in the same room. */
   app.get("/api/runner/uploads/:id", (c) => {
     const header = c.req.header("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
@@ -504,9 +505,15 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     if (!runner) throw new HttpError(401, "unauthorized");
     const run = getRun(db, c.req.query("run_id") ?? "");
     const job = run && run.runner_id === runner.id && run.status === "running" ? getJob(db, run.job_id) : undefined;
-    const attached = Array.isArray(job?.input.attachments) && (job.input.attachments as { id?: unknown }[]).some((a) => a.id === c.req.param("id"));
-    const candidate = hub.publisher.uploadFile(c.req.param("id"));
-    const f = attached || (run && candidate?.row.run_id === run.id) ? candidate : null;
+    const uploadId = c.req.param("id");
+    const attached = Array.isArray(job?.input.attachments) && (job.input.attachments as { id?: unknown }[]).some((a) => a.id === uploadId);
+    const candidate = hub.publisher.uploadFile(uploadId);
+    let isBrandLogo = false;
+    if (job && candidate && candidate.row.workspace_id === job.workspace_id && candidate.row.content_type.startsWith("image/")) {
+      const roomProjects = db.select().from(projects).where(eq(projects.workspace_id, job.workspace_id)).all();
+      isBrandLogo = roomProjects.some((p) => hub.content.readBrief(p)?.brand?.logo_upload_id === uploadId);
+    }
+    const f = attached || (run && candidate?.row.run_id === run.id) || isBrandLogo ? candidate : null;
     if (!f) throw new HttpError(404, "not found");
     return fileResponse(f.file, f.row.content_type, c.req.header("range"));
   });
@@ -531,13 +538,13 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
     if (!runner) throw new HttpError(401, "unauthorized");
-    const body = z.object({ run_id: z.string(), action: z.enum(["transcript_get", "transcript_put", "suggestions", "index_get", "index_put", "clips_get", "clips_put", "beats", "image_gen_check"]), params: z.record(z.string(), z.unknown()).default({}) }).parse(await c.req.json());
+    const body = z.object({ run_id: z.string(), action: z.enum(["transcript_get", "transcript_put", "suggestions", "index_get", "index_put", "clips_get", "clips_put", "beats", "image_gen_check", "highlights_get", "highlights_put"]), params: z.record(z.string(), z.unknown()).default({}) }).parse(await c.req.json());
     const run = getRun(db, body.run_id);
     if (!run || run.runner_id !== runner.id || run.status !== "running") throw new HttpError(404, "run not found");
     const tools = getAgent(db, run.agent_id)?.tools ?? [];
     const need = {
-      transcript_get: ["video_transcribe", "video_edit", "suggest_edits", "motion_render"],
-      transcript_put: ["video_transcribe"],
+      transcript_get: ["video_transcribe", "video_edit", "suggest_edits", "motion_render", "find_highlights", "make_shorts"],
+      transcript_put: ["video_transcribe", "find_highlights"],
       suggestions: ["suggest_edits"],
       index_get: ["video_probe", "video_index", "video_edit", "suggest_edits"],
       index_put: ["video_probe", "video_index"],
@@ -545,6 +552,8 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       clips_put: ["clip_find", "clip_score"],
       beats: ["music_beats", "montage_plan"],
       image_gen_check: ["image_generate"],
+      highlights_get: ["find_highlights", "make_shorts", "video_edit"],
+      highlights_put: ["find_highlights"],
     }[body.action];
     if (!need.some((t) => tools.includes(t))) throw new HttpError(403, `this agent may not use ${need.join(" / ")}`);
     const job = getJob(db, run.job_id);
@@ -573,6 +582,11 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         return c.json({ data: { clips: hub.studio.clipResults(fileOf(body.params.upload_id), ws) } });
       case "clips_put":
         hub.studio.setClipResults(fileOf(body.params.upload_id), z.array(ClipCandidateSchema).parse(body.params.clips));
+        return c.json({ data: { saved: true } });
+      case "highlights_get":
+        return c.json({ data: { highlights: hub.studio.highlights(fileOf(body.params.upload_id), ws) } });
+      case "highlights_put":
+        hub.studio.setHighlights(fileOf(body.params.upload_id), StoredHighlights.parse(body.params.highlights));
         return c.json({ data: { saved: true } });
       case "beats": {
         const track = z.string().min(1).max(200).parse(body.params.track);
@@ -606,6 +620,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const type = (c.req.header("content-type") ?? "").split(";")[0]!.trim();
     const isImage = type === "image/png" || type === "image/jpeg" || type === "image/webp";
     if (isImage) {
+      if (q.attach) throw new HttpError(400, "images cannot use attach=1");
       if (!tools.includes("design_render") && !tools.includes("image_generate")) throw new HttpError(403, "this agent may not upload rendered images");
     } else if (!(q.attach ? tools.includes("clip_library") || tools.includes("motion_render") : tools.includes("video_edit") || tools.includes("video_tiktok_hd") || tools.includes("video_hd") || tools.includes("motion_render"))) {
       throw new HttpError(403, "this agent may not upload videos");
@@ -735,15 +750,21 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       .object({
         run_id: z.string(),
         project_id: z.string(),
-        resource: z.enum(["bookings"]),
+        resource: z.enum(["bookings", "bio_links"]),
         params: z.record(z.string().regex(/^[a-z_]{1,20}$/), z.string().max(40)).default({}),
       })
       .parse(await c.req.json());
     const run = getRun(db, body.run_id);
     if (!run || run.runner_id !== runner.id || run.status !== "running") throw new HttpError(404, "run not found");
     const agent = getAgent(db, run.agent_id);
+    const ws = getJob(db, run.job_id)?.workspace_id ?? OWNER_WORKSPACE;
+    if (body.resource === "bio_links") {
+      if (!agent?.tools.includes("bio_links_list")) throw new HttpError(403, "this agent may not read bio links");
+      ownProject(db, body.project_id, ws);
+      return c.json({ data: hub.bio.agentBioLinksList(body.project_id, ws) });
+    }
     if (!agent?.tools.includes("read_bookings")) throw new HttpError(403, "this agent may not read bookings");
-    ownProject(db, body.project_id, getJob(db, run.job_id)?.workspace_id ?? OWNER_WORKSPACE);
+    ownProject(db, body.project_id, ws);
     return c.json({ data: await hub.publisher.siteData(body.project_id, body.resource, body.params) });
   });
 
@@ -1273,6 +1294,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       .object({
         decision: z.enum(["approve", "reject"]),
         publish_at: z.string().datetime({ offset: true }).nullable().optional(),
+        post_now: z.boolean().optional(),
         feedback: z.string().max(2000).optional(),
       })
       .parse(await c.req.json());
@@ -1306,7 +1328,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     // "Publish now / again": a website post goes to its site, a Facebook caption to the Page
     if (hub.content.draft(c.req.param("id"))?.publish_at) hub.content.clearSchedule(c.req.param("id"));
     const d = hub.content.draft(c.req.param("id"));
-    if (d && d.kind !== "web_post" && ["facebook", "instagram", "threads", "tiktok"].includes(d.platform)) return c.json({ draft: await hub.social.post(d.id) });
+    if (d && d.kind !== "web_post" && isZernioPlatform(d.platform)) return c.json({ draft: await hub.social.post(d.id) });
     return c.json({ draft: await hub.publisher.publish(c.req.param("id")) });
   });
   api.get("/projects/:id/facebook", (c) => c.json({ facebook: hub.social.facebook(c.req.param("id")) }));
@@ -1332,7 +1354,15 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   });
   api.put("/projects/:id/brief", async (c) => {
     const p = hub.content.project(c.req.param("id"));
-    return c.json({ brief: hub.content.writeBrief(p, await c.req.json()) });
+    const body = (await c.req.json()) as { brand?: { logo_upload_id?: string | null } };
+    const logoId = body?.brand?.logo_upload_id;
+    if (typeof logoId === "string" && logoId.trim()) {
+      const up = hub.publisher.upload(logoId.trim());
+      if (!up || up.workspace_id !== p.workspace_id || !up.content_type.startsWith("image/")) {
+        throw new HttpError(400, "brand logo_upload_id must be an image upload in this room");
+      }
+    }
+    return c.json({ brief: hub.content.writeBrief(p, body) });
   });
   api.get("/projects/:id/features", (c) => {
     const p = hub.content.project(c.req.param("id"));
@@ -1350,6 +1380,15 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.put("/projects/:id/social-accounts", async (c) =>
     c.json({ accounts: hub.social.setProjectAccounts(c.req.param("id"), await c.req.json()) }),
   );
+
+  // Link-in-bio & short link analytics (Task 049, room-scoped)
+  api.get("/projects/:id/bio", (c) => c.json(hub.bio.getProjectBio(c.req.param("id"), W(c))));
+  api.put("/projects/:id/bio", async (c) => c.json(hub.bio.saveProjectBio(c.req.param("id"), W(c), await c.req.json())));
+  api.get("/links/stats", (c) => {
+    const projectId = c.req.query("project") || null;
+    const days = intParam(c.req.query("days"), 30, 365);
+    return c.json(hub.bio.stats(W(c), { projectId, days }));
+  });
 
   // content drafts: approved by their owner; website / social posts go out on approval
   api.get("/drafts", (c) => {
@@ -1404,15 +1443,33 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ ok: true });
   });
 
-  // Quick Post (Task 047): compress -> caption -> post
+  // Quick Post (Task 047 & 048): compress -> caption -> post / bulk
   api.post("/quick-post", async (c) => c.json(await hub.studio!.quickPost(await c.req.json(), W(c)), 201));
-  api.get("/quick-post/:jobId", (c) => c.json(hub.studio!.quickPostStatus(c.req.param("jobId"), W(c))));
+  api.post("/quick-post/bulk", async (c) => c.json(hub.studio!.bulkQuickPost(await c.req.json(), W(c)), 201));
+  api.get("/quick-post/bulk/:batchId", (c) => c.json(hub.studio!.bulkStatus(c.req.param("batchId"), W(c))));
+  api.post("/quick-post/bulk/:batchId/retry/:index", (c) =>
+    c.json(hub.studio!.retryBulkItem(c.req.param("batchId"), Number(c.req.param("index")), W(c))),
+  );
   api.post("/quick-post/caption", async (c) => {
     const body = z.object({ upload_id: z.string().min(1), notes: z.string().max(1000).optional() }).parse(await c.req.json());
     const job = hub.studio!.captionOnly(body.upload_id, body.notes ?? "", W(c));
     return c.json({ job_id: job.id }, 201);
   });
   api.get("/quick-post/caption/:jobId", (c) => c.json(hub.studio!.captionStatus(c.req.param("jobId"), W(c))));
+  api.get("/quick-post/:jobId", (c) => c.json(hub.studio!.quickPostStatus(c.req.param("jobId"), W(c))));
+
+  // Posting queues (Task 048 Part A): per-account weekly/daily posting slots
+  api.get("/queues/:accountId", (c) => c.json(hub.social.getQueue(W(c), c.req.param("accountId"))));
+  api.put("/queues/:accountId", async (c) => c.json(hub.social.setQueue(W(c), c.req.param("accountId"), await c.req.json())));
+  api.post("/queues/:accountId/compact", (c) => c.json(hub.social.compactQueue(W(c), c.req.param("accountId"))));
+  api.post("/drafts/:id/queue", (c) => c.json({ draft: hub.queueDraft(c.req.param("id"), W(c)) }));
+
+  // Evergreen repost settings & summary (Task 050)
+  api.get("/evergreen/:accountId", (c) => c.json(hub.evergreen.getConfig(W(c), c.req.param("accountId"), c.get("me").role)));
+  api.put("/evergreen/:accountId", async (c) =>
+    c.json(hub.evergreen.setConfig(W(c), c.req.param("accountId"), await c.req.json(), c.get("me").role)),
+  );
+  api.get("/evergreen/:accountId/summary", (c) => c.json(hub.evergreen.performanceSummary(W(c), c.req.param("accountId"))));
 
   api.post("/drafts/:id/decide", async (c) => {
     const decision = DraftDecision.parse(await c.req.json());
@@ -1421,7 +1478,10 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       if (d && !hub.canPublish(d)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
     }
     const draft = hub.content.decideDraft(c.req.param("id"), decision);
-    if (draft.status === "rejected") return c.json({ draft });
+    if (draft.status === "rejected") {
+      await hub.afterReject(draft);
+      return c.json({ draft });
+    }
     // a video upload (TikTok through Zernio, Reels…) can take minutes, longer than Cloudflare's
     // 100 s: answer now and post in the background; the draft list reloads when it is done or fails
     if (draft.kind === "video" && !draft.publish_at && hub.canPublish(draft)) {
@@ -1530,6 +1590,29 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.get("/videos/:id", (c) => c.json(hub.studio.info(c.req.param("id"), W(c))));
   api.get("/videos/:id/clips", (c) => c.json({ clips: hub.studio.clipResults(c.req.param("id"), W(c)) }));
   api.post("/videos/:id/transcribe", (c) => c.json({ job: hub.studio.transcribe(c.req.param("id"), W(c)) }, 201));
+  api.post("/videos/:id/highlights", async (c) => {
+    const body = z
+      .object({
+        count: z.number().int().min(1).max(10).default(5),
+        min_s: z.number().min(5).max(120).default(15),
+        max_s: z.number().min(10).max(180).default(60),
+        language: z.string().max(16).optional(),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    return c.json({ job: hub.studio.findHighlights(c.req.param("id"), body, W(c)) }, 201);
+  });
+  api.post("/videos/:id/shorts", async (c) => {
+    const body = z
+      .object({
+        highlights: z.union([z.literal("top"), z.array(z.string().min(1)).min(1).max(10)]).default("top"),
+        count: z.number().int().min(1).max(10).default(5),
+        reframe: z.enum(["auto", "center", "blur"]).default("auto"),
+        subtitles: z.boolean().default(true),
+        hook_caption: z.boolean().default(true),
+      })
+      .parse(await c.req.json().catch(() => ({})));
+    return c.json({ job: hub.studio.makeShorts(c.req.param("id"), body, W(c)) }, 201);
+  });
   // Video HD (TikTok HD + WhatsApp HD + WhatsApp Status): remux or re-encode a finished video, no AI
   api.get("/video-hd", (c) => c.json({ items: hub.studio.videoHdList(W(c)) }));
   api.post("/videos/:id/hd", async (c) => {
@@ -1538,10 +1621,12 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         targets: z.array(HdTarget).min(1).max(7).optional(),
         placements: z.array(SocialPlacement).min(1).max(11).optional(),
         mode: TikTokHdMode.default("auto"),
+        brand: z.boolean().default(false),
+        project_id: z.string().nullable().optional(),
       })
       .parse(await c.req.json().catch(() => ({})));
     const items = body.placements?.length ? hdOutputsFor(body.placements) : (body.targets ?? ["tiktok"]);
-    return c.json({ jobs: hub.studio.videoHd(c.req.param("id"), items, body.mode, W(c)) }, 201);
+    return c.json({ jobs: hub.studio.videoHd(c.req.param("id"), items, body.mode, W(c), { brand: body.brand, project_id: body.project_id ?? null }) }, 201);
   });
   // Legacy TikTok HD aliases
   api.get("/tiktok-hd", (c) => c.json({ items: hub.studio.tiktokHdList(W(c)) }));
@@ -1850,6 +1935,165 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     }
     db.delete(providers).where(eq(providers.id, id)).run();
     return c.json({ ok: true });
+  });
+
+  // Task 054: Triggers (webhook / RSS / email) & MCP servers (room-scoped via W(c))
+  api.get("/triggers", (c) => c.json({ triggers: hub.triggers.list(W(c), c.req.query("agent_id") || undefined) }));
+  api.post("/triggers", async (c) => c.json({ trigger: hub.triggers.create(W(c), await c.req.json()) }, 201));
+  api.patch("/triggers/:id", async (c) => c.json({ trigger: hub.triggers.update(W(c), c.req.param("id"), await c.req.json()) }));
+  api.delete("/triggers/:id", (c) => {
+    hub.triggers.remove(W(c), c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  api.post("/triggers/:id/test", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { payload?: string };
+    return c.json(hub.triggers.testFire(W(c), c.req.param("id"), typeof body.payload === "string" ? body.payload : '{"test":true}'), 201);
+  });
+
+  api.get("/mcp/servers", (c) => c.json({ servers: hub.mcp.list(W(c)), member_allowlist: c.get("me").role === "owner" ? hub.mcp.getMemberAllowlist() : undefined }));
+  api.post("/mcp/servers", async (c) => c.json({ server: hub.mcp.upsert(W(c), await c.req.json()) }, 201));
+  api.delete("/mcp/servers/:id", (c) => {
+    hub.mcp.remove(W(c), c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  api.post("/mcp/servers/:id/test", async (c) => c.json(await hub.mcp.test(W(c), c.req.param("id"))));
+  api.put("/mcp/allowlist", async (c) => {
+    if (c.get("me").role !== "owner") throw new HttpError(403, "owner only");
+    const { urls } = z.object({ urls: z.array(z.string().max(500)).max(100) }).parse(await c.req.json());
+    return c.json({ urls: hub.mcp.setMemberAllowlist(urls) });
+  });
+
+  // Task 055: Runner Gmail tool bridge (guarded by runner token + running run + agent tool list)
+  app.post("/api/runner/gmail", async (c) => {
+    const header = c.req.header("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
+    if (!runner) throw new HttpError(401, "unauthorized");
+    const body = z
+      .object({
+        run_id: z.string(),
+        action: z.enum(["read", "search", "label", "draft_reply"]),
+        params: z.record(z.string(), z.unknown()).default({}),
+      })
+      .parse(await c.req.json());
+    const run = getRun(db, body.run_id);
+    if (!run || run.runner_id !== runner.id || run.status !== "running") throw new HttpError(404, "run not found");
+    const tools = getAgent(db, run.agent_id)?.tools ?? [];
+    const needTool = { read: "email_read", search: "email_search", label: "email_label", draft_reply: "email_draft_reply" }[body.action];
+    if (!tools.includes(needTool)) throw new HttpError(403, `this agent may not use ${needTool}`);
+    const ws = getJob(db, run.job_id)?.workspace_id ?? OWNER_WORKSPACE;
+    switch (body.action) {
+      case "read":
+        return c.json({ data: await hub.gmail.readMessage(ws, String(body.params.id ?? "")) });
+      case "search":
+        return c.json({ data: await hub.gmail.searchMessages(ws, String(body.params.query ?? ""), Number(body.params.max ?? 10)) });
+      case "label":
+        return c.json({
+          data: await hub.gmail.labelMessage(
+            ws,
+            String(body.params.id ?? ""),
+            Array.isArray(body.params.add) ? (body.params.add as string[]) : [],
+            Array.isArray(body.params.remove) ? (body.params.remove as string[]) : [],
+          ),
+        });
+      case "draft_reply":
+        return c.json({
+          data: await hub.gmail.draftReply(
+            ws,
+            {
+              id: String(body.params.id ?? ""),
+              body: String(body.params.body ?? ""),
+              to: typeof body.params.to === "string" ? body.params.to : undefined,
+              tone: typeof body.params.tone === "string" ? body.params.tone : undefined,
+            },
+            run.agent_id,
+          ),
+        });
+    }
+  });
+
+  // Task 055: Google / Gmail OAuth settings & callback (owner rooms only)
+  api.get("/google", (c) => c.json({ google: hub.gmail.status(W(c)) }));
+  api.put("/google", async (c) => {
+    const body = z.object({ client_id: z.string().min(1).max(200), client_secret: z.string().max(200).optional() }).parse(await c.req.json());
+    return c.json({ google: hub.gmail.saveConfig(W(c), body) });
+  });
+  api.post("/google/connect", (c) => c.json(hub.gmail.startConnect(W(c))));
+  api.post("/google/disconnect", async (c) => {
+    await hub.gmail.disconnect(W(c));
+    return c.json({ ok: true });
+  });
+  app.get("/api/google/callback", async (c) => {
+    const code = c.req.query("code") ?? "";
+    const state = c.req.query("state") ?? "";
+    if (!code || !state) throw new HttpError(400, "missing code or state");
+    const res = await hub.gmail.handleCallback(code, state);
+    return c.redirect(`/settings/integrations?gmail=connected&email=${encodeURIComponent(res.email)}`);
+  });
+
+  // Public Webhook receiver `/hooks/:id` (Task 054; own Cloudflare Access Bypass app for path `hooks`).
+  // Registered BEFORE `app.route("/api", api)`.
+  app.post("/hooks/:id", async (c) => {
+    const rawBuf = new Uint8Array(await c.req.arrayBuffer());
+    const rawBody = new TextDecoder().decode(rawBuf);
+    const res = hub.triggers.fireWebhook(c.req.param("id"), {
+      rawBody,
+      byteLength: rawBuf.byteLength,
+      signatureHeader: c.req.header("x-myofis-signature") ?? null,
+      timestampHeader: c.req.header("x-myofis-timestamp") ?? null,
+      tokenQuery: c.req.query("token") ?? null,
+    });
+    return c.json({ ok: true, job_id: res.job_id }, 202);
+  });
+
+  // Public Link-in-Bio & Short Links under `/l/*` (Task 049; no login, strict CSP, per-IP 60/min rate limit).
+  // Registered BEFORE `app.route("/api", api)` so Cloudflare Access Bypass path `l` opens only `/l/*`.
+  const bioIp = (c: Context) =>
+    c.req.header("cf-connecting-ip")?.trim() ||
+    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "127.0.0.1";
+  const bio404 = (c: Context) =>
+    c.html(
+      `<!doctype html><html lang="ms"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tidak dijumpai</title><style>body{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;color:#334155;background:#f8fafc}main{text-align:center;padding:24px}</style></head><body><main><h1>404</h1><p>Pautan tidak dijumpai.</p></main></body></html>`,
+      404,
+      { "content-security-policy": BIO_CSP_HEADER, "x-content-type-options": "nosniff", "cache-control": "no-store" },
+    );
+  app.use("/l/*", async (c, next) => {
+    if (!hub.bio.checkRateLimit(bioIp(c))) {
+      return c.text("Too Many Requests", 429, { "retry-after": "60", "cache-control": "no-store" });
+    }
+    return next();
+  });
+  app.get("/l/s/:id", (c) => {
+    const target = hub.bio.resolveAndLogShortLink(c.req.param("id"), {
+      ip: bioIp(c),
+      ua: c.req.header("user-agent") ?? "",
+      country: c.req.header("cf-ipcountry") ?? "",
+      referer: c.req.header("referer") ?? "",
+    });
+    if (!target) return bio404(c);
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+    return c.redirect(target, 302);
+  });
+  app.get("/l/:slug/img/:n", (c) => {
+    const img = hub.bio.readPublicImage(c.req.param("slug"), c.req.param("n"));
+    if (!img) return c.text("Not found", 404, { "cache-control": "no-store" });
+    return c.body(new Uint8Array(img.bytes), 200, {
+      "content-type": img.content_type,
+      "x-content-type-options": "nosniff",
+      "cache-control": "public, max-age=300",
+    });
+  });
+  app.get("/l/:slug", (c) => {
+    const html = hub.bio.renderPublicPage(c.req.param("slug"));
+    if (!html) return bio404(c);
+    return c.html(html, 200, {
+      "content-security-policy": BIO_CSP_HEADER,
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+    });
   });
 
   app.route("/api", api);

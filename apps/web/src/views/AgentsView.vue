@@ -5,6 +5,7 @@ import { AgentPreferences, dayKey, type Agent, type ProviderPublic, type Runner 
 import AgentAvatar from "../components/AgentAvatar.vue";
 import ConfirmButton from "../components/ConfirmButton.vue";
 import PageHeader from "../components/PageHeader.vue";
+import AgentTriggersPanel from "../components/AgentTriggersPanel.vue";
 import SidePanel from "../components/SidePanel.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import { api, type SocialTarget, type ToolInfo } from "../api/http.ts";
@@ -124,9 +125,10 @@ async function save() {
   saving.value = true;
   try {
     const { shell_allowlist, read_paths, http_allowlist, max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder, auto_publish, auto_publish_daily_max, tiktok_account, external, slug, ...rest } = form;
+    const existingMcp = editing.value && editing.value !== "new" ? (office.agents.find((a) => a.id === editing.value)?.config.mcp ?? []) : [];
     const body = {
       ...rest,
-      config: { shell_allowlist: lines(shell_allowlist), read_paths: lines(read_paths), http_allowlist: lines(http_allowlist), max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder: clip_folder.trim(), auto_publish, auto_publish_daily_max, tiktok_account: tiktok_account || null, external },
+      config: { shell_allowlist: lines(shell_allowlist), read_paths: lines(read_paths), http_allowlist: lines(http_allowlist), max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder: clip_folder.trim(), auto_publish, auto_publish_daily_max, tiktok_account: tiktok_account || null, external, mcp: existingMcp },
     };
     if (editing.value === "new") {
       const created = await api.createAgent({ ...body, slug, ...(external ? { kind: "external", provider: "external", model: "external" } : {}) });
@@ -554,6 +556,7 @@ const activity = (a: Agent) => (a.enabled ? (office.state.agents[a.id]?.activity
             </div>
           </div>
         </fieldset>
+        <AgentTriggersPanel v-if="editing && editing !== 'new'" :agent-id="editing" :show-email-kind="true" />
         </template>
       </form>
       <template #footer>

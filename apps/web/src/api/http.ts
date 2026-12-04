@@ -1,4 +1,5 @@
 import type {
+  AccountSignature,
   Agent,
   AgentEvent,
   BeatAnalysis,
@@ -14,6 +15,7 @@ import type {
   ImageGenSettings,
   ImageGenSizeId,
   LogEntry,
+  McpServerPublic,
   Platform,
   PublicHdSettings,
   SocialPlacement,
@@ -31,10 +33,15 @@ import type {
   Run,
   Runner,
   Schedule,
+  StoredHighlights,
   Transcript,
+  TriggerPublic,
   WebPost,
+  ZernioPlatform,
   ClipCandidate,
 } from "@agent-office/shared";
+
+export type { AccountSignature, ZernioPlatform };
 
 export interface ToolInfo {
   name: string;
@@ -276,7 +283,6 @@ export interface SkillAssignments {
 }
 
 /** Settings → Social accounts: a Zernio API key and all supported social accounts it manages. */
-export type ZernioPlatform = "tiktok" | "instagram" | "facebook" | "threads" | "youtube";
 export interface ZernioAccount {
   id: string;
   platform: ZernioPlatform;
@@ -286,6 +292,7 @@ export interface ZernioAccount {
   needs_reconnection: boolean;
   label: string;
   enabled: boolean;
+  signature?: AccountSignature | null;
 }
 export interface ZernioConnection {
   id: string;
@@ -302,6 +309,7 @@ export interface SocialTarget {
   username: string;
   connection: string;
   needs_reconnection: boolean;
+  signature?: AccountSignature | null;
 }
 
 /** GET /api/storage: where the office keeps data on the hub PC (Settings → Storage). */
@@ -362,6 +370,8 @@ export interface VideoInfo {
   transcribe_job: { id: string; status: string } | null;
   /** Editor's newest edit options for this video's source files, if any. */
   suggestions: EditSuggestions | null;
+  /** Task 053: saved highlight windows with scores. */
+  highlights?: StoredHighlights | null;
 }
 
 export class ApiError extends Error {
@@ -472,6 +482,12 @@ export const api = {
   videos: () => request<{ videos: VideoListItem[] }>("/videos"),
   /** Transcribe the video's source files with whisper on the runner PC (no AI tokens). */
   transcribeVideo: (id: string) => request<{ job: Job }>(`/videos/${encodeURIComponent(id)}/transcribe`, { method: "POST" }),
+  findHighlights: (id: string, body: { count?: number; min_s?: number; max_s?: number; language?: string } = {}) =>
+    request<{ job: Job }>(`/videos/${encodeURIComponent(id)}/highlights`, { method: "POST", body }),
+  makeShorts: (
+    id: string,
+    body: { highlights?: "top" | string[]; count?: number; reframe?: "auto" | "center" | "blur"; subtitles?: boolean; hook_caption?: boolean } = {},
+  ) => request<{ job: Job }>(`/videos/${encodeURIComponent(id)}/shorts`, { method: "POST", body }),
   renderVideo: (id: string, plan: EditPlan, draftId: string | null) => request<{ job: Job }>(`/videos/${encodeURIComponent(id)}/render`, { body: { plan, draft_id: draftId } }),
   videoHdList: () => request<{ items: VideoHdItem[] }>("/video-hd"),
   tiktokHdList: () => request<{ items: TikTokHdItem[] }>("/tiktok-hd"),
@@ -479,6 +495,51 @@ export const api = {
   projectSocialAccounts: (projectId: string) => request<{ accounts: Partial<Record<ZernioPlatform, string>> }>(`/projects/${projectId}/social-accounts`),
   saveProjectSocialAccounts: (projectId: string, accounts: Partial<Record<ZernioPlatform, string | null>>) =>
     request<{ accounts: Partial<Record<ZernioPlatform, string>> }>(`/projects/${projectId}/social-accounts`, { method: "PUT", body: { accounts } }),
+  projectBio: (projectId: string) =>
+    request<{
+      exists: boolean;
+      page: {
+        id: string | null;
+        project_id: string;
+        slug: string;
+        title: string;
+        intro: string;
+        avatar_upload_id: string | null;
+        published: boolean;
+        show_latest_posts: boolean;
+        shorten_links: boolean;
+        theme: { colors: { primary: string; secondary: string; accent: string; background: string; text: string } };
+      };
+      links: {
+        id: string;
+        short_id: string;
+        label: string;
+        url: string;
+        icon: string;
+        kind: "link" | "product" | "booking" | "whatsapp";
+        price_text: string | null;
+        image_upload_id: string | null;
+        sort: number;
+        enabled: boolean;
+      }[];
+      public_url: string;
+    }>(`/projects/${projectId}/bio`),
+  saveProjectBio: (projectId: string, body: Record<string, unknown>) =>
+    request<{ exists: boolean; page: Record<string, unknown>; links: Record<string, unknown>[]; public_url: string }>(
+      `/projects/${projectId}/bio`,
+      { method: "PUT", body },
+    ),
+  linkStats: (projectId?: string | null, days = 30) => {
+    const q = new URLSearchParams({ days: String(days) });
+    if (projectId) q.set("project", projectId);
+    return request<{
+      days: number;
+      total_clicks: number;
+      total_unique: number;
+      by_link: { id: string; label: string; target_url: string; draft_id: string | null; clicks: number; unique: number; bot_clicks: number; top_countries: { country: string; count: number }[] }[];
+      by_draft: Record<string, { draft_id: string; clicks: number; unique: number }>;
+    }>(`/links/stats?${q}`);
+  },
   decideDraftSet: (setId: string, body: { decision: "approve" | "reject"; publish_at?: string | null; feedback?: string }) =>
     request<{ drafts: ContentDraft[]; decided_count: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
   scheduleDraftSet: (setId: string, publish_at: string | null) =>
@@ -486,22 +547,116 @@ export const api = {
   addZernio: (label: string, api_key: string) => request<{ connection: ZernioConnection }>("/social-accounts/zernio", { body: { label, api_key } }),
   linkZernio: (id: string, platform: ZernioPlatform) => request<{ url: string }>(`/social-accounts/${id}/link`, { body: { platform } }),
   refreshZernio: (id: string) => request<{ connection: ZernioConnection }>(`/social-accounts/${id}/refresh`, { method: "POST" }),
-  patchZernio: (id: string, body: { label?: string; accounts?: Record<string, { label?: string; enabled?: boolean }> }) =>
+  patchZernio: (
+    id: string,
+    body: {
+      label?: string;
+      accounts?: Record<string, { label?: string; enabled?: boolean; signature?: { text: string; platforms_only?: boolean; position?: "end" } | null }>;
+    },
+  ) =>
     request<{ connection: ZernioConnection }>(`/social-accounts/${id}`, { method: "PATCH", body }),
   removeZernio: (id: string) => request<{ ok: true }>(`/social-accounts/${id}`, { method: "DELETE" }),
-  quickPost: (body: { upload_id: string; accounts: string[]; caption: string; compress: boolean; when: "now" | "schedule" | "draft"; publish_at?: string | null; project_id?: string | null }) =>
+  quickPost: (body: { upload_id: string; accounts: string[]; caption: string; compress: boolean; brand?: boolean; when: "now" | "schedule" | "draft" | "queue"; publish_at?: string | null; project_id?: string | null }) =>
     request<{ job_id?: string; drafts?: ContentDraft[]; posting?: boolean }>("/quick-post", { body }),
   quickPostStatus: (jobId: string) =>
     request<{ job_id: string; status: string; upload_id: string | null; drafts: ContentDraft[]; error: string | null }>(`/quick-post/${encodeURIComponent(jobId)}`),
   quickPostCaption: (upload_id: string, notes = "") => request<{ job_id: string }>("/quick-post/caption", { body: { upload_id, notes } }),
   quickPostCaptionStatus: (jobId: string) =>
     request<{ job_id: string; status: string; caption: string; error: string | null }>(`/quick-post/caption/${encodeURIComponent(jobId)}`),
+  getQueue: (accountId: string) =>
+    request<{ queue: { slots: { day: number | "daily"; time: string }[]; timezone: string; paused: boolean }; next: string[]; taken: string[] }>(
+      `/queues/${encodeURIComponent(accountId)}`,
+    ),
+  saveQueue: (accountId: string, queue: { slots: { day: number | "daily"; time: string }[]; timezone?: string; paused?: boolean }) =>
+    request<{ queue: { slots: { day: number | "daily"; time: string }[]; timezone: string; paused: boolean }; next: string[]; taken: string[] }>(
+      `/queues/${encodeURIComponent(accountId)}`,
+      { method: "PUT", body: queue },
+    ),
+  compactQueue: (accountId: string) =>
+    request<{ moved: number; drafts: ContentDraft[] }>(`/queues/${encodeURIComponent(accountId)}/compact`, { method: "POST" }),
+  queueDraft: (draftId: string) => request<{ draft: ContentDraft }>(`/drafts/${encodeURIComponent(draftId)}/queue`, { method: "POST" }),
+  getEvergreen: (accountId: string) =>
+    request<{
+      config: { enabled: boolean; min_age_days: number; top_percent: number; max_per_week: number; require_approval: boolean };
+      can_auto_approve: boolean;
+    }>(`/evergreen/${encodeURIComponent(accountId)}`),
+  saveEvergreen: (
+    accountId: string,
+    config: { enabled: boolean; min_age_days: number; top_percent: number; max_per_week: number; require_approval: boolean },
+  ) =>
+    request<{
+      config: { enabled: boolean; min_age_days: number; top_percent: number; max_per_week: number; require_approval: boolean };
+      can_auto_approve: boolean;
+    }>(`/evergreen/${encodeURIComponent(accountId)}`, { method: "PUT", body: config }),
+  evergreenSummary: (accountId: string) =>
+    request<{ pairs: { repost_draft_id: string; original_draft_id: string; repost_views: number; original_views: number; ratio: number }[]; avg_ratio: number | null }>(
+      `/evergreen/${encodeURIComponent(accountId)}/summary`,
+    ),
+  bulkQuickPost: (body: {
+    upload_ids: string[];
+    accounts: string[];
+    compress: boolean;
+    brand?: boolean;
+    ai_caption: boolean;
+    notes?: string;
+    captions?: Record<string, string>;
+    when: "queue" | "daily" | "draft";
+    start_date?: string;
+    daily_time?: string;
+    post_anyway?: boolean;
+    project_id?: string | null;
+  }) =>
+    request<{
+      batch: {
+        id: string;
+        set_id: string;
+        items: {
+          index: number;
+          upload_id: string;
+          name: string;
+          status: "queued" | "compressing" | "caption" | "ready" | "skipped_duplicate" | "failed";
+          hd_job_id: string | null;
+          hd_upload_id: string | null;
+          caption_job_id: string | null;
+          caption: string;
+          draft_ids: string[];
+          error: string | null;
+          warning: string | null;
+        }[];
+      };
+    }>("/quick-post/bulk", { body }),
+  bulkQuickPostStatus: (batchId: string) =>
+    request<{
+      batch: {
+        id: string;
+        set_id: string;
+        items: {
+          index: number;
+          upload_id: string;
+          name: string;
+          status: "queued" | "compressing" | "caption" | "ready" | "skipped_duplicate" | "failed";
+          hd_job_id: string | null;
+          hd_upload_id: string | null;
+          caption_job_id: string | null;
+          caption: string;
+          draft_ids: string[];
+          error: string | null;
+          warning: string | null;
+        }[];
+      };
+      drafts: ContentDraft[];
+    }>(`/quick-post/bulk/${encodeURIComponent(batchId)}`),
+  retryBulkItem: (batchId: string, index: number) =>
+    request<{ batch: { id: string; set_id: string; items: unknown[] }; drafts: ContentDraft[] }>(
+      `/quick-post/bulk/${encodeURIComponent(batchId)}/retry/${index}`,
+      { method: "POST" },
+    ),
   setDraftAccount: (id: string, account: string | null) => request<{ draft: ContentDraft }>(`/drafts/${id}/account`, { method: "PATCH", body: { account } }),
   storage: (wait = false) => request<{ items: StoragePlace[]; measured_at: string | null; measuring?: boolean }>(`/storage${wait ? "?wait=1" : ""}`),
   openStorage: (key: string) => request<{ opened: string }>("/storage/open", { body: { key } }),
   videoHd: (
     id: string,
-    targetsOrOpts: HdTarget[] | { targets?: HdTarget[]; placements?: SocialPlacement[] },
+    targetsOrOpts: HdTarget[] | { targets?: HdTarget[]; placements?: SocialPlacement[]; brand?: boolean; project_id?: string | null },
     mode: "auto" | "remux" | "reencode" = "auto",
   ) =>
     request<{ jobs: Job[] }>(`/videos/${encodeURIComponent(id)}/hd`, {
@@ -515,6 +670,26 @@ export const api = {
     request<{ tts: TtsSettings }>("/settings/integrations/tts", { method: "PUT", body }),
   testTts: (body: { text?: string; voice?: string } = {}) =>
     request<{ ok: boolean; bytes?: number; duration_estimate_s?: number; content_type?: string; audio_base64?: string; error?: string }>("/settings/integrations/tts/test", { method: "POST", body }),
+  triggers: (agentId?: string) =>
+    request<{ triggers: TriggerPublic[] }>(agentId ? `/triggers?agent_id=${encodeURIComponent(agentId)}` : "/triggers"),
+  createTrigger: (body: { agent_id: string; kind: "webhook" | "rss" | "email"; name: string; enabled?: boolean; config?: Record<string, unknown> }) =>
+    request<{ trigger: TriggerPublic }>("/triggers", { body }),
+  updateTrigger: (id: string, body: { name?: string; enabled?: boolean; config?: Record<string, unknown> }) =>
+    request<{ trigger: TriggerPublic }>(`/triggers/${encodeURIComponent(id)}`, { method: "PATCH", body }),
+  deleteTrigger: (id: string) => request<{ ok: true }>(`/triggers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testTrigger: (id: string, payload?: string) =>
+    request<{ job_id: string }>(`/triggers/${encodeURIComponent(id)}/test`, { method: "POST", body: { payload } }),
+  mcpServers: () => request<{ servers: McpServerPublic[]; member_allowlist?: string[] }>("/mcp/servers"),
+  saveMcpServer: (body: { id?: string; name: string; transport: "http" | "stdio"; url?: string; command?: string; args?: string[]; headers?: Record<string, string>; enabled?: boolean }) =>
+    request<{ server: McpServerPublic }>("/mcp/servers", { body }),
+  deleteMcpServer: (id: string) => request<{ ok: true }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testMcpServer: (id: string) => request<{ ok: boolean; tools: { name: string; description?: string }[]; error?: string }>(`/mcp/servers/${encodeURIComponent(id)}/test`, { method: "POST" }),
+  googleStatus: () =>
+    request<{ google: { configured: boolean; connected: boolean; client_id: string; has_secret: boolean; email: string | null; connected_at: string | null; history_id: string | null } }>("/google"),
+  saveGoogle: (body: { client_id: string; client_secret?: string }) =>
+    request<{ google: { configured: boolean; connected: boolean; client_id: string; has_secret: boolean; email: string | null } }>("/google", { method: "PUT", body }),
+  connectGoogle: () => request<{ url: string; state: string }>("/google/connect", { method: "POST" }),
+  disconnectGoogle: () => request<{ ok: true }>("/google/disconnect", { method: "POST" }),
   publicHd: () =>
     request<{ public_hd: PublicHdSettings; stats: { today_count: number; active_count: number; storage_bytes: number; turnstile_configured: boolean; recent_logs: { id: number; ip_hash: string; size: number; created_at: number; result: string; detail: string | null }[] } }>("/settings/integrations/public-hd"),
   savePublicHd: (body: Partial<PublicHdSettings>) =>

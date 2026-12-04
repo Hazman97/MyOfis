@@ -6,7 +6,7 @@ import { SocialPlacement } from "./video.ts";
  * Marketing writes drafts only; nothing here is ever published automatically.
  */
 
-export const Platform = z.enum(["tiktok", "instagram", "facebook", "threads", "youtube", "whatsapp", "landing_page", "website", "general"]);
+export const Platform = z.enum(["tiktok", "instagram", "facebook", "threads", "youtube", "linkedin", "twitter", "bluesky", "pinterest", "whatsapp", "gmail", "landing_page", "website", "general"]);
 export type Platform = z.infer<typeof Platform>;
 
 export const ContentLanguage = z.enum(["manglish", "bahasa_melayu", "english"]);
@@ -58,6 +58,38 @@ export const BrandFonts = z.object({
   body: BrandFont.default("inter"),
 });
 
+export const BrandWatermarkPosition = z.enum(["tl", "tr", "bl", "br"]);
+export type BrandWatermarkPosition = z.infer<typeof BrandWatermarkPosition>;
+
+export const BrandVideoWatermark = z.object({
+  enabled: z.boolean().default(false),
+  position: BrandWatermarkPosition.default("tl"),
+  size_pct: z.number().min(6).max(20).default(12),
+  opacity: z.number().min(0.3).max(1).default(0.85),
+  margin_pct: z.number().min(1).max(20).default(4),
+});
+export type BrandVideoWatermark = z.infer<typeof BrandVideoWatermark>;
+
+export const BrandVideoIntro = z.object({
+  enabled: z.boolean().default(false),
+  seconds: z.number().min(1).max(3).default(2),
+});
+export type BrandVideoIntro = z.infer<typeof BrandVideoIntro>;
+
+export const BrandVideoOutro = z.object({
+  enabled: z.boolean().default(false),
+  seconds: z.number().min(1).max(4).default(2.5),
+  text: z.string().trim().max(60).optional(),
+});
+export type BrandVideoOutro = z.infer<typeof BrandVideoOutro>;
+
+export const BrandVideo = z.object({
+  watermark: BrandVideoWatermark.prefault({}),
+  intro: BrandVideoIntro.prefault({}),
+  outro: BrandVideoOutro.prefault({}),
+});
+export type BrandVideo = z.infer<typeof BrandVideo>;
+
 export const BrandKit = z.object({
   colors: BrandColors.prefault({}),
   fonts: BrandFonts.prefault({}),
@@ -65,6 +97,7 @@ export const BrandKit = z.object({
   style: BrandStyle.default("minimal"),
   handle: z.string().trim().max(60).default(""),
   highlights: z.array(BrandHighlight).max(12).default([]),
+  video: BrandVideo.prefault({}),
 });
 export type BrandKit = z.infer<typeof BrandKit>;
 export type BrandKitInput = z.input<typeof BrandKit>;
@@ -92,6 +125,25 @@ export function contrastRatio(hexA: string, hexB: string): number {
 const text = (max: number) => z.string().max(max).default("");
 const list = (max: number, itemMax: number) => z.array(z.string().trim().min(1).max(itemMax)).max(max).default([]);
 
+export const HASHTAG_RE = /^#?[\p{L}\p{N}_]{1,50}$/u;
+
+export const HashtagSet = z.object({
+  name: z.string().trim().min(1).max(40),
+  tags: z
+    .array(
+      z
+        .string()
+        .trim()
+        .regex(HASHTAG_RE, "Hashtag hanya boleh mengandungi huruf, nombor atau _ (maksimum 50 aksara)")
+        .transform((t) => t.replace(/^#/, "")),
+    )
+    .max(30)
+    .default([]),
+  platforms: z.array(z.enum(["facebook", "instagram", "threads", "tiktok", "youtube", "linkedin", "twitter", "bluesky", "pinterest"])).max(9).optional(),
+});
+export type HashtagSet = z.infer<typeof HashtagSet>;
+export type HashtagSetInput = z.input<typeof HashtagSet>;
+
 /** `projects/<slug>/brief.yaml`. Everything Marketing may know about a product. */
 export const ProjectBrief = z.object({
   project: z.string().min(1).max(120),
@@ -114,6 +166,10 @@ export const ProjectBrief = z.object({
   style_notes: text(6000),
   /** Optional Brand Kit (colours, bundled fonts, logo, style, handle, highlights). */
   brand: BrandKit.optional(),
+  /** Saved hashtag sets per project (Task 051, <= 20 sets, <= 30 tags each, stored without #). */
+  hashtag_sets: z.array(HashtagSet).max(20).default([]),
+  /** Optional default first-comment template (supports {bio_link}, {short_link}, {hashtags:<name>}). */
+  first_comment_template: z.string().max(1000).default(""),
 });
 export type ProjectBrief = z.infer<typeof ProjectBrief>;
 export type ProjectBriefInput = z.input<typeof ProjectBrief>;
@@ -150,6 +206,7 @@ export const DraftKind = z.enum([
   "style_guide",
   "web_post",
   "video",
+  "email",
   "other",
 ]);
 export type DraftKind = z.infer<typeof DraftKind>;
@@ -179,11 +236,20 @@ export const DraftPlacement = z.enum([
   "fb_feed",
   "yt_shorts",
   "threads",
+  "linkedin",
+  "twitter",
+  "bluesky",
+  "pinterest",
   "whatsapp",
   "whatsapp_status",
 ]);
 export type DraftPlacement = z.infer<typeof DraftPlacement>;
 export { SocialPlacement };
+
+/** Agent-supplied post set id (validated strictly before the hub prefixes it with `<run_id>:`). */
+export const AgentSetId = z.string().regex(/^[A-Za-z0-9_-]{3,40}$/, "set_id must be 3–40 letters, digits, _ or -");
+/** Stored post set id (allows `:` from `<run_id>:<agent_set_id>` scoping). */
+export const StoredSetId = z.string().regex(/^[A-Za-z0-9_:-]{3,64}$/, "invalid set_id format");
 
 export const WebPost = z.object({
   /** One of the site's post types (from its publish endpoint), e.g. "news", "tournament", "vlog". */
@@ -204,12 +270,24 @@ export const WebPost = z.object({
   images: z.array(z.string().max(64)).max(10).default([]),
   /** Placement (feed / carousel / reels / story / shorts / threads / tiktok). */
   placement: DraftPlacement.optional(),
-  /** Groups drafts belonging to one multi-platform post set. */
-  set_id: z.string().max(64).nullable().optional(),
+  /** Groups drafts belonging to one multi-platform post set (hub stores `<run_id>:<agent_set_id>`). */
+  set_id: StoredSetId.nullable().optional(),
   /** Optional video duration in seconds (for placementCheck on Stories/Shorts). */
   video_duration_s: z.number().nonnegative().max(36_000).optional(),
   /** Optional video aspect ratio class (for placementCheck on Reels/Shorts). */
   video_aspect: z.enum(["vertical", "square", "landscape"]).optional(),
+  /** Task 053: highlight virality score (0–100) for auto-generated shorts. */
+  score: z.number().min(0).max(100).optional(),
+  /** Task 055: Gmail reply draft metadata (never sent without owner approval). */
+  gmail_thread_id: z.string().max(128).optional(),
+  gmail_to: z.string().max(254).optional(),
+  gmail_subject: z.string().max(300).optional(),
+  gmail_draft_id: z.string().max(128).optional(),
+  gmail_message_id: z.string().max(128).optional(),
+  /** Task 056: Pinterest & LinkedIn Zernio platform-specific fields. */
+  pinterest_board_id: z.string().max(128).optional(),
+  pinterest_link: z.string().url().max(1000).optional(),
+  linkedin_org_urn: z.string().max(200).optional(),
   /** Optional proposed publish time (ISO) suggested by content_week before approval. */
   proposed_publish_at: z.string().max(40).nullable().optional(),
   /** Optional verified fact sheet attached by explainer_render via save_draft. */
@@ -218,6 +296,20 @@ export const WebPost = z.object({
   unverified: z.boolean().optional(),
   /** Who authored the draft: "owner" (Quick Post / Telegram /post) or "agent". */
   source: z.enum(["owner", "agent"]).optional(),
+  /** Original draft id when this draft is an evergreen repost (Task 050). */
+  repost_of: z.string().max(64).nullable().optional(),
+  /** Original post's view count when picked as evergreen (for Telegram card / UI). */
+  repost_original_views: z.number().int().nonnegative().optional(),
+  /** Optional first comment posted via Zernio where supported (IG/FB/YouTube/Threads, not TikTok/Stories). */
+  first_comment: z.string().max(1000).optional(),
+  /** Result of posting the first comment (Task 051). */
+  first_comment_status: z
+    .object({
+      status: z.enum(["posted", "not_supported", "failed"]),
+      message: z.string().max(300).optional(),
+    })
+    .nullable()
+    .optional(),
 });
 export type WebPost = z.infer<typeof WebPost>;
 
@@ -237,6 +329,7 @@ export const WebPostEdit = z.object({
   placement: DraftPlacement.optional(),
   set_id: z.string().max(64).nullable().optional(),
   proposed_publish_at: z.string().max(40).nullable().optional(),
+  first_comment: z.string().max(1000).optional(),
 });
 export type WebPostEdit = z.infer<typeof WebPostEdit>;
 

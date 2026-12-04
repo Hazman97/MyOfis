@@ -4,6 +4,7 @@ import { AgentEvent, RunnerEventBody } from "./events.ts";
 import { DraftKind, DraftStatus, FeatureNoteInput, Platform, ProjectBrief, PublishInfo, SelfCheck, WebPost } from "./marketing.ts";
 import { MemoryOp } from "./memory.ts";
 import { SkillName } from "./skills.ts";
+import { McpServerRuntime } from "./mcp.ts";
 import type { OfficeState } from "./reducer.ts";
 
 export const PROTOCOL_VERSION = 1;
@@ -169,6 +170,8 @@ export const RunAssignment = z.object({
   memory_write_approval: z.boolean().default(false),
   /** Approved skills. Only names + descriptions go into the prompt; the content is read with skill_view. */
   skills: z.array(z.object({ name: z.string(), description: z.string(), content: z.string() })).default([]),
+  /** Task 054: resolved MCP servers (with decrypted headers in memory only) for this agent. */
+  mcp_servers: z.array(McpServerRuntime).default([]),
 });
 export type RunAssignment = z.infer<typeof RunAssignment>;
 

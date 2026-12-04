@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
-import { CalendarClock, Check, Copy, ExternalLink, LoaderCircle, ShieldCheck, TriangleAlert, X } from "lucide-vue-next";
-import { placementCheck, type ContentDraft, type WebPost } from "@agent-office/shared";
+import { CalendarClock, Check, Copy, ExternalLink, Hash, LoaderCircle, ShieldCheck, TriangleAlert, X } from "lucide-vue-next";
+import { applyHashtags, placementCheck, supportsFirstComment, type ContentDraft, type HashtagSet, type WebPost } from "@agent-office/shared";
 import AgentAvatar from "./AgentAvatar.vue";
 import ConfirmButton from "./ConfirmButton.vue";
+import PostPreview from "./PostPreview.vue";
 import StatusBadge from "./StatusBadge.vue";
 import { useTiktokTargets } from "../socialTargets.ts";
 import { api } from "../api/http.ts";
@@ -51,7 +52,31 @@ const post = reactive({
   event_time: props.draft.meta?.event_time ?? "",
   location: props.draft.meta?.location ?? "",
   cover_upload_id: props.draft.meta?.cover_upload_id ?? null,
+  first_comment: props.draft.meta?.first_comment ?? "",
 });
+const canFirstComment = computed(() => supportsFirstComment(props.draft.platform, props.draft.meta?.placement));
+const hashtagMenuOpen = ref(false);
+const showPreview = ref(false);
+const hashtagSets = ref<HashtagSet[]>([]);
+const hashtagLoaded = ref(false);
+const hashtagWarnings = ref<string[]>([]);
+
+async function toggleHashtagMenu() {
+  hashtagMenuOpen.value = !hashtagMenuOpen.value;
+  if (hashtagMenuOpen.value && !hashtagLoaded.value) {
+    hashtagLoaded.value = true;
+    const r = await api.brief(props.draft.project_id).catch(() => null);
+    const all = (r?.brief?.hashtag_sets ?? []) as HashtagSet[];
+    hashtagSets.value = all.filter((s) => !s.platforms?.length || s.platforms.includes(props.draft.platform as never));
+  }
+}
+
+function insertHashtagSet(set: HashtagSet) {
+  const res = applyHashtags(body.value, set.tags, props.draft.platform);
+  body.value = res.caption;
+  hashtagWarnings.value = res.warnings;
+  hashtagMenuOpen.value = false;
+}
 const coverBusy = ref(false);
 const postEdits = computed<Partial<WebPost> | undefined>(() => {
   const m = props.draft.meta;
@@ -64,6 +89,7 @@ const postEdits = computed<Partial<WebPost> | undefined>(() => {
     event_time: post.event_time,
     location: post.location.trim(),
     cover_upload_id: post.cover_upload_id,
+    ...(canFirstComment.value ? { first_comment: post.first_comment.trim() } : {}),
   };
   const same = (Object.keys(next) as (keyof WebPost)[]).every((k) => JSON.stringify(next[k]) === JSON.stringify(m[k]));
   return same ? undefined : next;
@@ -249,6 +275,14 @@ async function decide(decision: "approve" | "reject") {
       <AgentAvatar :name="agent?.name ?? 'Marketing'" :slug="agent?.slug" :size="26" />
       <span class="chip border-accent/40 bg-accent/10 text-accent font-semibold text-[11px]">{{ PLATFORM[draft.platform] ?? draft.platform }}</span>
       <span class="chip capitalize text-[11px] text-muted">{{ kindLabel(draft.kind) }}</span>
+      <RouterLink
+        v-if="draft.meta?.repost_of"
+        :to="`/drafts?id=${encodeURIComponent(draft.meta.repost_of)}`"
+        class="chip border-accent/40 bg-accent-soft text-accent text-[11px] font-semibold hover:underline"
+        :title="`Repost daripada draf asal ${draft.meta.repost_of}`"
+      >
+        Repost{{ draft.meta.repost_original_views ? ` · asal ${draft.meta.repost_original_views.toLocaleString()} views` : "" }}
+      </RouterLink>
       <span v-if="projectName" class="text-xs font-medium text-muted">· {{ projectName }}</span>
       <span class="ml-auto font-mono text-[11px] text-faint">{{ fmtDateTime(draft.created_at) }}</span>
     </header>
@@ -268,6 +302,11 @@ async function decide(decision: "approve" | "reject") {
         <option value="">{{ tiktokTargets.length === 1 ? `${tiktokTargets[0]!.label} (the only account)` : "Pick an account…" }}</option>
         <option v-for="t in tiktokTargets" :key="t.id" :value="t.id">{{ t.label }} · @{{ t.username }}</option>
       </select>
+    </div>
+    <div v-if="draft.platform === 'gmail' && draft.meta?.gmail_to" class="mx-4 mt-3 rounded-lg border border-line bg-surface-2/40 px-3 py-2 text-xs space-y-0.5">
+      <div><span class="font-semibold text-muted">Kepada:</span> <span class="font-mono text-fg">{{ draft.meta.gmail_to }}</span></div>
+      <div v-if="draft.meta.gmail_subject"><span class="font-semibold text-muted">Subjek:</span> <span class="text-fg">{{ draft.meta.gmail_subject }}</span></div>
+      <div class="text-[11px] text-faint">Meluluskan draf ini akan menghantar emel melalui Gmail; menolak akan memadam draf Gmail.</div>
     </div>
     <div v-if="editable" class="px-4 pt-3">
       <label :for="`dt-${draft.id}`" class="sr-only">Title</label>
@@ -392,7 +431,38 @@ async function decide(decision: "approve" | "reject") {
       <p v-if="pending" class="text-xs text-info">Approving publishes this post to the website.</p>
     </div>
 
-    <div class="px-4 pt-2.5">
+    <div class="px-4 pt-2.5 space-y-2">
+      <div v-if="editable" class="relative flex items-center justify-end gap-2">
+        <button
+          v-if="draft.platform !== 'gmail' && draft.platform !== 'website'"
+          type="button"
+          class="btn btn-sm min-h-7 text-xs gap-1"
+          @click="showPreview = !showPreview"
+        >
+          {{ showPreview ? "Tutup pratonton" : "Pratonton" }}
+        </button>
+        <button type="button" class="btn btn-sm min-h-7 text-xs gap-1" @click="toggleHashtagMenu">
+          <Hash :size="12" class="text-accent" /> Hashtag
+        </button>
+        <div
+          v-if="hashtagMenuOpen"
+          class="absolute right-0 top-8 z-20 w-60 rounded-xl border border-line bg-surface p-1.5 shadow-card space-y-1"
+        >
+          <button
+            v-for="s in hashtagSets"
+            :key="s.name"
+            type="button"
+            class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-surface-2"
+            @click="insertHashtagSet(s)"
+          >
+            <span class="font-medium text-fg truncate">{{ s.name }}</span>
+            <span class="font-mono text-[10px] text-muted">{{ s.tags.length }} tag</span>
+          </button>
+          <div v-if="!hashtagSets.length" class="px-2.5 py-2 text-[11px] text-muted">
+            Tiada set hashtag untuk {{ PLATFORM[draft.platform] ?? draft.platform }}. Tambah di Projects → Brief.
+          </div>
+        </div>
+      </div>
       <textarea
         v-if="editable"
         v-model="body"
@@ -403,6 +473,40 @@ async function decide(decision: "approve" | "reject") {
       <div v-else class="card p-3.5 text-[14px] leading-relaxed whitespace-pre-wrap bg-surface-2/40 border-line text-muted">
         {{ draft.body }}
       </div>
+      <p v-for="(w, wi) in hashtagWarnings" :key="wi" class="text-xs text-signal">{{ w }}</p>
+
+      <div v-if="showPreview" class="pt-1">
+        <PostPreview
+          :draft="{ platform: draft.platform, kind: draft.kind, title, body, meta: draft.meta }"
+          :media-url="draft.meta?.video_upload_id ? api.uploadUrl(draft.meta.video_upload_id) : draft.meta?.cover_upload_id ? api.uploadUrl(draft.meta.cover_upload_id) : draft.meta?.images?.[0] ? api.uploadUrl(draft.meta.images[0]) : null"
+          :media-is-video="Boolean(draft.meta?.video_upload_id)"
+        />
+      </div>
+
+      <!-- First comment field (Task 051, hidden for TikTok & Stories) -->
+      <div v-if="canFirstComment" class="rounded-lg border border-line/70 bg-surface-2/30 p-2.5 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label :for="`fc-${draft.id}`" class="text-[11px] font-semibold text-muted">Komen pertama (automatik melalui Zernio)</label>
+          <span
+            v-if="draft.meta?.first_comment_status"
+            class="chip chip-sm text-[10px]"
+            :class="draft.meta.first_comment_status.status === 'posted' ? 'bg-accent-soft text-accent' : draft.meta.first_comment_status.status === 'failed' ? 'bg-danger-soft text-danger' : 'text-muted'"
+          >
+            {{ draft.meta.first_comment_status.status === 'posted' ? 'Komen disiarkan' : draft.meta.first_comment_status.status === 'failed' ? `Gagal: ${draft.meta.first_comment_status.message ?? ''}` : 'Tidak disokong' }}
+          </span>
+        </div>
+        <textarea
+          v-if="editable"
+          :id="`fc-${draft.id}`"
+          v-model="post.first_comment"
+          rows="2"
+          maxlength="1000"
+          class="input text-xs bg-surface"
+          placeholder="Pilihan: pautan tempahan atau hashtag tambahan…"
+        />
+        <div v-else-if="draft.meta?.first_comment" class="text-xs text-fg whitespace-pre-wrap">{{ draft.meta.first_comment }}</div>
+      </div>
+
       <p v-if="pending && draft.kind === 'style_guide'" class="mt-2 text-xs text-info flex items-center gap-1.5">
         Approving saves this as the project brief's style notes.
       </p>

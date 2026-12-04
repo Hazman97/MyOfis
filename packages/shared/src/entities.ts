@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AgentMcpBinding } from "./mcp.ts";
 
 export const TIMEZONE = "Asia/Kuala_Lumpur";
 
@@ -125,6 +126,8 @@ export const AgentConfig = z.object({
   tiktok_account: z.string().max(100).nullable().default(null),
   /** Outside AI worker (e.g. Claude Code on canopy-ai) that reports activity via POST /api/external/activity. */
   external: z.boolean().default(false),
+  /** Connected MCP servers and allowed / safe tool lists (Task 054). */
+  mcp: z.array(AgentMcpBinding).max(20).default([]),
 });
 export type AgentConfig = z.infer<typeof AgentConfig>;
 

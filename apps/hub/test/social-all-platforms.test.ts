@@ -179,9 +179,22 @@ describe("Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, p
     const project = (await env.api("/api/projects", { body: { slug: "demo", name: "Demo" } })).body.project;
     const agent = (await env.api("/api/agents", { body: { slug: "sm", name: "SM", provider: "mock", model: "mock", tools: ["save_draft"] } })).body.agent;
 
-    // Connect Zernio key -> lists all 5 platforms
+    // Connect Zernio key -> lists all 5 platforms; non-TikTok start disabled (042 review #2)
     const conn = (await env.api("/api/social-accounts/zernio", { body: { label: "All Platforms", api_key: KEY_MAIN } })).body.connection;
     expect(conn.accounts.map((a: { platform: string }) => a.platform).sort()).toEqual(["facebook", "instagram", "threads", "tiktok", "youtube"]);
+    expect(conn.accounts.find((a: { id: string }) => a.id === "acc_tt").enabled).toBe(true);
+    for (const nonTt of ["acc_ig", "acc_fb", "acc_th", "acc_yt"]) {
+      expect(conn.accounts.find((a: { id: string }) => a.id === nonTt).enabled).toBe(false);
+    }
+    // Enable & map non-TikTok accounts to the project explicitly
+    await env.api(`/api/social-accounts/${conn.id}`, {
+      method: "PATCH",
+      body: { accounts: { acc_ig: { enabled: true }, acc_fb: { enabled: true }, acc_th: { enabled: true }, acc_yt: { enabled: true } } },
+    });
+    await env.api(`/api/projects/${project.id}/social-accounts`, {
+      method: "PUT",
+      body: { accounts: { instagram: "acc_ig", facebook: "acc_fb", threads: "acc_th", youtube: "acc_yt" } },
+    });
 
     addUpload(env, "img_1", "slide1.png", "image/png");
     addUpload(env, "img_2", "slide2.png", "image/png");
@@ -297,9 +310,11 @@ describe("Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, p
     expect(rMeta.status).toBe("published");
     expect(rMeta.published_url).toBe("https://www.facebook.com/fb_legacy_999");
 
-    // 2) Connect two Zernio connections (2 IG accounts: acc_ig & acc_ig_2)
+    // 2) Connect two Zernio connections (2 IG accounts: acc_ig & acc_ig_2; non-TikTok start disabled)
     const c1 = (await env.api("/api/social-accounts/zernio", { body: { label: "Main", api_key: KEY_MAIN } })).body.connection;
     const c2 = (await env.api("/api/social-accounts/zernio", { body: { label: "Alt", api_key: KEY_ALT } })).body.connection;
+    await env.api(`/api/social-accounts/${c1.id}`, { method: "PATCH", body: { accounts: { acc_ig: { enabled: true }, acc_th: { enabled: true } } } });
+    await env.api(`/api/social-accounts/${c2.id}`, { method: "PATCH", body: { accounts: { acc_ig_2: { enabled: true } } } });
     addUpload(env, "img_r", "r.png", "image/png");
 
     // Draft with explicit social_account = acc_ig_2 posts to acc_ig_2
@@ -317,8 +332,13 @@ describe("Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, p
     expect(rOff.status).toBe("approved");
     expect(rOff.publish_error).toContain("switched off");
 
-    // Now only acc_ig is enabled -> draft without social_account routes to the only enabled account (acc_ig)
-    addDraft(env, { id: "drf_only", projectId: project.id, agentId: agent.id, platform: "instagram", title: "Only", body: "Only", meta: { placement: "ig_feed", cover_upload_id: "img_r" } });
+    // 042 review #2: non-TikTok does NOT use "only enabled account" unless mapped to the project!
+    addDraft(env, { id: "drf_unmapped", projectId: project.id, agentId: agent.id, platform: "instagram", title: "Unmapped", body: "No map", meta: { placement: "ig_feed", cover_upload_id: "img_r" } });
+    expect(env.hub.hub.social.canPost(env.hub.hub.content.draft("drf_unmapped")!)).toBe(false);
+
+    // Once mapped to the project, it routes to acc_ig (and threads to acc_th)
+    await env.api(`/api/projects/${project.id}/social-accounts`, { method: "PUT", body: { accounts: { instagram: "acc_ig", threads: "acc_th" } } });
+    addDraft(env, { id: "drf_only", projectId: project.id, agentId: agent.id, platform: "instagram", title: "Mapped", body: "Mapped", meta: { placement: "ig_feed", cover_upload_id: "img_r" } });
     await env.hub.hub.social.post("drf_only");
     expect((state.posts.at(-1) as { platforms: { accountId: string }[] }).platforms[0]!.accountId).toBe("acc_ig");
 
@@ -444,15 +464,111 @@ describe("Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, p
     ).body.job;
 
     await waitFor(() => env.hub.hub.store.state.jobs[job.id]?.status === "done", 30_000, "content_week job");
-    const saved = ((await env.api("/api/drafts?status=pending")).body.drafts as ContentDraft[]).filter((d) => d.meta?.set_id === setId);
+    const pendingAll = (await env.api("/api/drafts?status=pending")).body.drafts as ContentDraft[];
+    // 042 review #3: hub prefixes agent set_id with <run_id>:
+    const saved = pendingAll.filter((d) => d.meta?.set_id?.endsWith(`:${setId}`));
     expect(saved.length).toBe(3);
+    const storedSetId = saved[0]!.meta!.set_id!;
+    expect(storedSetId).toContain(":");
+    expect(Buffer.byteLength(env.hub.telegram.setCallbackData(storedSetId, "y"), "utf8")).toBeLessThanOrEqual(64);
     for (const d of saved) {
+      expect(d.meta?.set_id).toBe(storedSetId);
       expect(placementCheck(d)).toEqual([]);
     }
 
-    // Also verify Telegram set callback signing & verification
-    const cb = env.hub.telegram.setCallbackData(setId, "y");
-    expect(env.hub.telegram.parseCallback(cb)).toEqual({ kind: "set", id: setId, yes: true });
+    // Also verify Telegram set callback signing & verification (including prefixed set_id and forged callback)
+    const cb = env.hub.telegram.setCallbackData(storedSetId, "y");
+    expect(env.hub.telegram.parseCallback(cb)).toEqual({ kind: "set", id: storedSetId, yes: true });
     expect(env.hub.telegram.parseCallback(`${cb.slice(0, -1)}X`)).toBeNull();
+    expect(env.hub.telegram.parseCallback(`s:${storedSetId}:y:forged123456`)).toBeNull();
+  });
+
+  test("042 review fixes: proposed_publish_at scheduled on Lulus semua, refresh keeps switches & disables new FB, scoped set_id across runs, scheduleDraftSet(null), YouTube publish-again", async () => {
+    state.posts = [];
+    state.metaCalls = [];
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1`, facebookGraphBase: `http://127.0.0.1:${fakeMeta.port}` });
+    await env.pairRunner();
+    const p1 = (await env.api("/api/projects", { body: { slug: "smashpoint", name: "SmashPoint" } })).body.project;
+    const p2 = (await env.api("/api/projects", { body: { slug: "kedai", name: "Kedai" } })).body.project;
+    const agent = (await env.api("/api/agents", { body: { slug: "sm-rev", name: "SM Rev", provider: "mock", model: "mock-script", tools: ["save_draft"] } })).body.agent;
+
+    // 1) SmashPoint has its own legacy Meta FB Page; adding/refreshing Zernio brings acc_fb disabled -> SmashPoint FB still goes to its own legacy Page!
+    await env.api(`/api/projects/${p1.id}/facebook`, { method: "PUT", body: { page_id: "99887766", token: "sp_tok" } });
+    const conn = (await env.api("/api/social-accounts/zernio", { body: { label: "Main", api_key: KEY_MAIN } })).body.connection;
+    expect(conn.accounts.find((a: { id: string }) => a.id === "acc_fb").enabled).toBe(false);
+    // Enable acc_ig and acc_yt, refresh keeps them enabled while acc_fb stays disabled
+    await env.api(`/api/social-accounts/${conn.id}`, { method: "PATCH", body: { accounts: { acc_ig: { enabled: true }, acc_yt: { enabled: true }, acc_th: { enabled: true } } } });
+    const refreshed = (await env.api(`/api/social-accounts/${conn.id}/refresh`, { method: "POST" })).body.connection;
+    expect(refreshed.accounts.find((a: { id: string }) => a.id === "acc_ig").enabled).toBe(true);
+    expect(refreshed.accounts.find((a: { id: string }) => a.id === "acc_fb").enabled).toBe(false);
+
+    addDraft(env, { id: "drf_sp_fb", projectId: p1.id, agentId: agent.id, platform: "facebook", title: "SP FB", body: "SmashPoint news", meta: { placement: "fb_feed" } });
+    const spRes = await env.hub.hub.social.post("drf_sp_fb");
+    expect(spRes.published_url).toBe("https://www.facebook.com/fb_legacy_999");
+
+    // 2) 3-draft set with proposed_publish_at -> Lulus semua schedules each, posts NOTHING until publishDue
+    await env.api(`/api/projects/${p1.id}/social-accounts`, { method: "PUT", body: { accounts: { threads: "acc_th", youtube: "acc_yt" } } });
+    const t1 = new Date(Date.now() + 10 * 60_000).toISOString();
+    const t2 = new Date(Date.now() + 20 * 60_000).toISOString();
+    const t3 = new Date(Date.now() + 30 * 60_000).toISOString();
+    addDraft(env, { id: "drf_p1", projectId: p1.id, agentId: agent.id, platform: "threads", title: "T1", body: "Post 1", status: "draft", meta: { placement: "threads", set_id: "run_x:week", proposed_publish_at: t1 } });
+    addDraft(env, { id: "drf_p2", projectId: p1.id, agentId: agent.id, platform: "threads", title: "T2", body: "Post 2", status: "draft", meta: { placement: "threads", set_id: "run_x:week", proposed_publish_at: t2 } });
+    addDraft(env, { id: "drf_p3", projectId: p1.id, agentId: agent.id, platform: "threads", title: "T3", body: "Post 3", status: "draft", meta: { placement: "threads", set_id: "run_x:week", proposed_publish_at: t3 } });
+
+    const beforePosts = state.posts.length;
+    const dec = await env.api("/api/drafts/sets/run_x%3Aweek/decide", { body: { decision: "approve" } });
+    expect(dec.status).toBe(200);
+    expect(state.posts.length).toBe(beforePosts); // Nothing posted yet!
+    expect((dec.body.drafts as ContentDraft[]).map((d) => d.publish_at).sort()).toEqual([t1, t2, t3].sort());
+
+    // Advance clock to t1 + 1s -> only 1 posted; then t3 + 1s -> all 3 posted
+    await env.hub.hub.publishDue(new Date(Date.parse(t1) + 1000));
+    expect(state.posts.length).toBe(beforePosts + 1);
+    await env.hub.hub.publishDue(new Date(Date.parse(t3) + 1000));
+    expect(state.posts.length).toBe(beforePosts + 3);
+
+    // 3) scheduleDraftSet(..., null) on pending drafts skips them (does NOT silently approve)
+    addDraft(env, { id: "drf_clr", projectId: p1.id, agentId: agent.id, platform: "threads", title: "Pending", body: "Stay draft", status: "draft", meta: { placement: "threads", set_id: "run_clr:s1" } });
+    const clr = await env.api("/api/drafts/sets/run_clr%3As1/schedule", { body: { publish_at: null } });
+    expect(clr.status).toBe(200);
+    expect(env.hub.hub.content.draft("drf_clr")?.status).toBe("draft");
+
+    // 4) "Publish again" works for YouTube via POST /api/drafts/:id/publish (042 review #7)
+    addUpload(env, "vid_yt_pub", "yt.mp4", "video/mp4");
+    addDraft(env, { id: "drf_yt_pub", projectId: p1.id, agentId: agent.id, platform: "youtube", kind: "video", title: "YT Retry", body: "Desc", status: "approved", meta: { placement: "yt_shorts", video_upload_id: "vid_yt_pub" } });
+    const ytPub = await env.api("/api/drafts/drf_yt_pub/publish", { method: "POST" });
+    expect(ytPub.status).toBe(200);
+    expect(ytPub.body.draft.status).toBe("published");
+
+    // 5) Two runs sharing set_id "week" across two projects -> approving one touches only its own drafts (042 review #3)
+    const runJob = async (projSlug: string, projId: string, bodyText: string) => {
+      const j = (
+        await env.api("/api/jobs", {
+          body: {
+            agent_id: agent.id,
+            project_id: projId,
+            type: "content_week",
+            title: `Week ${projSlug}`,
+            input: {
+              script: [
+                { tool: "save_draft", input: { project: projSlug, platform: "threads", kind: "caption", title: `Post ${projSlug}`, body: bodyText, placement: "threads", set_id: "week", self_check: selfCheck } },
+                { text: "done" },
+              ],
+            },
+          },
+        })
+      ).body.job;
+      await waitFor(() => env.hub.hub.store.state.jobs[j.id]?.status === "done", 15_000, `job ${projSlug}`);
+    };
+    await runJob("smashpoint", p1.id, "SmashPoint week post");
+    await runJob("kedai", p2.id, "Kedai week post");
+    const allPending = (await env.api("/api/drafts?status=pending")).body.drafts as ContentDraft[];
+    const spDraft = allPending.find((d) => d.project_id === p1.id && d.meta?.set_id?.endsWith(":week"))!;
+    const kdDraft = allPending.find((d) => d.project_id === p2.id && d.meta?.set_id?.endsWith(":week"))!;
+    expect(spDraft.meta!.set_id).not.toBe(kdDraft.meta!.set_id);
+
+    const decSp = await env.api(`/api/drafts/sets/${encodeURIComponent(spDraft.meta!.set_id!)}/decide`, { body: { decision: "approve" } });
+    expect(decSp.body.decided_count).toBe(1);
+    expect(env.hub.hub.content.draft(kdDraft.id)?.status).toBe("draft");
   });
 });
