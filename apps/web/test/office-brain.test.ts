@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { EVENT_TYPES, apply, initialState, type AgentEvent, type EventBody, type OfficeState } from "@agent-office/shared";
 import { buildOfficeMap } from "../src/office/map/build.ts";
 import { parseOfficeMap } from "../src/office/map/tmj.ts";
-import { CATCH_UP_MS, OfficeWorld, assignDesks } from "../src/office/brain/world.ts";
+import { CATCH_UP_MS, OfficeWorld, assignDesks, clipSpeech80, klTimeOfDayTint, resolveSpeechBubbles } from "../src/office/brain/world.ts";
 import { REACTIONS } from "../src/office/brain/reactions.ts";
 import type { AgentInfo } from "../src/office/brain/intent.ts";
 
@@ -225,15 +225,19 @@ describe("office brain", () => {
     expect(o.world.screens().get(Number(o.world.deskOf(qa.id)!.split("-")[1]))).toBe("off");
   });
 
-  test("many idle agents get distinct pantry places; extra searchers spill over without sharing", () => {
-    const team = Array.from({ length: 9 }, (_, i) => agent(`a${i}`, `bot-${i}`));
+  test("many idle agents get distinct places (≤3 per idle spot, rest at desks); extra agents beyond desk count spill to meeting room", () => {
+    const deskCount = layout.places.filter((p) => p.kind === "desk").length;
+    const team = Array.from({ length: deskCount + 1 }, (_, i) => agent(`a${String(i).padStart(2, "0")}`, `bot-${i}`));
     const o = new Office(team);
     o.run(CATCH_UP_MS);
     const spots = team.map((a) => o.place(a.id));
     expect(new Set(spots).size).toBe(team.length);
-    for (const s of spots) expect(layout.places.find((p) => p.id === s)?.zone).toBe("pantry");
-    // more agents than desks: the 9th has no desk and works in the meeting room
-    expect(o.world.deskOf("a8")).toBeNull();
+    const zones = spots.map((s) => layout.places.find((p) => p.id === s)?.zone);
+    expect(zones.filter((z) => z === "pantry").length).toBeLessThanOrEqual(3);
+    expect(zones.filter((z) => z === "library").length).toBeLessThanOrEqual(3);
+    for (const z of zones) expect(["pantry", "library", "desks", "meeting_room"]).toContain(z);
+    // more agents than desks: the last has no desk and works in the meeting room
+    expect(o.world.deskOf(`a${String(deskCount).padStart(2, "0")}`)).toBeNull();
   });
 
   test("desk_x/desk_y pick the nearest desk", () => {
@@ -537,5 +541,195 @@ describe("playing with the agents", () => {
     // Expires after 6s
     o.run(6100);
     expect(o.char(qa.id)!.speechText).toBeNull();
+  });
+
+  test("Task 070 #1: partial first state then full state with older chat runs produces 0 bubbles", () => {
+    const t0 = Date.parse("2026-12-04T04:00:00Z");
+    const w = new OfficeWorld(layout, undefined, () => t0);
+    // First sync: empty/partial state with agents but no runs yet
+    const s1 = initialState();
+    w.sync(s1, [qa, dev]);
+
+    // Second sync: full state arrives with old chat runs that ended 2 minutes before world creation
+    const s2 = initialState();
+    s2.jobs.j_old = {
+      id: "j_old",
+      agent_id: qa.id,
+      project_id: null,
+      title: "old chat",
+      type: "chat",
+      trigger: "manual",
+      parent_job_id: null,
+      status: "done",
+      created_at: "2026-12-04T03:57:00Z",
+      run_ids: ["r_old"],
+    };
+    s2.runs.r_old = {
+      id: "r_old",
+      job_id: "j_old",
+      agent_id: qa.id,
+      runner_id: "rn1",
+      status: "done",
+      started_at: "2026-12-04T03:57:01Z",
+      ended_at: "2026-12-04T03:58:00Z",
+      output: "Old reply that must not pop up on load",
+      error: null,
+      tokens_in: 10,
+      tokens_out: 10,
+      cost_usd: 0,
+      cost_unknown: false,
+    };
+    w.sync(s2, [qa, dev]);
+    expect(w.characters().filter((c) => c.speechText || c.speechChip)).toHaveLength(0);
+  });
+
+  test("Task 070 #2: bubble limit (max 3), 1.5-tile collision rule, 80-char word clip, 1 per agent, tap chip reveals for 6 s", () => {
+    const clipped = clipSpeech80("Satu dua tiga empat lima enam tujuh lapan sembilan sepuluh sebelas dua belas tiga belas empat belas", 80);
+    expect(clipped.length).toBeLessThanOrEqual(80);
+    expect(clipped.endsWith("…")).toBe(true);
+
+    // 5 bubbles far apart -> only 3 newest visible, 2 demoted to chips
+    const res = resolveSpeechBubbles(
+      [
+        { id: "a1", x: 10, y: 10, text: "m1", seq: 1 },
+        { id: "a2", x: 100, y: 10, text: "m2", seq: 2 },
+        { id: "a3", x: 200, y: 10, text: "m3", seq: 3 },
+        { id: "a4", x: 300, y: 10, text: "m4", seq: 4 },
+        { id: "a5", x: 400, y: 10, text: "m5", seq: 5 },
+      ],
+      3,
+      24,
+    );
+    expect([...res.visible.keys()].sort()).toEqual(["a3", "a4", "a5"]);
+    expect([...res.chips].sort()).toEqual(["a1", "a2"]);
+
+    // Collision: a2 is within 1.5 tiles (< 24 px) of newer a3 -> older a2 becomes a chip
+    const col = resolveSpeechBubbles(
+      [
+        { id: "a1", x: 100, y: 100, text: "m1", seq: 1 },
+        { id: "a2", x: 200, y: 100, text: "m2", seq: 2 },
+        { id: "a3", x: 210, y: 105, text: "m3", seq: 3 },
+      ],
+      3,
+      24,
+    );
+    expect([...col.visible.keys()].sort()).toEqual(["a1", "a3"]);
+    expect([...col.chips]).toEqual(["a2"]);
+
+    // World: at most 1 reply per agent, and revealSpeech promotes a chip to visible for 6 s
+    const team = [1, 2, 3, 4].map((n) => agent(`agt_${n}`, `bot-${n}`));
+    const o = new Office(team);
+    o.world.saySpeech("agt_1", "first");
+    o.world.saySpeech("agt_1", "replaced"); // replaces previous reply for agt_1
+    o.world.saySpeech("agt_2", "reply 2");
+    o.world.saySpeech("agt_3", "reply 3");
+    o.world.saySpeech("agt_4", "reply 4");
+    expect(o.char("agt_1")!.speechText).toBeNull();
+    expect(o.char("agt_1")!.speechChip).toBe(true);
+    expect(o.world.revealSpeech("agt_1", 6000)).toBe(true);
+    expect(o.char("agt_1")!.speechText).toBe("replaced");
+    expect(o.char("agt_1")!.speechChip).toBe(false);
+  });
+
+  test("Task 070 #4: 19 agents get unique stable home desks; max 3 at pantry and max 3 at library, rest at desks", () => {
+    const team = Array.from({ length: 19 }, (_, i) => agent(`agt_${String(i + 1).padStart(2, "0")}`, `agent-${i + 1}`));
+    // Shuffled input order still produces the exact same stable desk map
+    const mapA = assignDesks(team, layout);
+    const mapB = assignDesks([...team].reverse(), layout);
+    expect(mapA.size).toBe(19);
+    expect(new Set(mapA.values()).size).toBe(19);
+    for (const a of team) expect(mapA.get(a.id)).toBe(mapB.get(a.id));
+
+    const o = new Office(team);
+    let pantryCount = 0;
+    let libraryCount = 0;
+    let deskCount = 0;
+    for (const a of team) {
+      const placeId = o.place(a.id);
+      const zone = layout.places.find((p) => p.id === placeId)?.zone;
+      if (zone === "pantry") pantryCount++;
+      else if (zone === "library") libraryCount++;
+      else if (zone === "desks") deskCount++;
+    }
+    expect(pantryCount).toBeLessThanOrEqual(3);
+    expect(libraryCount).toBeLessThanOrEqual(3);
+    expect(deskCount).toBe(13);
+  });
+
+  test("Task 070 #6: klTimeOfDayTint maps KL morning, day, evening, night", () => {
+    expect(klTimeOfDayTint(Date.parse("2026-12-04T08:00:00+08:00")).period).toBe("morning");
+    expect(klTimeOfDayTint(Date.parse("2026-12-04T13:30:00+08:00")).period).toBe("day");
+    expect(klTimeOfDayTint(Date.parse("2026-12-04T18:15:00+08:00")).period).toBe("evening");
+    expect(klTimeOfDayTint(Date.parse("2026-12-04T22:00:00+08:00")).period).toBe("night");
+    expect(klTimeOfDayTint(Date.parse("2026-12-04T03:00:00+08:00")).period).toBe("night");
+  });
+
+  test("Task 070 review fixes: chip lasts 60 s, idle rotates from tick(), brain decides showName & screenGlows", () => {
+    const team: AgentInfo[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `agt_r${String(i + 1).padStart(2, "0")}`,
+      slug: `r${i + 1}`,
+      name: `R${i + 1}`,
+      sprite: `person-${(i % 6) + 1}`,
+      enabled: true,
+      runner_id: "r1",
+      desk_x: 0,
+      desk_y: 0,
+    }));
+    const o = new Office(team);
+    // 4 agents speak -> 3 visible, 1 demoted to chip
+    o.world.saySpeech(team[0]!.id, "First message", 6000);
+    o.world.saySpeech(team[1]!.id, "Second message", 6000);
+    o.world.saySpeech(team[2]!.id, "Third message", 6000);
+    o.world.saySpeech(team[3]!.id, "Fourth message", 6000);
+    const snap0 = o.world.characters();
+    const chipId = snap0.find((c) => c.speechChip)?.id;
+    expect(chipId).toBeTruthy();
+
+    // After 7 s: visible bubbles expire, but demoted chip stays alive (60 s TTL)!
+    o.run(7_000);
+    const snap7 = o.world.characters();
+    expect(snap7.find((c) => c.id === chipId)?.speechChip || snap7.find((c) => c.id === chipId)?.speechText).toBeTruthy();
+
+    // After 61 s total: chip expires too
+    o.run(55_000);
+    const snap62 = o.world.characters();
+    expect(snap62.find((c) => c.id === chipId)?.speechChip).toBe(false);
+    expect(snap62.find((c) => c.id === chipId)?.speechText).toBeNull();
+
+    // Brain decides showName + screenGlows
+    o.emit({ type: "runner.online", payload: { runner_id: "r1", name: "PC" } });
+    o.job(team[0]!.id, "j_work");
+    o.emit({ type: "run.started", payload: { run_id: "r_work", job_id: "j_work", agent_id: team[0]!.id, runner_id: "r1" } }, { agent_id: team[0]!.id, run_id: "r_work" });
+    o.emit({ type: "agent.tool_call", payload: { call_id: "c1", tool: "shell", category: "code", args: {} } }, { agent_id: team[0]!.id, run_id: "r_work" });
+    o.job(team[1]!.id, "j_apr");
+    o.emit({ type: "run.started", payload: { run_id: "r_apr", job_id: "j_apr", agent_id: team[1]!.id, runner_id: "r1" } }, { agent_id: team[1]!.id, run_id: "r_apr" });
+    o.emit({ type: "agent.needs_approval", payload: { approval_id: "a1", action: "deploy", risk_level: "dangerous" } }, { agent_id: team[1]!.id, run_id: "r_apr" });
+    o.run(CATCH_UP_MS);
+    const chars = o.world.characters({ selected: null, hover: null, zoomSteps: 0 });
+    expect(chars.find((c) => c.id === team[0]!.id)?.showName).toBe(true);
+    expect(chars.find((c) => c.id === team[1]!.id)?.showName).toBe(true);
+    expect(chars.find((c) => c.id === team[2]!.id)?.showName).toBe(false);
+    expect(o.world.characters({ zoomSteps: 2 }).find((c) => c.id === team[2]!.id)?.showName).toBe(true);
+
+    const glows = o.world.screenGlows();
+    const d0 = Number(o.world.deskOf(team[0]!.id)!.replace(/^desk-/, ""));
+    const d1 = Number(o.world.deskOf(team[1]!.id)!.replace(/^desk-/, ""));
+    const d2 = Number(o.world.deskOf(team[2]!.id)!.replace(/^desk-/, ""));
+    expect(glows.get(d0)).toBe("working");
+    expect(glows.get(d1)).toBe("alert");
+    expect(glows.get(d2)).toBe("off");
+
+    // Task 072 #1: 💬 chip overlapping a visible bubble's drawn position shifts sideways by ±1 tile
+    const overlap = resolveSpeechBubbles(
+      [
+        { id: "v1", x: 100, y: 100, text: "Visible", seq: 2 },
+        { id: "c1", x: 108, y: 104, text: "Demoted chip", seq: 1 },
+      ],
+      3,
+      24,
+    );
+    expect(overlap.visible.has("v1")).toBe(true);
+    expect(overlap.chips.has("c1")).toBe(true);
+    expect(Math.abs(overlap.chipOffsets.get("c1") ?? 0)).toBe(1);
   });
 });

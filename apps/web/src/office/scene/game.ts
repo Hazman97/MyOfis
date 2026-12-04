@@ -217,12 +217,23 @@ class OfficeScene extends Phaser.Scene {
       });
     }
 
+    try {
+      const saved = Number(localStorage.getItem("office.zoom.pixel"));
+      if (Number.isFinite(saved) && saved >= 1 && saved <= 6) this.#zoom = Math.round(saved);
+    } catch {
+      /* private mode */
+    }
     this.#fit();
     this.scale.on("resize", () => this.#fit());
   }
 
   recenter() {
     this.#zoom = 0;
+    try {
+      localStorage.removeItem("office.zoom.pixel");
+    } catch {
+      /* private mode */
+    }
     this.#fitted = false;
     this.#fit();
   }
@@ -231,6 +242,12 @@ class OfficeScene extends Phaser.Scene {
     const fit = this.#fitZoom();
     this.#zoom = Phaser.Math.Clamp((this.#zoom || fit) + step, 1, 6);
     if (this.#zoom === fit) this.#zoom = 0;
+    try {
+      if (this.#zoom === 0) localStorage.removeItem("office.zoom.pixel");
+      else localStorage.setItem("office.zoom.pixel", String(this.#zoom));
+    } catch {
+      /* private mode */
+    }
     this.#fit();
   }
 

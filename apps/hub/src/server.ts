@@ -29,6 +29,8 @@ import { EvergreenService } from "./evergreen.ts";
 import { TriggerService } from "./triggers.ts";
 import { McpService } from "./mcp.ts";
 import { GmailService } from "./gmail.ts";
+import { ServicesManager } from "./services.ts";
+import { OffsiteBackup } from "./offsiteBackup.ts";
 import { WhatsAppService } from "./whatsapp.ts";
 import { Scheduler } from "./scheduler.ts";
 import { seed } from "./seed.ts";
@@ -88,8 +90,10 @@ export function startHub(
   hub.triggers = new TriggerService(hub);
   hub.mcp = new McpService(db, secrets);
   hub.gmail = new GmailService(hub);
+  hub.services = new ServicesManager(hub);
   hub.whatsapp = new WhatsAppService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
+  hub.offsiteBackup = new OffsiteBackup(hub, secrets);
   hub.boot();
   hub.backfillIndex();
   const scheduler = new Scheduler(hub);
@@ -99,6 +103,7 @@ export function startHub(
   const telegram = new TelegramBot(hub, integrations, config.telegramApiBase, config.secretsKey);
   telegram.start();
   hub.whatsapp.telegramFile = (path, name, caption) => telegram.sendFile(path, name, caption);
+  hub.offsiteBackup.onFailure = (msg) => telegram.notify(msg).then(() => {});
   hub.publicHd = new PublicHd({
     dir: config.publicHdDir,
     secretsKey: config.secretsKey,
@@ -229,6 +234,9 @@ export function startHub(
     try {
       const b = hub.backups.run();
       console.log(`[hub] backup ${b.date} written (${Math.round(b.size_bytes / 1024)} KB, ${b.files_copied ?? 0} new files mirrored)`);
+      if (hub.offsiteBackup.isEnabled()) {
+        void hub.offsiteBackup.runNow().catch((err) => console.error(`[hub] offsite backup failed: ${(err as Error).message}`));
+      }
     } catch (err) {
       console.error(`[hub] backup failed: ${(err as Error).message}`);
       telegram.notify(`⚠️ Nightly backup failed: ${(err as Error).message}`).catch(() => {});
@@ -240,7 +248,12 @@ export function startHub(
   const checkTokens = async () => {
     try {
       const day = dayKey(new Date().toISOString());
-      for (const p of await hub.social.checkTokens()) {
+      const problems = await hub.social.checkTokens();
+      db.insert(settings)
+        .values({ key: "health.social_tokens", value: { checked_at: new Date().toISOString(), problems } })
+        .onConflictDoUpdate({ target: settings.key, set: { value: { checked_at: new Date().toISOString(), problems } } })
+        .run();
+      for (const p of problems) {
         if (tokenWarned.get(p) === day) continue;
         tokenWarned.set(p, day);
         console.error(`[hub] ${p}`);

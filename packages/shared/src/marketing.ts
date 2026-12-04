@@ -296,6 +296,10 @@ export const WebPost = z.object({
   unverified: z.boolean().optional(),
   /** Who authored the draft: "owner" (Quick Post / Telegram /post) or "agent". */
   source: z.enum(["owner", "agent"]).optional(),
+  /** Original video upload id before HD compression (used by 30-day duplicate guard). */
+  source_upload_id: z.string().max(64).nullable().optional(),
+  /** True when scheduled via the account's posting queue (distinguishes queued from hand-scheduled drafts). */
+  queued: z.boolean().optional(),
   /** Original draft id when this draft is an evergreen repost (Task 050). */
   repost_of: z.string().max(64).nullable().optional(),
   /** Original post's view count when picked as evergreen (for Telegram card / UI). */

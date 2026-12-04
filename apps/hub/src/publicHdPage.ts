@@ -457,6 +457,8 @@ export function renderPublicHdHtml(): string {
         return Array.from(byTarget.entries()).map(([target, covers]) => ({ target, covers }));
       }
 
+      let chosenDurationSec = null;
+
       function renderPlan() {
         const groups = computeGroups();
         const maxFiles = (cfg && cfg.limits && cfg.limits.max_files) || 4;
@@ -464,18 +466,26 @@ export function renderPublicHdHtml(): string {
           planLine.hidden = true;
           return groups;
         }
+        const storyPartCount = chosenDurationSec && chosenDurationSec > 60 ? Math.ceil(chosenDurationSec / 60) : 1;
+        let totalFiles = 0;
         const parts = groups.map((g) => {
           const label = (cfg.targets[g.target] && cfg.targets[g.target].label) || g.target;
           const names = g.covers.map((c) => c.short).join(", ");
-          if (g.target === "story") return label + " (" + names + "; pecah ≤60s jika panjang)";
+          if (g.target === "story") {
+            totalFiles += storyPartCount;
+            return storyPartCount > 1
+              ? label + " (" + names + "; " + storyPartCount + " bahagian)"
+              : label + " (" + names + "; pecah ≤60s jika panjang)";
+          }
+          totalFiles += 1;
           if (g.covers.length > 1) return label + " (" + names + ")";
           return label;
         });
-        const over = groups.length > maxFiles;
+        const over = totalFiles > maxFiles;
         planLine.className = "plan-line" + (over ? " over" : "");
         planLine.textContent = over
-          ? groups.length + " fail dipilih (had maksimum " + maxFiles + " fail setiap muat naik). Kurangkan pilihan."
-          : groups.length + " fail akan dibuat: " + parts.join(" · ");
+          ? totalFiles + " fail dipilih (had maksimum " + maxFiles + " fail setiap muat naik). Kurangkan pilihan."
+          : totalFiles + " fail akan dibuat: " + parts.join(" · ");
         planLine.hidden = false;
         return groups;
       }
@@ -574,9 +584,22 @@ export function renderPublicHdHtml(): string {
 
       function setFile(f) {
         chosenFile = f || null;
+        chosenDurationSec = null;
         if (chosenFile) {
           fileInfo.textContent = chosenFile.name + " (" + fmtMb(chosenFile.size) + ")";
           fileInfo.hidden = false;
+          try {
+            const url = URL.createObjectURL(chosenFile);
+            const v = document.createElement("video");
+            v.preload = "metadata";
+            v.onloadedmetadata = () => {
+              if (Number.isFinite(v.duration) && v.duration > 0) chosenDurationSec = v.duration;
+              URL.revokeObjectURL(url);
+              updateBtn();
+            };
+            v.onerror = () => URL.revokeObjectURL(url);
+            v.src = url;
+          } catch {}
         } else {
           fileInfo.hidden = true;
         }

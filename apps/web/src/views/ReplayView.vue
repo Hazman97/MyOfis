@@ -122,7 +122,10 @@ async function mountWorld() {
     assets = { map, layout: parseOfficeMap(map), looks: chars.meta.outfits };
   }
   game?.destroy();
-  world = new OfficeWorld(assets.layout, assets.looks);
+  // Pass the replay window start as nowFn so historical chat bubbles inside the replay are not filtered out
+  const firstTs = replay.value.events[0]?.ts;
+  const replayStartMs = firstTs ? Date.parse(firstTs) : Date.now();
+  world = new OfficeWorld(assets.layout, assets.looks, () => replayStartMs);
   world.sync(replay.value.state, infos()); // the starting picture, placed instantly
   const { createOfficeGame } = await import("../office/scene/game.ts");
   game = createOfficeGame(host.value, { map: assets.map, layout: assets.layout, world, assetBase: OFFICE_ASSETS, onSelect: () => {}, onApproval: () => {}, selected: () => null });

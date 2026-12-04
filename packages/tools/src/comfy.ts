@@ -108,6 +108,37 @@ export interface ComfyManagerOptions {
   spawnProcess?: (opts: { port: number; comfyDir: string }) => ComfyProcessHandle;
   killProcess?: (pid: number) => void;
   probeGpu?: () => Promise<{ stats: GpuStats | null; apps: GpuComputeApp[] }>;
+  /** Override for tests: inspect a process's command line before killing a stale pid. */
+  readCmdline?: (pid: number) => string | null;
+  /** Override for tests: probe /system_stats on the stored port before killing a stale pid. */
+  checkSystemStats?: (port: number) => Promise<boolean>;
+}
+
+function defaultReadCmdline(pid: number): string | null {
+  try {
+    if (process.platform === "win32") {
+      const p = Bun.spawnSync(
+        ["powershell", "-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+        { stdout: "pipe", stderr: "ignore" },
+      );
+      if (p.exitCode !== 0) return null;
+      return p.stdout.toString().trim() || null;
+    }
+    const p = Bun.spawnSync(["ps", "-p", String(pid), "-o", "args="], { stdout: "pipe", stderr: "ignore" });
+    if (p.exitCode !== 0) return null;
+    return p.stdout.toString().trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function defaultCheckSystemStats(port: number): Promise<boolean> {
+  try {
+    const res = await freshFetch(`http://127.0.0.1:${port}/system_stats`, { timeoutMs: 1500 });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -129,6 +160,8 @@ export class ComfyManager {
   readonly #spawnProcess: (opts: { port: number; comfyDir: string }) => ComfyProcessHandle;
   readonly #killProcess: (pid: number) => void;
   readonly #probeGpu: () => Promise<{ stats: GpuStats | null; apps: GpuComputeApp[] }>;
+  readonly #readCmdline: (pid: number) => string | null;
+  readonly #checkSystemStats: (port: number) => Promise<boolean>;
 
   #pidFile: string | null;
   #proc: ComfyProcessHandle | null = null;
@@ -150,6 +183,8 @@ export class ComfyManager {
     this.#maxForeignVramMb = opts.maxForeignVramMb ?? Number(process.env.COMFY_MAX_FOREIGN_VRAM_MB || 2500);
     this.#killProcess = opts.killProcess ?? killTreeSync;
     this.#probeGpu = opts.probeGpu ?? defaultGpuProbe;
+    this.#readCmdline = opts.readCmdline ?? defaultReadCmdline;
+    this.#checkSystemStats = opts.checkSystemStats ?? defaultCheckSystemStats;
     this.#spawnProcess =
       opts.spawnProcess ??
       (({ port, comfyDir }) => {
@@ -205,15 +240,23 @@ export class ComfyManager {
     }
   }
 
-  /** On runner startup: kill any stale ComfyUI we previously spawned if its pid file still exists. */
-  cleanupStalePid(): void {
+  /**
+   * On runner startup: kill a stale ComfyUI only when `/system_stats` answers on the stored port
+   * AND the pid's command line contains ComfyUI's `main.py` (otherwise just delete the pid file so
+   * a recycled PID belonging to another app/game is never killed).
+   */
+  async cleanupStalePid(): Promise<void> {
     if (!this.#pidFile || !existsSync(this.#pidFile)) return;
     try {
       const raw = readFileSync(this.#pidFile, "utf8").trim();
       let stalePid = 0;
+      let storedPort = this.#port;
       if (raw.startsWith("{")) {
-        const parsed = JSON.parse(raw) as { pid?: unknown };
+        const parsed = JSON.parse(raw) as { pid?: unknown; port?: unknown };
         if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) stalePid = parsed.pid;
+        if (typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535) {
+          storedPort = parsed.port;
+        }
       } else {
         const n = Number(raw);
         if (Number.isInteger(n) && n > 0) stalePid = n;
@@ -226,7 +269,14 @@ export class ComfyManager {
         } catch {
           alive = false;
         }
-        if (alive) this.#killProcess(stalePid);
+        if (alive) {
+          const statsOk = await this.#checkSystemStats(storedPort).catch(() => false);
+          const cmd = statsOk ? this.#readCmdline(stalePid) : null;
+          const looksLikeComfy = Boolean(cmd && /\bmain\.py\b/i.test(cmd));
+          if (statsOk && looksLikeComfy) {
+            this.#killProcess(stalePid);
+          }
+        }
       }
     } catch {
       /* ignore corrupt pid file */
@@ -407,9 +457,14 @@ export class ComfyManager {
     this.#busyCount++;
     this.#clearIdleTimer();
     let activePromptId: string | null = null;
+    let startedComfy = false;
+    let preStartVramMb: number | null = null;
     try {
       await this.waitForGpu(opts.signal, opts.onWaiting);
+      const preProbe = await this.#probeGpu().catch(() => ({ stats: null, apps: [] }));
+      preStartVramMb = preProbe.stats?.memoryUsedMb ?? null;
       await this.ensureRunning(opts.signal);
+      startedComfy = true;
 
       const clientId = `myofis_${Date.now().toString(36)}`;
       const postRes = await freshFetch(`${this.#baseUrl}/prompt`, {
@@ -455,12 +510,6 @@ export class ComfyManager {
       const viewRes = await freshFetch(`${this.#baseUrl}/view?${qs.toString()}`, { timeoutMs: 30_000 });
       if (!viewRes.ok) throw new Error(`ComfyUI /view failed (HTTP ${viewRes.status})`);
       const bytes = new Uint8Array(await viewRes.arrayBuffer());
-
-      // Release ~9 GB model weights immediately after each generation and record idle baseline VRAM for WDDM guard.
-      await this.#freeModels();
-      const postProbe = await this.#probeGpu().catch(() => ({ stats: null, apps: [] }));
-      this.#baselineVramMb = postProbe.stats?.memoryUsedMb ?? null;
-
       return bytes;
     } catch (err) {
       if (activePromptId && (opts.signal?.aborted || (err instanceof Error && err.message === "aborted"))) {
@@ -468,6 +517,15 @@ export class ComfyManager {
       }
       throw err;
     } finally {
+      if (startedComfy) {
+        // Release ~9 GB model weights and record idle baseline VRAM on BOTH success and fail/abort.
+        // Cap the baseline at (preStartVramMb + 1,500 MB) so a game launched mid-generation is still detected.
+        await this.#freeModels().catch(() => {});
+        const postProbe = await this.#probeGpu().catch(() => ({ stats: null, apps: [] }));
+        const rawPost = postProbe.stats?.memoryUsedMb ?? null;
+        this.#baselineVramMb =
+          rawPost === null ? null : preStartVramMb !== null ? Math.min(rawPost, preStartVramMb + 1500) : rawPost;
+      }
       this.#busyCount = Math.max(0, this.#busyCount - 1);
       this.#armIdleTimer();
     }
@@ -489,7 +547,7 @@ export function killComfyNow(): void {
 /** Configure pid file in the runner's data dir and kill any stale ComfyUI left behind from a previous crash. */
 export function cleanupStaleComfy(dataDir: string): void {
   comfyManager.setPidFile(join(dataDir, "comfyui.pid"));
-  comfyManager.cleanupStalePid();
+  void comfyManager.cleanupStalePid().catch(() => {});
 }
 
 function loadBaseWorkflow(): ComfyWorkflow {

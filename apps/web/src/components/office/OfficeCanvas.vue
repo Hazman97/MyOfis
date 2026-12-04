@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
 import { RouterLink } from "vue-router";
-import { Bot, LocateFixed, Minus, Plus } from "lucide-vue-next";
+import { Bot, LocateFixed, Maximize2, Minimize2, Minus, Plus } from "lucide-vue-next";
 import type { OfficeState } from "@agent-office/shared";
 import { useOffice } from "../../stores/office.ts";
 import { OFFICE_ASSETS, type CharacterManifest } from "../../office/assets.ts";
@@ -28,7 +28,26 @@ const emit = defineEmits<{
   near: [id: string | null];
 }>();
 const office = useOffice();
+const container = ref<HTMLDivElement>();
 const host = ref<HTMLDivElement>();
+const isFullscreen = ref(false);
+
+function onFullscreenChange() {
+  isFullscreen.value = !!container.value && document.fullscreenElement === container.value;
+}
+
+async function toggleFullscreen() {
+  if (!container.value) return;
+  try {
+    if (document.fullscreenElement === container.value) {
+      await document.exitFullscreen();
+    } else if (container.value.requestFullscreen) {
+      await container.value.requestFullscreen();
+    }
+  } catch {
+    /* fullscreen blocked by browser policy */
+  }
+}
 const status = ref<"loading" | "ready" | "error">("loading");
 const error = ref("");
 let game: OfficeGame | null = null;
@@ -139,6 +158,7 @@ async function setMode(m: ViewMode) {
 
 onMounted(async () => {
   try {
+    document.addEventListener("fullscreenchange", onFullscreenChange);
     const map = await getJson<TiledMap>("office.tmj");
     const layout = parseOfficeMap(map);
     const chars = await getJson<CharacterManifest>(layout.assets.characters);
@@ -163,15 +183,16 @@ defineExpose({ poke: (id: string) => game?.poke(id) });
 
 onBeforeUnmount(() => {
   disposed = true;
+  document.removeEventListener("fullscreenchange", onFullscreenChange);
   game?.destroy();
   game = null;
 });
 </script>
 
 <template>
-  <div class="card overflow-hidden">
+  <div ref="container" class="card overflow-hidden" :class="isFullscreen ? 'flex h-dvh flex-col rounded-none border-0' : ''">
     <!-- Slim bar above canvas -->
-    <div class="flex items-center justify-between border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
+    <div class="flex shrink-0 items-center justify-between border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
       <div class="flex min-w-0 items-center gap-2">
         <span class="relative flex size-2 shrink-0">
           <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent opacity-75"></span>
@@ -189,8 +210,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Canvas area -->
-    <div class="relative bg-[#1b2622]">
-      <div ref="host" class="h-[min(72vh,800px)] min-h-80 w-full touch-none max-sm:h-[min(60vh,420px)]" aria-label="Office view: agents at work" role="img" />
+    <div class="relative bg-[#1b2622]" :class="isFullscreen ? 'min-h-0 flex-1' : ''">
+      <div ref="host" class="w-full touch-none" :class="isFullscreen ? 'h-full' : 'h-[clamp(520px,72vh,900px)] min-h-80 max-sm:h-[min(60vh,420px)]'" aria-label="Office view: agents at work" role="img" />
 
       <!-- Loading State -->
       <div v-if="status === 'loading'" class="absolute inset-0 grid place-items-center bg-[#1b2622]/80 backdrop-blur-sm">
@@ -252,11 +273,24 @@ onBeforeUnmount(() => {
           >
             <Plus :size="14" />
           </button>
+          <div class="my-1 w-px bg-white/15" />
+          <button
+            class="btn btn-sm h-7 rounded-sm border-0 bg-transparent px-2 text-white hover:bg-white/15 active:bg-white/25 focus-visible:ring-1 focus-visible:ring-white/50"
+            :aria-label="isFullscreen ? 'Exit fullscreen' : 'Fullscreen'"
+            :title="isFullscreen ? 'Exit fullscreen' : 'Fullscreen'"
+            :aria-pressed="isFullscreen"
+            @click="toggleFullscreen"
+          >
+            <Minimize2 v-if="isFullscreen" :size="14" />
+            <Maximize2 v-else :size="14" />
+          </button>
         </div>
         <p class="text-[10px] tracking-tight text-white/40 select-none">
           Scroll or use the buttons to zoom · drag to move
         </p>
       </div>
+      <!-- Overlays (radial menu, near-agent chat chip) stay inside fullscreen element -->
+      <slot name="overlays" />
     </div>
   </div>
 </template>

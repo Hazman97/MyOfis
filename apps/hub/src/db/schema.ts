@@ -355,6 +355,8 @@ export const uploads = sqliteTable("uploads", {
   transcript: json<Transcript>("transcript"),
   /** Videos: scored highlight windows (Task 053 find_highlights). */
   highlights: json<StoredHighlights>("highlights"),
+  /** Cached SHA-256 hex digest of the upload bytes (computed via streaming on demand). */
+  sha256: text("sha256"),
   created_at: text("created_at").notNull().default(now),
 });
 

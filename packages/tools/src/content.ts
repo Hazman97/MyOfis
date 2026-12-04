@@ -138,7 +138,7 @@ export const saveDraftTool = defineTool({
     video: z.string().max(64).optional().describe('A video to post with this caption: a video_id from video_edit, "last" (the newest video_edit render), or the id of a video the owner sent'),
     placement: DraftPlacement.optional().describe("Social placement: tiktok, ig_feed, ig_carousel, ig_reels, ig_story, fb_feed, fb_reels, fb_story, threads, yt_shorts"),
     set_id: z.string().regex(/^[A-Za-z0-9_-]{3,40}$/).optional().describe("Group ID shared across all platform drafts of one post idea (3–40 chars: letters, digits, _, -)"),
-    proposed_publish_at: z.string().max(40).optional().describe("Optional proposed publish ISO timestamp (e.g. from content_week)"),
+    proposed_publish_at: z.string().datetime({ offset: true }).max(40).optional().describe("Optional proposed publish ISO timestamp with offset (e.g. from content_week)"),
     first_comment: z.string().trim().max(1000).optional().describe("Optional first comment to post automatically where supported (IG/FB/YouTube/Threads, not TikTok or Stories)"),
   }),
   risk: () => "safe",

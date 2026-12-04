@@ -100,4 +100,14 @@ describe("Task 039 Step 1 & 2: SocialPlacement, hdOutputsFor, hdPlan, storyParts
     expect(HD_TARGETS.feed_4x5.width).toBe(1080);
     expect(HD_TARGETS.feed_4x5.height).toBe(1350);
   });
+
+  test("040 re-review #5: storyParts tries silences first, then falls back to scene changes", () => {
+    // Both silence (57s) and scene (59s) lie in [55, 60] -> silence wins!
+    const prefSilence = storyParts(130, { silences: [57], scenes: [59] });
+    expect(prefSilence[0]).toEqual({ start: 0, end: 57 });
+
+    // No silence in [55, 60], scene change at 58s -> falls back to scene change!
+    const fallbackScene = storyParts(130, { silences: [20], scenes: [58] });
+    expect(fallbackScene[0]).toEqual({ start: 0, end: 58 });
+  });
 });

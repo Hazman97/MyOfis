@@ -136,3 +136,27 @@ Exit code: `0`
 ## Re-check against 042 Review Fixes (2026-12-03)
 - **Non-TikTok accounts disabled by default & project mapping:** `addZernio` / `refreshZernio` now start all non-TikTok platforms `enabled: false`; `#socialTarget` restricts the "only enabled account" fallback to `tiktok` only, so OAuth-linking a non-TikTok account cannot hijack unmapped projects. Quick Post (`/api/quick-post`) always sets explicit `meta.social_account` on every created draft.
 - **Verification:** `apps/hub/test/quick-post.test.ts` re-run after 042 fixes → `5 pass, 0 fail`.
+
+## Fixes after review (2026-12-04 — `047-048-review.md`)
+- **Item 4 (Medium — `caption_only` tool restriction & agent fallback):**
+  - `apps/hub/src/core.ts:1316-1317`: `caption_only` jobs now receive ONLY `skills_list` / `skill_view` tools.
+  - `apps/hub/src/studio.ts:570-578`: `#pickQuickPostAgent` only selects enabled `tiktok-poster` or `social-manager` and refuses with HTTP 409 otherwise (no fallback to Coder/Editor/any agent).
+- **Item 9 (Low — Quick Post HD finishing after `publish_at`):**
+  - `apps/hub/src/studio.ts:593-656, 756-864`: `#createQuickPostDrafts` / `afterHd` now catch per-account errors, persist `{ draft_ids, upload_id, errors }` in `quickpost.job.<id>`, and surface `errors` + `error` in `quickPostStatus`. `apps/web/src/views/QuickPostView.vue:287-293` stops polling and displays `st.error` when `st.status === "done"` with per-account errors.
+- **Item 10 (Low — OAuth link callback platform check):**
+  - `apps/hub/src/social.ts:635-652`: `handleLinkCallback` only enables `accountId` when it exists in `refreshed.accounts` AND its `platform === state.platform`; otherwise ignores it and redirects to `/settings/social?linked=1`.
+- **Item 11 (Low — loopback/private address check):**
+  - `apps/hub/src/social.ts:547-552`: `startLink` now reuses `isPrivateAddress` from `@agent-office/tools` (blocking `127.x.x.x`, `0.0.0.0`, `::1`, `10.x`, `192.168.x`, `172.16-31.x`, `localhost`, `.localhost`).
+- **New tests added (`apps/hub/test/quick-post.test.ts`):**
+  - `Item 4: caption_only gets ONLY skills_list/skill_view; refuses when neither tiktok-poster nor social-manager is enabled`
+  - `Item 9: Quick Post HD finishing after publish_at catches per-account error and reports it in quickPostStatus`
+  - `Items 10 & 11: link callback only enables account matching state.platform; startLink rejects 127.0.0.2, 0.0.0.0, [::1], 10.0.0.1`
+- **Raw verification output:**
+```text
+$ bun test apps/hub/test/quick-post.test.ts apps/hub/test/queue-bulk.test.ts
+ 18 pass, 0 fail (8 in quick-post.test.ts, 10 in queue-bulk.test.ts)
+
+$ bun run typecheck -> exit 0
+$ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
+$ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
+```

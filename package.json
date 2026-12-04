@@ -16,7 +16,7 @@
     "start:runner": "bun apps/runner/src/index.ts",
     "build": "bun run --cwd apps/web build",
     "test": "bun test",
-    "typecheck": "tsc -p packages/shared && tsc -p packages/agents && tsc -p packages/tools && tsc -p apps/hub && tsc -p apps/runner && bun run --cwd apps/web typecheck",
+    "typecheck": "tsc -p packages/shared && tsc -p packages/agents && tsc -p packages/tools && tsc -p apps/hub && tsc -p apps/runner && tsc -p apps/watchdog && bun run --cwd apps/web typecheck",
     "db:generate": "bun run --cwd apps/hub db:generate"
   },
   "devDependencies": {

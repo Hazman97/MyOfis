@@ -45,6 +45,12 @@
         "zod": "4.6.7",
       },
     },
+    "apps/watchdog": {
+      "name": "@agent-office/watchdog",
+      "dependencies": {
+        "@agent-office/shared": "workspace:*",
+      },
+    },
     "apps/web": {
       "name": "@agent-office/web",
       "version": "0.1.0",
@@ -115,6 +121,8 @@
     "@agent-office/shared": ["@agent-office/shared@workspace:packages/shared"],
 
     "@agent-office/tools": ["@agent-office/tools@workspace:packages/tools"],
+
+    "@agent-office/watchdog": ["@agent-office/watchdog@workspace:apps/watchdog"],
 
     "@agent-office/web": ["@agent-office/web@workspace:apps/web"],
 

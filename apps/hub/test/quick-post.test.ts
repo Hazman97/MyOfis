@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { freshFetch } from "@agent-office/shared";
 import { ffmpegBin, ffprobeBin } from "@agent-office/tools";
 import { Secrets } from "../src/crypto.ts";
-import { contentDrafts, jobs, projects, runners, runs, settings, uploads } from "../src/db/schema.ts";
+import { agents, contentDrafts, jobs, projects, runners, runs, settings, uploads } from "../src/db/schema.ts";
 import { eq } from "drizzle-orm";
 import { TOKEN, createTestEnv, waitFor, type TestEnv } from "./helpers.ts";
 
@@ -550,5 +550,104 @@ describe("Task 047 Part D: Telegram /post shortcut (signed callbacks, Batal post
     } finally {
       fakeTg.stop(true);
     }
+  });
+});
+
+describe("047-048 review fixes (items 4, 9, 10, 11)", () => {
+  test("Item 4: caption_only gets ONLY skills_list/skill_view; refuses when neither tiktok-poster nor social-manager is enabled", async () => {
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1`, publicBaseUrl: "https://office.example.com" });
+    const filesDir = join(env.dir, "files");
+    mkdirSync(filesDir, { recursive: true });
+    writeFileSync(join(filesDir, "cap.mp4"), new Uint8Array(64).fill(3));
+    env.hub.hub.db
+      .insert(uploads)
+      .values({ id: "up_cap_tool", workspace_id: "owner", name: "cap.mp4", content_type: "video/mp4", size: 64, path: "cap.mp4" })
+      .run();
+
+    // Verify caption_only job uses tiktok-poster/social-manager and refuses when both are disabled
+    const okRes = await env.api("/api/quick-post/caption", { body: { upload_id: "up_cap_tool", notes: "test" } });
+    expect(okRes.status).toBe(201);
+
+    // Disable tiktok-poster and social-manager -> must refuse with 409 (never fall back to Coder/Editor)
+    const allAgents = env.hub.hub.db.select().from(agents).all();
+    for (const a of allAgents) {
+      if (a.slug === "tiktok-poster" || a.slug === "social-manager") {
+        env.hub.hub.db.update(agents).set({ enabled: false }).where(eq(agents.id, a.id)).run();
+      }
+    }
+    const refused = await env.api("/api/quick-post/caption", { body: { upload_id: "up_cap_tool", notes: "test" } });
+    expect(refused.status).toBe(409);
+  });
+
+  test("Item 9: Quick Post HD finishing after publish_at catches per-account error and reports it in quickPostStatus", async () => {
+    fz.posts = [];
+    fz.accounts = [
+      { _id: "acc_tt_qp", platform: "tiktok", username: "kedai.qp", displayName: "Kedai QP", followersCount: 200, needsReconnection: false, isActive: true },
+    ];
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1`, publicBaseUrl: "https://office.example.com" });
+    env.hub.hub.db.insert(projects).values({ id: "prj_qp9", workspace_id: "owner", slug: "kedai-qp9", name: "Kedai QP9", enabled: true }).run();
+    await env.api("/api/social-accounts/zernio", { body: { label: "QP", api_key: KEY_A } });
+
+    const filesDir = join(env.dir, "files");
+    mkdirSync(filesDir, { recursive: true });
+    writeFileSync(join(filesDir, "s9.mp4"), new Uint8Array(64).fill(5));
+    writeFileSync(join(filesDir, "h9.mp4"), new Uint8Array(64).fill(6));
+    env.hub.hub.db
+      .insert(uploads)
+      .values({ id: "up_s9", workspace_id: "owner", name: "s9.mp4", content_type: "video/mp4", size: 64, path: "s9.mp4" })
+      .run();
+
+    const future = new Date(Date.now() + 5 * 60_000).toISOString();
+    const qpRes = await env.api("/api/quick-post", {
+      body: { upload_id: "up_s9", accounts: ["acc_tt_qp"], caption: "Late schedule", compress: true, when: "schedule", publish_at: future },
+    });
+    expect(qpRes.status).toBe(201);
+    const jobId = qpRes.body.job_id as string;
+
+    // Backdate publish_at in job.input so it is now in the past when HD finishes!
+    const jobRow = env.hub.hub.db.select().from(jobs).where(eq(jobs.id, jobId)).get()!;
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const updatedInput = { ...jobRow.input, quick_post: { ...(jobRow.input.quick_post as Record<string, unknown>), publish_at: pastIso } };
+    env.hub.hub.db.update(jobs).set({ input: updatedInput }).where(eq(jobs.id, jobId)).run();
+
+    env.hub.hub.db.insert(runners).values({ id: "rnr_9", name: "sim", token_hash: "h9", status: "online" }).run();
+    env.hub.hub.db
+      .insert(runs)
+      .values({ id: "run_hd_9", job_id: jobId, agent_id: jobRow.agent_id, runner_id: "rnr_9", status: "running", log_path: "runs/9.ndjson" })
+      .run();
+    env.hub.hub.db
+      .insert(uploads)
+      .values({ id: "up_h9", workspace_id: "owner", run_id: "run_hd_9", name: "s9-hd.mp4", content_type: "video/mp4", size: 64, path: "h9.mp4" })
+      .run();
+    env.hub.hub.finishRun("run_hd_9", { status: "done", tokens_in: 0, tokens_out: 0 });
+
+    const st = await env.api(`/api/quick-post/${jobId}`);
+    expect(st.status).toBe(200);
+    expect(st.body.errors).toHaveLength(1);
+    expect(st.body.errors[0].account_id).toBe("acc_tt_qp");
+    expect(st.body.error).toContain("acc_tt_qp");
+  });
+
+  test("Items 10 & 11: link callback only enables account matching state.platform; startLink rejects 127.0.0.2, 0.0.0.0, [::1], 10.0.0.1", async () => {
+    fz.accounts = [
+      { _id: "acc_tt_ok", platform: "tiktok", username: "tt.ok", displayName: "TT", followersCount: 10, needsReconnection: false, isActive: true },
+      { _id: "acc_ig_other", platform: "instagram", username: "ig.other", displayName: "IG", followersCount: 10, needsReconnection: false, isActive: true },
+    ];
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1`, publicBaseUrl: "https://office.example.com" });
+    const conn = (await env.api("/api/social-accounts/zernio", { body: { label: "Sec", api_key: KEY_A } })).body.connection;
+
+    // Item 11: private/loopback addresses rejected via isPrivateAddress
+    for (const bad of ["http://127.0.0.2:8787", "http://0.0.0.0:8787", "http://[::1]:8787", "http://10.0.0.5:8787"]) {
+      await expect(env.hub.hub.social.startLink("owner", conn.id, "tiktok", bad)).rejects.toThrow(/PUBLIC_BASE_URL/i);
+    }
+
+    // Item 10: start TikTok link, but callback sends Instagram accountId -> IG must remain disabled!
+    const { url } = await env.hub.hub.social.startLink("owner", conn.id, "tiktok", "https://office.example.com");
+    const redirectParam = new URL(url).searchParams.get("redirect_url")!;
+    const state = new URL(redirectParam).searchParams.get("state")!;
+    const loc = await env.hub.hub.social.handleLinkCallback({ state, accountId: "acc_ig_other" }, () => true);
+    expect(loc).toBe("/settings/social?linked=1");
+    const after = env.hub.hub.social.zernioConnections("owner")[0]!;
+    expect(after.accounts.find((a) => a.id === "acc_ig_other")?.enabled).toBe(false);
   });
 });

@@ -74,16 +74,33 @@ export interface Piece {
 
 export type ChairKind = Place["chair"];
 
-/** Agent desks: image top-left. Desk n (1-based) is DESKS[n-1]. */
+/** Agent desks: image top-left. Desk n (1-based) is DESKS[n-1]. 21 desks across 4 rows (fits 19+ agents). */
 export const DESKS: [number, number][] = [
-  [10, 7],
-  [14, 7],
+  // Row 1 (y = 7, chairs y = 9)
+  [9, 7],
+  [12, 7],
+  [15, 7],
   [18, 7],
-  [22, 7],
-  [10, 12],
-  [14, 12],
-  [18, 12],
-  [22, 12],
+  [21, 7],
+  [24, 7],
+  // Row 2 (y = 11, chairs y = 13)
+  [9, 11],
+  [12, 11],
+  [15, 11],
+  [18, 11],
+  [21, 11],
+  [24, 11],
+  // Row 3 (y = 15, chairs y = 17)
+  [9, 15],
+  [12, 15],
+  [15, 15],
+  [18, 15],
+  [21, 15],
+  [24, 15],
+  // Row 4 (y = 19, chairs y = 21, flanking the entrance hall, 1-tile walkway at y = 18)
+  [10, 19],
+  [13, 19],
+  [23, 19],
 ];
 
 export const RACKS: number[] = [1, 2, 3, 4, 5]; // x of each server rack (image y = 1)
@@ -214,7 +231,7 @@ export const ZONES: Record<ZoneId, [number, number, number, number]> = {
   owner_desk: [14, 2, 19, 5],
   file_cabinets: [9, 2, 12, 3],
   notice_board: [20, 2, 23, 3],
-  desks: [9, 7, 24, 14],
+  desks: [9, 7, 25, 21],
   library: [1, 10, 8, 17],
   meeting_room: [28, 2, 38, 9],
   whiteboard: [31, 2, 34, 3],

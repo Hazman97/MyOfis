@@ -171,7 +171,7 @@ describe("Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock", () =>
       expect(existsSync(pidFile)).toBe(false);
       expect(isAlivePid(pid1)).toBe(false);
 
-      // Stale pid file from a previous crashed runner is also killed on startup
+      // Stale pid file from a previous crashed runner: only killed when /system_stats answers AND cmdline has ComfyUI main.py
       const orphan = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
         stdout: "ignore",
         stderr: "ignore",
@@ -179,7 +179,28 @@ describe("Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock", () =>
       writeFileSync(pidFile, JSON.stringify({ pid: orphan.pid, port: srv.port }), "utf8");
       expect(isAlivePid(orphan.pid)).toBe(true);
 
-      mgr.cleanupStalePid();
+      // 1) Non-ComfyUI cmdline (e.g. recycled game PID) -> NOT killed, pid file deleted
+      const safeMgr = new ComfyManager({
+        baseUrl: `http://127.0.0.1:${srv.port}`,
+        port: srv.port,
+        pidFile,
+        checkSystemStats: async () => true,
+        readCmdline: () => "C:\\Games\\Cyberpunk2077.exe",
+      });
+      await safeMgr.cleanupStalePid();
+      expect(isAlivePid(orphan.pid)).toBe(true);
+      expect(existsSync(pidFile)).toBe(false);
+
+      // 2) Matching ComfyUI main.py cmdline + /system_stats answering -> killed, pid file deleted
+      writeFileSync(pidFile, JSON.stringify({ pid: orphan.pid, port: srv.port }), "utf8");
+      const comfyMgr = new ComfyManager({
+        baseUrl: `http://127.0.0.1:${srv.port}`,
+        port: srv.port,
+        pidFile,
+        checkSystemStats: async () => true,
+        readCmdline: () => "python.exe -s C:\\ComfyUI\\main.py --port 8188",
+      });
+      await comfyMgr.cleanupStalePid();
       await Promise.race([orphan.exited, Bun.sleep(2000)]);
       expect(isAlivePid(orphan.pid)).toBe(false);
       expect(existsSync(pidFile)).toBe(false);
@@ -314,6 +335,49 @@ describe("Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock", () =>
       expect(deletedIds).toEqual(["p_cancel"]);
       expect(historyStopped).toBe(true);
       expect(elapsed).toBeGreaterThanOrEqual(150);
+      await mgr.stop();
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("042 re-review #3: failed generation still calls /free + records baseline, and caps baseline at preStartVram + 1500 MB", async () => {
+    let freeCalls = 0;
+    let currentVram = 1000;
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/system_stats") return Response.json({ ok: true });
+        if (u.pathname === "/prompt" && req.method === "POST") {
+          // Simulate a game starting mid-generation, jumping total VRAM from 1000 MB to 6500 MB
+          currentVram = 6500;
+          return Response.json({ prompt_id: "p_fail_game" });
+        }
+        if (u.pathname.startsWith("/history/")) {
+          return Response.json({ p_fail_game: { status: { status_str: "error" } } });
+        }
+        if (u.pathname === "/free" && req.method === "POST") {
+          freeCalls++;
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const mgr = new ComfyManager({
+        baseUrl: `http://127.0.0.1:${srv.port}`,
+        port: srv.port,
+        probeGpu: async () => ({ stats: { memoryUsedMb: currentVram, utilizationPct: 10 }, apps: [] }),
+        spawnProcess: () => ({ pid: 62001, exited: Promise.resolve(0) }),
+        killProcess: () => {},
+      });
+      await expect(
+        mgr.generate(fillWorkflow(BASE_WF, { prompt: "fail", width: 512, height: 512, seed: 3 })),
+      ).rejects.toThrow(/ComfyUI generation failed/);
+      expect(freeCalls).toBe(1);
+      // Capped at preStart (1000) + 1500 = 2500 MB, NOT 6500 MB!
+      expect(mgr.baselineVramMb).toBe(2500);
       await mgr.stop();
     } finally {
       srv.stop(true);

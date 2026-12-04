@@ -10,7 +10,7 @@
  "tilewidth": 16,
  "tileheight": 16,
  "nextlayerid": 9,
- "nextobjectid": 69,
+ "nextobjectid": 95,
  "layers": [
   {
    "id": 1,
@@ -2258,24 +2258,23 @@
     0,
     0,
     0,
-    0,
     53,
     54,
-    0,
     0,
     57,
     54,
     0,
-    0,
     53,
     58,
-    0,
     0,
     57,
     58,
     0,
+    53,
+    54,
     0,
-    0,
+    57,
+    54,
     0,
     0,
     0,
@@ -2302,19 +2301,20 @@
     55,
     56,
     0,
+    55,
+    56,
+    0,
+    55,
+    59,
+    0,
+    55,
+    59,
     0,
     55,
     56,
     0,
-    0,
     55,
-    59,
-    0,
-    0,
-    55,
-    59,
-    0,
-    0,
+    56,
     0,
     0,
     0,
@@ -2418,23 +2418,23 @@
     0,
     0,
     0,
+    53,
+    58,
     0,
+    57,
+    58,
     0,
+    53,
+    54,
     0,
+    57,
+    54,
     0,
+    53,
+    58,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    57,
+    58,
     0,
     0,
     113,
@@ -2458,23 +2458,23 @@
     0,
     0,
     0,
+    55,
+    59,
     0,
-    53,
-    54,
+    55,
+    59,
     0,
+    55,
+    56,
     0,
-    57,
-    54,
+    55,
+    56,
     0,
+    55,
+    59,
     0,
-    53,
-    58,
-    0,
-    0,
-    57,
-    58,
-    0,
-    0,
+    55,
+    59,
     0,
     0,
     114,
@@ -2499,20 +2499,20 @@
     84,
     0,
     0,
-    55,
-    56,
     0,
     0,
-    55,
-    56,
     0,
     0,
-    55,
-    59,
     0,
     0,
-    55,
-    59,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
     0,
     0,
     0,
@@ -2578,6 +2578,23 @@
     0,
     0,
     0,
+    53,
+    54,
+    0,
+    57,
+    54,
+    0,
+    53,
+    58,
+    0,
+    57,
+    58,
+    0,
+    53,
+    54,
+    0,
+    57,
+    54,
     0,
     0,
     0,
@@ -2601,40 +2618,23 @@
     0,
     0,
     0,
+    55,
+    56,
     0,
+    55,
+    56,
     0,
+    55,
+    59,
     0,
+    55,
+    59,
     0,
+    55,
+    56,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    55,
+    56,
     0,
     0,
     0,
@@ -2739,6 +2739,11 @@
     0,
     0,
     0,
+    53,
+    58,
+    0,
+    57,
+    58,
     0,
     0,
     0,
@@ -2747,13 +2752,8 @@
     0,
     0,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    53,
+    54,
     0,
     0,
     0,
@@ -2779,6 +2779,11 @@
     0,
     0,
     0,
+    55,
+    59,
+    0,
+    55,
+    59,
     0,
     0,
     0,
@@ -2787,13 +2792,8 @@
     0,
     0,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    55,
+    56,
     0,
     0,
     0,
@@ -4204,23 +4204,23 @@
     0,
     142,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4244,23 +4244,23 @@
     142,
     142,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     142,
     0,
@@ -4364,23 +4364,23 @@
     0,
     0,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     142,
     142,
@@ -4404,78 +4404,49 @@
     0,
     0,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
-    0,
     142,
     142,
-    0,
     0,
     142,
     142,
     0,
-    0,
-    0,
-    142,
-    142,
     142,
     142,
-    142,
-    142,
     0,
     142,
-    0,
     142,
     0,
     142,
     142,
     142,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
     142,
-    0,
-    0,
     142,
     142,
-    0,
     0,
     142,
-    142,
-    0,
     0,
     142,
-    142,
-    0,
     0,
     142,
     142,
-    0,
-    0,
-    0,
     142,
-    0,
     0,
     0,
     0,
     0,
     0,
     0,
+    142,
     0,
     0,
     0,
     0,
-    142,
-    142,
     0,
     0,
     0,
@@ -4491,6 +4462,7 @@
     0,
     0,
     0,
+    142,
     0,
     0,
     0,
@@ -4503,6 +4475,7 @@
     0,
     0,
     142,
+    142,
     0,
     0,
     0,
@@ -4514,8 +4487,7 @@
     0,
     0,
     0,
-    142,
-    142,
+    0,
     0,
     0,
     0,
@@ -4530,6 +4502,7 @@
     0,
     0,
     0,
+    142,
     0,
     0,
     0,
@@ -4541,6 +4514,8 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4549,13 +4524,24 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     142,
     142,
+    0,
     0,
     0,
     0,
@@ -4568,6 +4554,8 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4576,11 +4564,23 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4685,13 +4685,11 @@
     0,
     0,
     0,
-    0,
-    0,
-    0,
-    0,
-    0,
-    0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4700,6 +4698,8 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
     0,
     142,
@@ -4716,10 +4716,6 @@
     0,
     142,
     142,
-    0,
-    0,
-    0,
-    0,
     0,
     0,
     0,
@@ -4729,9 +4725,11 @@
     0,
     0,
     0,
-    0,
-    0,
+    142,
+    142,
     0,
+    142,
+    142,
     0,
     0,
     0,
@@ -4740,6 +4738,8 @@
     0,
     0,
     0,
+    142,
+    142,
     0,
     0,
     142,
@@ -4891,7 +4891,7 @@
      "id": 1,
      "name": "desk-1",
      "type": "desk",
-     "x": 176,
+     "x": 160,
      "y": 155,
      "width": 0,
      "height": 0,
@@ -4920,7 +4920,7 @@
      "id": 2,
      "name": "desk-2",
      "type": "desk",
-     "x": 240,
+     "x": 208,
      "y": 155,
      "width": 0,
      "height": 0,
@@ -4949,7 +4949,7 @@
      "id": 3,
      "name": "desk-3",
      "type": "desk",
-     "x": 304,
+     "x": 256,
      "y": 155,
      "width": 0,
      "height": 0,
@@ -4978,7 +4978,7 @@
      "id": 4,
      "name": "desk-4",
      "type": "desk",
-     "x": 368,
+     "x": 304,
      "y": 155,
      "width": 0,
      "height": 0,
@@ -5007,8 +5007,8 @@
      "id": 5,
      "name": "desk-5",
      "type": "desk",
-     "x": 176,
-     "y": 235,
+     "x": 352,
+     "y": 155,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -5036,8 +5036,8 @@
      "id": 6,
      "name": "desk-6",
      "type": "desk",
-     "x": 240,
-     "y": 235,
+     "x": 400,
+     "y": 155,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -5065,8 +5065,8 @@
      "id": 7,
      "name": "desk-7",
      "type": "desk",
-     "x": 304,
-     "y": 235,
+     "x": 160,
+     "y": 219,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -5094,8 +5094,8 @@
      "id": 8,
      "name": "desk-8",
      "type": "desk",
-     "x": 368,
-     "y": 235,
+     "x": 208,
+     "y": 219,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -5121,6 +5121,383 @@
     },
     {
      "id": 9,
+     "name": "desk-9",
+     "type": "desk",
+     "x": 256,
+     "y": 219,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 10,
+     "name": "desk-10",
+     "type": "desk",
+     "x": 304,
+     "y": 219,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 11,
+     "name": "desk-11",
+     "type": "desk",
+     "x": 352,
+     "y": 219,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 12,
+     "name": "desk-12",
+     "type": "desk",
+     "x": 400,
+     "y": 219,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 13,
+     "name": "desk-13",
+     "type": "desk",
+     "x": 160,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 14,
+     "name": "desk-14",
+     "type": "desk",
+     "x": 208,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 15,
+     "name": "desk-15",
+     "type": "desk",
+     "x": 256,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 16,
+     "name": "desk-16",
+     "type": "desk",
+     "x": 304,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 17,
+     "name": "desk-17",
+     "type": "desk",
+     "x": 352,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 18,
+     "name": "desk-18",
+     "type": "desk",
+     "x": 400,
+     "y": 283,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 19,
+     "name": "desk-19",
+     "type": "desk",
+     "x": 176,
+     "y": 347,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 20,
+     "name": "desk-20",
+     "type": "desk",
+     "x": 224,
+     "y": 347,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 21,
+     "name": "desk-21",
+     "type": "desk",
+     "x": 384,
+     "y": 347,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "zone",
+       "type": "string",
+       "value": "desks"
+      },
+      {
+       "name": "facing",
+       "type": "string",
+       "value": "up"
+      },
+      {
+       "name": "chair",
+       "type": "string",
+       "value": "back"
+      }
+     ]
+    },
+    {
+     "id": 22,
      "name": "owner-drop-1",
      "type": "spot",
      "x": 264,
@@ -5144,7 +5521,7 @@
      ]
     },
     {
-     "id": 10,
+     "id": 23,
      "name": "owner-drop-2",
      "type": "spot",
      "x": 280,
@@ -5168,7 +5545,7 @@
      ]
     },
     {
-     "id": 11,
+     "id": 24,
      "name": "notice-1",
      "type": "spot",
      "x": 344,
@@ -5192,7 +5569,7 @@
      ]
     },
     {
-     "id": 12,
+     "id": 25,
      "name": "notice-2",
      "type": "spot",
      "x": 360,
@@ -5216,7 +5593,7 @@
      ]
     },
     {
-     "id": 13,
+     "id": 26,
      "name": "cabinet-1",
      "type": "spot",
      "x": 168,
@@ -5240,7 +5617,7 @@
      ]
     },
     {
-     "id": 14,
+     "id": 27,
      "name": "cabinet-2",
      "type": "spot",
      "x": 200,
@@ -5264,7 +5641,7 @@
      ]
     },
     {
-     "id": 15,
+     "id": 28,
      "name": "library-1",
      "type": "spot",
      "x": 40,
@@ -5288,7 +5665,7 @@
      ]
     },
     {
-     "id": 16,
+     "id": 29,
      "name": "library-2",
      "type": "spot",
      "x": 72,
@@ -5312,7 +5689,7 @@
      ]
     },
     {
-     "id": 17,
+     "id": 30,
      "name": "library-3",
      "type": "spot",
      "x": 104,
@@ -5336,7 +5713,7 @@
      ]
     },
     {
-     "id": 18,
+     "id": 31,
      "name": "library-seat-1",
      "type": "seat",
      "x": 40,
@@ -5365,7 +5742,7 @@
      ]
     },
     {
-     "id": 19,
+     "id": 32,
      "name": "library-seat-2",
      "type": "seat",
      "x": 88,
@@ -5394,7 +5771,7 @@
      ]
     },
     {
-     "id": 20,
+     "id": 33,
      "name": "meeting-1",
      "type": "seat",
      "x": 504,
@@ -5423,7 +5800,7 @@
      ]
     },
     {
-     "id": 21,
+     "id": 34,
      "name": "meeting-2",
      "type": "seat",
      "x": 520,
@@ -5452,7 +5829,7 @@
      ]
     },
     {
-     "id": 22,
+     "id": 35,
      "name": "meeting-3",
      "type": "seat",
      "x": 536,
@@ -5481,7 +5858,7 @@
      ]
     },
     {
-     "id": 23,
+     "id": 36,
      "name": "meeting-4",
      "type": "seat",
      "x": 552,
@@ -5510,7 +5887,7 @@
      ]
     },
     {
-     "id": 24,
+     "id": 37,
      "name": "meeting-5",
      "type": "seat",
      "x": 504,
@@ -5539,7 +5916,7 @@
      ]
     },
     {
-     "id": 25,
+     "id": 38,
      "name": "meeting-6",
      "type": "seat",
      "x": 520,
@@ -5568,7 +5945,7 @@
      ]
     },
     {
-     "id": 26,
+     "id": 39,
      "name": "meeting-7",
      "type": "seat",
      "x": 536,
@@ -5597,7 +5974,7 @@
      ]
     },
     {
-     "id": 27,
+     "id": 40,
      "name": "meeting-8",
      "type": "seat",
      "x": 552,
@@ -5626,7 +6003,7 @@
      ]
     },
     {
-     "id": 28,
+     "id": 41,
      "name": "whiteboard-1",
      "type": "spot",
      "x": 520,
@@ -5650,7 +6027,7 @@
      ]
     },
     {
-     "id": 29,
+     "id": 42,
      "name": "whiteboard-2",
      "type": "spot",
      "x": 536,
@@ -5674,7 +6051,7 @@
      ]
     },
     {
-     "id": 30,
+     "id": 43,
      "name": "pantry-sink",
      "type": "spot",
      "x": 472,
@@ -5698,7 +6075,7 @@
      ]
     },
     {
-     "id": 31,
+     "id": 44,
      "name": "pantry-coffee",
      "type": "spot",
      "x": 504,
@@ -5722,7 +6099,7 @@
      ]
     },
     {
-     "id": 32,
+     "id": 45,
      "name": "pantry-water",
      "type": "spot",
      "x": 552,
@@ -5746,7 +6123,7 @@
      ]
     },
     {
-     "id": 33,
+     "id": 46,
      "name": "pantry-table-1",
      "type": "spot",
      "x": 488,
@@ -5770,7 +6147,7 @@
      ]
     },
     {
-     "id": 34,
+     "id": 47,
      "name": "pantry-table-2",
      "type": "spot",
      "x": 536,
@@ -5794,7 +6171,7 @@
      ]
     },
     {
-     "id": 35,
+     "id": 48,
      "name": "pantry-table-3",
      "type": "spot",
      "x": 504,
@@ -5818,7 +6195,7 @@
      ]
     },
     {
-     "id": 36,
+     "id": 49,
      "name": "pantry-table-4",
      "type": "spot",
      "x": 520,
@@ -5842,7 +6219,7 @@
      ]
     },
     {
-     "id": 37,
+     "id": 50,
      "name": "sofa-1",
      "type": "seat",
      "x": 536,
@@ -5871,7 +6248,7 @@
      ]
     },
     {
-     "id": 38,
+     "id": 51,
      "name": "sofa-2",
      "type": "seat",
      "x": 552,
@@ -5900,7 +6277,7 @@
      ]
     },
     {
-     "id": 39,
+     "id": 52,
      "name": "sofa-3",
      "type": "seat",
      "x": 568,
@@ -5929,7 +6306,7 @@
      ]
     },
     {
-     "id": 40,
+     "id": 53,
      "name": "entrance-1",
      "type": "spot",
      "x": 296,
@@ -5953,7 +6330,7 @@
      ]
     },
     {
-     "id": 41,
+     "id": 54,
      "name": "entrance-2",
      "type": "spot",
      "x": 312,
@@ -5989,10 +6366,10 @@
    "visible": true,
    "objects": [
     {
-     "id": 42,
+     "id": 55,
      "name": "screen-1",
      "type": "screen",
-     "x": 171,
+     "x": 155,
      "y": 115,
      "width": 0,
      "height": 0,
@@ -6008,10 +6385,10 @@
      ]
     },
     {
-     "id": 43,
+     "id": 56,
      "name": "screen-2",
      "type": "screen",
-     "x": 235,
+     "x": 203,
      "y": 115,
      "width": 0,
      "height": 0,
@@ -6027,10 +6404,10 @@
      ]
     },
     {
-     "id": 44,
+     "id": 57,
      "name": "screen-3",
      "type": "screen",
-     "x": 299,
+     "x": 251,
      "y": 115,
      "width": 0,
      "height": 0,
@@ -6046,10 +6423,10 @@
      ]
     },
     {
-     "id": 45,
+     "id": 58,
      "name": "screen-4",
      "type": "screen",
-     "x": 363,
+     "x": 299,
      "y": 115,
      "width": 0,
      "height": 0,
@@ -6065,11 +6442,11 @@
      ]
     },
     {
-     "id": 46,
+     "id": 59,
      "name": "screen-5",
      "type": "screen",
-     "x": 171,
-     "y": 195,
+     "x": 347,
+     "y": 115,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -6084,11 +6461,11 @@
      ]
     },
     {
-     "id": 47,
+     "id": 60,
      "name": "screen-6",
      "type": "screen",
-     "x": 235,
-     "y": 195,
+     "x": 395,
+     "y": 115,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -6103,11 +6480,11 @@
      ]
     },
     {
-     "id": 48,
+     "id": 61,
      "name": "screen-7",
      "type": "screen",
-     "x": 299,
-     "y": 195,
+     "x": 155,
+     "y": 179,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -6122,11 +6499,11 @@
      ]
     },
     {
-     "id": 49,
+     "id": 62,
      "name": "screen-8",
      "type": "screen",
-     "x": 363,
-     "y": 195,
+     "x": 203,
+     "y": 179,
      "width": 0,
      "height": 0,
      "rotation": 0,
@@ -6141,7 +6518,254 @@
      ]
     },
     {
-     "id": 50,
+     "id": 63,
+     "name": "screen-9",
+     "type": "screen",
+     "x": 251,
+     "y": 179,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 9
+      }
+     ]
+    },
+    {
+     "id": 64,
+     "name": "screen-10",
+     "type": "screen",
+     "x": 299,
+     "y": 179,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 10
+      }
+     ]
+    },
+    {
+     "id": 65,
+     "name": "screen-11",
+     "type": "screen",
+     "x": 347,
+     "y": 179,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 11
+      }
+     ]
+    },
+    {
+     "id": 66,
+     "name": "screen-12",
+     "type": "screen",
+     "x": 395,
+     "y": 179,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 12
+      }
+     ]
+    },
+    {
+     "id": 67,
+     "name": "screen-13",
+     "type": "screen",
+     "x": 155,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 13
+      }
+     ]
+    },
+    {
+     "id": 68,
+     "name": "screen-14",
+     "type": "screen",
+     "x": 203,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 14
+      }
+     ]
+    },
+    {
+     "id": 69,
+     "name": "screen-15",
+     "type": "screen",
+     "x": 251,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 15
+      }
+     ]
+    },
+    {
+     "id": 70,
+     "name": "screen-16",
+     "type": "screen",
+     "x": 299,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 16
+      }
+     ]
+    },
+    {
+     "id": 71,
+     "name": "screen-17",
+     "type": "screen",
+     "x": 347,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 17
+      }
+     ]
+    },
+    {
+     "id": 72,
+     "name": "screen-18",
+     "type": "screen",
+     "x": 395,
+     "y": 243,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 18
+      }
+     ]
+    },
+    {
+     "id": 73,
+     "name": "screen-19",
+     "type": "screen",
+     "x": 171,
+     "y": 307,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 19
+      }
+     ]
+    },
+    {
+     "id": 74,
+     "name": "screen-20",
+     "type": "screen",
+     "x": 219,
+     "y": 307,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 20
+      }
+     ]
+    },
+    {
+     "id": 75,
+     "name": "screen-21",
+     "type": "screen",
+     "x": 379,
+     "y": 307,
+     "width": 0,
+     "height": 0,
+     "rotation": 0,
+     "visible": true,
+     "point": true,
+     "properties": [
+      {
+       "name": "desk",
+       "type": "int",
+       "value": 21
+      }
+     ]
+    },
+    {
+     "id": 76,
      "name": "rack-1",
      "type": "rack",
      "x": 16,
@@ -6160,7 +6784,7 @@
      ]
     },
     {
-     "id": 51,
+     "id": 77,
      "name": "rack-2",
      "type": "rack",
      "x": 32,
@@ -6179,7 +6803,7 @@
      ]
     },
     {
-     "id": 52,
+     "id": 78,
      "name": "rack-3",
      "type": "rack",
      "x": 48,
@@ -6198,7 +6822,7 @@
      ]
     },
     {
-     "id": 53,
+     "id": 79,
      "name": "rack-4",
      "type": "rack",
      "x": 64,
@@ -6217,7 +6841,7 @@
      ]
     },
     {
-     "id": 54,
+     "id": 80,
      "name": "rack-5",
      "type": "rack",
      "x": 80,
@@ -6236,7 +6860,7 @@
      ]
     },
     {
-     "id": 55,
+     "id": 81,
      "name": "server-lamp",
      "type": "lamp",
      "x": 96,
@@ -6249,7 +6873,7 @@
      "properties": []
     },
     {
-     "id": 56,
+     "id": 82,
      "name": "owner-tray",
      "type": "tray",
      "x": 284,
@@ -6262,7 +6886,7 @@
      "properties": []
     },
     {
-     "id": 57,
+     "id": 83,
      "name": "notice-board",
      "type": "notice_board",
      "x": 336,
@@ -6275,7 +6899,7 @@
      "properties": []
     },
     {
-     "id": 58,
+     "id": 84,
      "name": "owner-chair",
      "type": "decor",
      "x": 272,
@@ -6306,7 +6930,7 @@
    "visible": true,
    "objects": [
     {
-     "id": 59,
+     "id": 85,
      "name": "server_room",
      "type": "zone",
      "x": 16,
@@ -6317,7 +6941,7 @@
      "visible": true
     },
     {
-     "id": 60,
+     "id": 86,
      "name": "owner_desk",
      "type": "zone",
      "x": 224,
@@ -6328,7 +6952,7 @@
      "visible": true
     },
     {
-     "id": 61,
+     "id": 87,
      "name": "file_cabinets",
      "type": "zone",
      "x": 144,
@@ -6339,7 +6963,7 @@
      "visible": true
     },
     {
-     "id": 62,
+     "id": 88,
      "name": "notice_board",
      "type": "zone",
      "x": 320,
@@ -6350,18 +6974,18 @@
      "visible": true
     },
     {
-     "id": 63,
+     "id": 89,
      "name": "desks",
      "type": "zone",
      "x": 144,
      "y": 112,
-     "width": 256,
-     "height": 128,
+     "width": 272,
+     "height": 240,
      "rotation": 0,
      "visible": true
     },
     {
-     "id": 64,
+     "id": 90,
      "name": "library",
      "type": "zone",
      "x": 16,
@@ -6372,7 +6996,7 @@
      "visible": true
     },
     {
-     "id": 65,
+     "id": 91,
      "name": "meeting_room",
      "type": "zone",
      "x": 448,
@@ -6383,7 +7007,7 @@
      "visible": true
     },
     {
-     "id": 66,
+     "id": 92,
      "name": "whiteboard",
      "type": "zone",
      "x": 496,
@@ -6394,7 +7018,7 @@
      "visible": true
     },
     {
-     "id": 67,
+     "id": 93,
      "name": "pantry",
      "type": "zone",
      "x": 448,
@@ -6405,7 +7029,7 @@
      "visible": true
     },
     {
-     "id": 68,
+     "id": 94,
      "name": "entrance",
      "type": "zone",
      "x": 256,

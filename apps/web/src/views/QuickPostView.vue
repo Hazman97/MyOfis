@@ -288,8 +288,9 @@ function startPolling(jobId: string) {
         st.status === "failed" ||
         st.status === "cancelled" ||
         (st.status === "done" &&
-          st.drafts.length > 0 &&
-          st.drafts.every((d) => d.status === "published" || d.status === "draft" || !!d.publish_at || !!d.publish_error));
+          (!!st.error ||
+            (st.drafts.length > 0 &&
+              st.drafts.every((d) => d.status === "published" || d.status === "draft" || !!d.publish_at || !!d.publish_error))));
       if (donePosting && pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;

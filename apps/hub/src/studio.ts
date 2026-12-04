@@ -85,6 +85,12 @@ export interface BulkBatchItem {
   caption_job_id: string | null;
   caption: string;
   draft_ids: string[];
+  /** Accounts that should receive drafts for this item (excludes per-account 30-day duplicates). */
+  target_accounts?: string[];
+  /** Accounts skipped by the 30-day duplicate guard for this item. */
+  skipped_accounts?: string[];
+  /** Per-account draft ids persisted as each account succeeds so retries never double-post. */
+  draft_by_account?: Record<string, string>;
   error: string | null;
   warning: string | null;
 }
@@ -112,6 +118,8 @@ export class Studio {
   /** Optional hooks registered by TelegramBot for `/post` HD and caption jobs. */
   onTelegramHdDone: ((job: { id: string; workspace_id: string; input: Record<string, unknown> }, uploadId: string) => void) | null = null;
   onTelegramCaptionDone: ((job: { id: string; workspace_id: string; input: Record<string, unknown> }, caption: string, error: string | null) => void) | null = null;
+  /** Optional hook registered by TelegramBot to send a set approval card when bulk AI captions finish. */
+  onBulkSetReady: ((setId: string, ws: string) => void) | null = null;
 
   constructor(private readonly hub: Hub) {}
 
@@ -565,11 +573,10 @@ export class Studio {
     const all = visibleAgents(this.hub.db, ws);
     const pick =
       all.find((a) => a.slug === "tiktok-poster" && a.enabled) ??
-      all.find((a) => a.slug === "social-manager" && a.enabled) ??
-      all.find((a) => a.slug === "editor" && a.enabled) ??
-      all.find((a) => a.enabled) ??
-      all[0];
-    if (!pick) throw new HttpError(409, "tiada ejen tersedia dalam ruang ini");
+      all.find((a) => a.slug === "social-manager" && a.enabled);
+    if (!pick) {
+      throw new HttpError(409, "tiada ejen TikTok Poster atau Pengurus Sosial yang aktif dalam ruang ini");
+    }
     return pick.id;
   }
 
@@ -586,51 +593,62 @@ export class Studio {
     videoUploadId: string,
     data: Pick<QuickPostRequest, "accounts" | "caption" | "when" | "publish_at" | "project_id">,
     runId: string | null,
+    opts: { sourceUploadId?: string | null; errors?: { account_id: string; error: string }[] } = {},
   ): ContentDraft[] {
     const up = this.hub.publisher.upload(videoUploadId);
     const agentId = this.#pickQuickPostAgent(ws);
     const title = (data.caption.split(/\r?\n/)[0] || up?.name || "Quick Post").trim().slice(0, 120);
     const body = data.caption.trim() || title;
+    const sourceUploadId = opts.sourceUploadId ?? videoUploadId;
     const out: ContentDraft[] = [];
 
     for (const accId of data.accounts) {
-      const projectId = this.#pickQuickPostProject(ws, accId, data.project_id);
-      const row = this.hub.store.transact((tx, emit) =>
-        this.hub.content.insertDraft(tx, emit, {
-          project_id: projectId,
-          agent_id: agentId,
-          run_id: runId ?? "",
-          platform: "tiktok",
-          kind: "video",
-          title,
-          body,
-          self_check: {
-            facts_match_brief: true,
-            only_released_features: true,
-            no_overclaims: true,
-            tone_and_language_match: true,
-            notes: "Quick Post (owner)",
-          },
-          feature_id: null,
-          meta: WebPost.parse({
-            post_type: "social",
-            video_upload_id: videoUploadId,
-            social_account: accId,
-            placement: "tiktok",
-            source: "owner",
+      try {
+        const projectId = this.#pickQuickPostProject(ws, accId, data.project_id);
+        const row = this.hub.store.transact((tx, emit) =>
+          this.hub.content.insertDraft(tx, emit, {
+            project_id: projectId,
+            agent_id: agentId,
+            run_id: runId ?? "",
+            platform: "tiktok",
+            kind: "video",
+            title,
+            body,
+            self_check: {
+              facts_match_brief: true,
+              only_released_features: true,
+              no_overclaims: true,
+              tone_and_language_match: true,
+              notes: "Quick Post (owner)",
+            },
+            feature_id: null,
+            meta: WebPost.parse({
+              post_type: "social",
+              video_upload_id: videoUploadId,
+              source_upload_id: sourceUploadId,
+              social_account: accId,
+              placement: "tiktok",
+              source: "owner",
+            }),
           }),
-        }),
-      );
-      let draft = toDraft(row);
-      if (data.when === "now") {
-        draft = this.hub.content.decideDraft(draft.id, { decision: "approve" });
-        void this.hub.afterApprove(draft).catch((err) => console.error(`[quick-post] posting ${draft.id} failed: ${(err as Error).message}`));
-      } else if (data.when === "schedule" && data.publish_at) {
-        draft = this.hub.content.decideDraft(draft.id, { decision: "approve", publish_at: data.publish_at });
-      } else if (data.when === "queue") {
-        draft = this.hub.queueDraft(draft.id, ws);
+        );
+        let draft = toDraft(row);
+        if (data.when === "now") {
+          draft = this.hub.content.decideDraft(draft.id, { decision: "approve" });
+          void this.hub.afterApprove(draft).catch((err) => console.error(`[quick-post] posting ${draft.id} failed: ${(err as Error).message}`));
+        } else if (data.when === "schedule" && data.publish_at) {
+          draft = this.hub.content.decideDraft(draft.id, { decision: "approve", publish_at: data.publish_at });
+        } else if (data.when === "queue") {
+          draft = this.hub.queueDraft(draft.id, ws);
+        }
+        out.push(draft);
+      } catch (err) {
+        if (opts.errors) {
+          opts.errors.push({ account_id: accId, error: (err as Error).message });
+        } else {
+          throw err;
+        }
       }
-      out.push(draft);
     }
     return out;
   }
@@ -740,8 +758,11 @@ export class Studio {
       | { accounts?: string[]; caption?: string; when?: "now" | "schedule" | "draft" | "queue"; publish_at?: string | null; project_id?: string | null }
       | undefined;
     if (qp && Array.isArray(qp.accounts) && qp.accounts.length > 0) {
+      const errors: { account_id: string; error: string }[] = [];
+      let drafts: ContentDraft[] = [];
       try {
-        const drafts = this.#createQuickPostDrafts(
+        const sourceUploadId = typeof job.input.source_upload_id === "string" ? job.input.source_upload_id : made.id;
+        drafts = this.#createQuickPostDrafts(
           job.workspace_id,
           made.id,
           {
@@ -752,16 +773,19 @@ export class Studio {
             project_id: qp.project_id ?? null,
           },
           runId,
+          { sourceUploadId, errors },
         );
-        const k = `quickpost.job.${job.id}`;
-        this.hub.db
-          .insert(settings)
-          .values({ key: k, value: { draft_ids: drafts.map((d) => d.id), upload_id: made.id } })
-          .onConflictDoUpdate({ target: settings.key, set: { value: { draft_ids: drafts.map((d) => d.id), upload_id: made.id } } })
-          .run();
       } catch (err) {
+        errors.push({ account_id: "*", error: (err as Error).message });
         console.error(`[studio] afterHd quick_post for ${job.id} failed: ${(err as Error).message}`);
       }
+      const k = `quickpost.job.${job.id}`;
+      const val = { draft_ids: drafts.map((d) => d.id), upload_id: made.id, ...(errors.length ? { errors } : {}) };
+      this.hub.db
+        .insert(settings)
+        .values({ key: k, value: val })
+        .onConflictDoUpdate({ target: settings.key, set: { value: val } })
+        .run();
     }
 
     const bb = job.input.bulk_batch as { batch_id?: string; index?: number } | undefined;
@@ -781,12 +805,38 @@ export class Studio {
     }
   }
 
+  /** Called by Hub.#afterRun when a video_hd / tiktok_hd run fails or is cancelled. */
+  afterHdFailed(job: { id: string; workspace_id: string; input: Record<string, unknown> }, status: string, error?: string): void {
+    const msg = error?.trim() || (status === "cancelled" ? "Kerja HD dibatalkan" : `Kerja HD ${status}`);
+    const bb = job.input.bulk_batch as { batch_id?: string; index?: number } | undefined;
+    if (bb?.batch_id && typeof bb.index === "number") {
+      const batch = this.#readBulk(bb.batch_id);
+      const item = batch?.items[bb.index];
+      if (batch && item) {
+        item.status = "failed";
+        item.error = msg;
+        this.#saveBulk(batch);
+        this.#advanceBulk(bb.batch_id);
+      }
+    }
+    const qp = job.input.quick_post as { accounts?: string[] } | undefined;
+    if (qp && Array.isArray(qp.accounts) && qp.accounts.length > 0) {
+      const k = `quickpost.job.${job.id}`;
+      const val = { draft_ids: [], upload_id: null, errors: [{ account_id: "*", error: msg }] };
+      this.hub.db
+        .insert(settings)
+        .values({ key: k, value: val })
+        .onConflictDoUpdate({ target: settings.key, set: { value: val } })
+        .run();
+    }
+  }
+
   /** Status of a Quick Post HD job and any drafts created when it finished. */
   quickPostStatus(jobId: string, ws = "owner") {
     const job = this.hub.db.select().from(jobs).where(and(eq(jobs.id, jobId), eq(jobs.workspace_id, ws))).get();
     if (!job) throw new HttpError(404, "job not found");
     const rec = this.hub.db.select().from(settings).where(eq(settings.key, `quickpost.job.${job.id}`)).get()?.value as
-      | { draft_ids?: string[]; upload_id?: string }
+      | { draft_ids?: string[]; upload_id?: string | null; errors?: { account_id: string; error: string }[] }
       | undefined;
     const drafts = (rec?.draft_ids ?? [])
       .map((id) => this.hub.content.draft(id))
@@ -800,12 +850,23 @@ export class Studio {
           .orderBy(desc(events.id))
           .get()
       : undefined;
+    const errors = rec?.errors ?? [];
+    const perAccountSummary = errors.length
+      ? errors.map((e) => (e.account_id === "*" ? e.error : `${e.account_id}: ${e.error}`)).join("; ")
+      : null;
     return {
       job_id: job.id,
       status: job.status,
       upload_id: rec?.upload_id ?? null,
       drafts,
-      error: job.status === "failed" ? String((failed?.payload as { error?: string } | undefined)?.error ?? "gagal") : null,
+      errors,
+      error:
+        perAccountSummary ??
+        (job.status === "failed"
+          ? String((failed?.payload as { error?: string } | undefined)?.error ?? "gagal")
+          : job.status === "cancelled"
+            ? "dibatalkan"
+            : null),
     };
   }
 
@@ -885,7 +946,7 @@ export class Studio {
   }
 
   /** Start a bulk upload batch (up to 20 videos): max 2 concurrent HD jobs, AI captions obeying budget, duplicate guard. */
-  bulkQuickPost(input: z.input<typeof BulkQuickPostInput>, ws = "owner"): { batch: BulkBatchRecord } {
+  async bulkQuickPost(input: z.input<typeof BulkQuickPostInput>, ws = "owner"): Promise<{ batch: BulkBatchRecord }> {
     const data = BulkQuickPostInput.parse(input);
     const targets = this.hub.social.tiktokTargets(ws);
     const validIds = new Set(targets.map((t) => t.id));
@@ -913,11 +974,14 @@ export class Studio {
     });
 
     const batchId = newId("blk");
-    const items: BulkBatchItem[] = uploadRows.map((up, index) => {
-      const hash = this.hub.social.uploadHash(up.id);
+    const items: BulkBatchItem[] = [];
+    for (let index = 0; index < uploadRows.length; index++) {
+      const up = uploadRows[index]!;
+      const hash = await this.hub.social.uploadHash(up.id);
       const dupAccs = !data.post_anyway && hash ? data.accounts.filter((a) => this.hub.social.hasRecentHash(ws, a, hash)) : [];
-      if (dupAccs.length === data.accounts.length) {
-        return {
+      const targetAccs = data.accounts.filter((a) => !dupAccs.includes(a));
+      if (targetAccs.length === 0) {
+        items.push({
           index,
           upload_id: up.id,
           name: up.name,
@@ -927,11 +991,37 @@ export class Studio {
           caption_job_id: null,
           caption: (data.captions[up.id] ?? "").trim(),
           draft_ids: [],
+          target_accounts: [],
+          skipped_accounts: dupAccs,
+          draft_by_account: {},
           error: null,
           warning: "Video sama sudah disiarkan ke akaun ini dalam 30 hari lepas (dilangkau; aktifkan 'Post anyway' jika mahu siar juga).",
-        };
+        });
+        continue;
       }
-      return {
+      if (!data.compress) {
+        const fitErr = await this.#checkOriginalFit(up);
+        if (fitErr) {
+          items.push({
+            index,
+            upload_id: up.id,
+            name: up.name,
+            status: "failed",
+            hd_job_id: null,
+            hd_upload_id: null,
+            caption_job_id: null,
+            caption: (data.captions[up.id] ?? "").trim(),
+            draft_ids: [],
+            target_accounts: targetAccs,
+            skipped_accounts: dupAccs,
+            draft_by_account: {},
+            error: fitErr,
+            warning: dupAccs.length ? `Video sama sudah disiarkan ke ${dupAccs.length} akaun (dilangkau untuk akaun tersebut).` : null,
+          });
+          continue;
+        }
+      }
+      items.push({
         index,
         upload_id: up.id,
         name: up.name,
@@ -941,10 +1031,13 @@ export class Studio {
         caption_job_id: null,
         caption: (data.captions[up.id] ?? "").trim(),
         draft_ids: [],
+        target_accounts: targetAccs,
+        skipped_accounts: dupAccs,
+        draft_by_account: {},
         error: null,
-        warning: dupAccs.length ? `Video sama sudah disiarkan ke ${dupAccs.length} akaun dalam 30 hari lepas.` : null,
-      };
-    });
+        warning: dupAccs.length ? `Video sama sudah disiarkan ke ${dupAccs.length} akaun dalam 30 hari lepas (dilangkau untuk akaun tersebut).` : null,
+      });
+    }
 
     const batch: BulkBatchRecord = {
       id: batchId,
@@ -967,6 +1060,19 @@ export class Studio {
     return { batch: this.#readBulk(batchId)! };
   }
 
+  /** Run ffprobe + TikTok fit check for an uncompressed bulk item (returns error message or null when valid). */
+  async #checkOriginalFit(up: { path: string; size: number }): Promise<string | null> {
+    try {
+      const fullPath = join(this.hub.config.filesDir, up.path);
+      const probed = await this.#probeLocalVideo(fullPath);
+      const fit = checkTikTokOriginalFit({ codec: probed.codec, duration_s: probed.duration, size_bytes: up.size });
+      if (!fit.ok) return `Fail asal tidak sesuai untuk TikTok: ${fit.reasons.join(" ")}`;
+      return null;
+    } catch (err) {
+      return (err as Error).message;
+    }
+  }
+
   #advanceBulk(batchId: string): void {
     const batch = this.#readBulk(batchId);
     if (!batch) return;
@@ -975,6 +1081,12 @@ export class Studio {
 
     for (const item of batch.items) {
       if (item.status !== "queued") continue;
+      if (item.hd_upload_id) {
+        // Retry after HD already finished: proceed directly to caption/draft creation.
+        this.#proceedAfterBulkHd(batch, item, null);
+        changed = true;
+        continue;
+      }
       if (batch.compress) {
         if (activeHd >= BULK_MAX_CONCURRENT_HD) break;
         try {
@@ -1048,6 +1160,7 @@ export class Studio {
         // Over daily AI budget -> save pending drafts with empty caption and a clear note
         item.warning = "Bajet token AI harian tamat — draf disimpan sebagai draf tanpa kapsyen.";
         this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, "Melebihi had bajet token harian — tulis kapsyen sebelum luluskan.");
+        this.#maybeNotifyBulkSet(batch);
         return;
       }
       try {
@@ -1059,10 +1172,13 @@ export class Studio {
       } catch (err) {
         item.warning = `Kapsyen AI gagal dimulakan (${(err as Error).message}) — draf disimpan sebagai draf.`;
         this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, `Kapsyen AI gagal: ${(err as Error).message}`);
+        this.#maybeNotifyBulkSet(batch);
       }
       return;
     }
-    this.#finalizeBulkDrafts(batch, item, videoId, item.caption.trim(), runId, false, "Bulk Quick Post (owner)");
+    // Owner-typed caption (non-empty) can proceed to queue/daily; empty caption stays pending.
+    const forcePending = !item.caption.trim();
+    this.#finalizeBulkDrafts(batch, item, videoId, item.caption.trim(), runId, forcePending, "Bulk Quick Post (owner)");
   }
 
   #onBulkCaptionDone(batchId: string, index: number, caption: string, error: string | null, runId: string): void {
@@ -1075,9 +1191,24 @@ export class Studio {
       this.#finalizeBulkDrafts(batch, item, videoId, "", runId, true, `Kapsyen AI gagal: ${error}`);
     } else {
       item.caption = caption.slice(0, CAPTION_MAX_CHARS.tiktok);
-      this.#finalizeBulkDrafts(batch, item, videoId, item.caption, runId, false, "Bulk Quick Post (AI caption)");
+      // Approve-first: AI-generated captions always stay pending for owner review (never queued unseen).
+      this.#finalizeBulkDrafts(batch, item, videoId, item.caption, runId, true, "Bulk Quick Post (AI caption — semak sebelum luluskan)");
     }
     this.#saveBulk(batch);
+    this.#maybeNotifyBulkSet(batch);
+  }
+
+  #maybeNotifyBulkSet(batch: BulkBatchRecord): void {
+    if (!this.onBulkSetReady) return;
+    const stillWorking = batch.items.some((i) => i.status === "queued" || i.status === "compressing" || i.status === "caption");
+    if (stillWorking) return;
+    const hasDrafts = batch.items.some((i) => i.draft_ids.length > 0);
+    if (!hasDrafts) return;
+    try {
+      this.onBulkSetReady(batch.set_id, batch.workspace_id);
+    } catch (err) {
+      console.error(`[studio] onBulkSetReady for ${batch.id} failed: ${(err as Error).message}`);
+    }
   }
 
   #finalizeBulkDrafts(
@@ -1091,10 +1222,14 @@ export class Studio {
   ): void {
     try {
       const agentId = this.#pickQuickPostAgent(batch.workspace_id);
-      const title = (caption.split(/\r?\n/)[0] || item.name || "Bulk Post").trim().slice(0, 120);
-      const draftIds: string[] = [];
+      const trimmedCaption = caption.trim();
+      const pendingOnly = forcePending || !trimmedCaption;
+      const title = (trimmedCaption.split(/\r?\n/)[0] || item.name || "Bulk Post").trim().slice(0, 120);
+      const targetAccounts = item.target_accounts ?? batch.accounts;
+      const draftByAcc: Record<string, string> = { ...(item.draft_by_account ?? {}) };
 
-      for (const accId of batch.accounts) {
+      for (const accId of targetAccounts) {
+        if (draftByAcc[accId]) continue;
         const projectId = this.#pickQuickPostProject(batch.workspace_id, accId, batch.project_id);
         const row = this.hub.store.transact((tx, emit) =>
           this.hub.content.insertDraft(tx, emit, {
@@ -1104,7 +1239,7 @@ export class Studio {
             platform: "tiktok",
             kind: "video",
             title,
-            body: caption,
+            body: trimmedCaption,
             self_check: {
               facts_match_brief: true,
               only_released_features: true,
@@ -1116,6 +1251,7 @@ export class Studio {
             meta: WebPost.parse({
               post_type: "social",
               video_upload_id: videoUploadId,
+              source_upload_id: item.upload_id,
               social_account: accId,
               placement: "tiktok",
               set_id: batch.set_id,
@@ -1123,18 +1259,28 @@ export class Studio {
             }),
           }),
         );
-        if (!forcePending) {
-          if (batch.when === "queue") {
-            this.hub.queueDraft(row.id, batch.workspace_id);
-          } else if (batch.when === "daily" && batch.start_date && batch.daily_time) {
-            const baseMs = Date.parse(`${batch.start_date}T${batch.daily_time}:00+08:00`);
-            const targetIso = new Date(baseMs + item.index * 86_400_000).toISOString();
-            this.hub.content.decideDraft(row.id, { decision: "approve", publish_at: targetIso });
+        try {
+          if (!pendingOnly) {
+            if (batch.when === "queue") {
+              this.hub.queueDraft(row.id, batch.workspace_id);
+            } else if (batch.when === "daily" && batch.start_date && batch.daily_time) {
+              const baseMs = Date.parse(`${batch.start_date}T${batch.daily_time}:00+08:00`);
+              const targetIso = new Date(baseMs + item.index * 86_400_000).toISOString();
+              this.hub.content.decideDraft(row.id, { decision: "approve", publish_at: targetIso });
+            }
           }
+        } catch (queueErr) {
+          // Roll back the unqueued draft so a later retry never leaves an orphan or double-posts.
+          this.hub.db.delete(contentDrafts).where(eq(contentDrafts.id, row.id)).run();
+          throw queueErr;
         }
-        draftIds.push(row.id);
+        draftByAcc[accId] = row.id;
+        item.draft_by_account = draftByAcc;
+        item.draft_ids = Object.values(draftByAcc);
+        this.#saveBulk(batch);
       }
-      item.draft_ids = draftIds;
+      item.draft_by_account = draftByAcc;
+      item.draft_ids = Object.values(draftByAcc);
       item.status = "ready";
       item.error = null;
     } catch (err) {
@@ -1155,13 +1301,28 @@ export class Studio {
   }
 
   /** Retry a single failed or skipped_duplicate item in a bulk batch. */
-  retryBulkItem(batchId: string, index: number, ws = "owner") {
+  async retryBulkItem(batchId: string, index: number, ws = "owner") {
     const batch = this.#readBulk(batchId);
     if (!batch || batch.workspace_id !== ws) throw new HttpError(404, "batch not found");
     const item = batch.items[index];
     if (!item) throw new HttpError(404, "item not found");
     if (item.status !== "failed" && item.status !== "skipped_duplicate") {
       throw new HttpError(409, `item is already ${item.status}`);
+    }
+    if (item.status === "skipped_duplicate") {
+      item.target_accounts = [...batch.accounts];
+      item.skipped_accounts = [];
+    }
+    if (!batch.compress && !item.hd_upload_id) {
+      const up = this.hub.publisher.upload(item.upload_id);
+      if (!up) throw new HttpError(404, "video not found");
+      const fitErr = await this.#checkOriginalFit(up);
+      if (fitErr) {
+        item.status = "failed";
+        item.error = fitErr;
+        this.#saveBulk(batch);
+        return this.bulkStatus(batchId, ws);
+      }
     }
     item.status = "queued";
     item.error = null;

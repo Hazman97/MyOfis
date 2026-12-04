@@ -33,3 +33,5 @@ export * from "./highlights.ts";
 export * from "./reframe.ts";
 export * from "./triggers.ts";
 export * from "./mcp.ts";
+export * from "./watchdog.ts";
+export * from "./services.ts";

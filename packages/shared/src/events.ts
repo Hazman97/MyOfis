@@ -86,6 +86,8 @@ export const EVENT_BODIES = [
   body("skill.decided", { proposal_id: z.string(), name: z.string(), status: z.enum(["approved", "rejected"]) }),
   /** Task 054: a webhook, RSS, or email trigger created a job. */
   body("trigger.fired", { trigger_id: z.string(), kind: z.enum(["webhook", "rss", "email"]), job_id: z.string() }),
+  /** Task 064: owner started, stopped, or restarted a PM2 service. */
+  body("service.action", { name: z.string(), action: z.enum(["start", "stop", "restart"]), by: z.enum(["web", "telegram"]), ok: z.boolean() }),
 ] as const;
 
 export const EventBody = z.discriminatedUnion("type", EVENT_BODIES);

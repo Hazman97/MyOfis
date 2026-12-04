@@ -409,6 +409,7 @@ export function apply(s: OfficeState, event: AgentEvent): boolean {
     // No derived state: the next tool call or message shows what happened.
     case "agent.tool_result":
     case "trigger.fired":
+    case "service.action":
       break;
     default: {
       const _exhaustive: never = event;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import {
   Clapperboard,
@@ -29,6 +29,8 @@ import {
   X,
   BookOpen,
   Cpu,
+  HeartPulse,
+  Layers,
   Users,
   DoorOpen,
 } from "lucide-vue-next";
@@ -46,8 +48,27 @@ const route = useRoute();
 const router = useRouter();
 
 const rooms = ref<Room[]>([]);
+const healthBad = ref(false);
+let healthTimer: ReturnType<typeof setInterval> | null = null;
+
+async function pollHealth() {
+  if (!isOwner.value) return;
+  try {
+    const res = await api.systemHealth(false);
+    healthBad.value = res.has_bad;
+  } catch {
+    /* ignore */
+  }
+}
+
 onMounted(async () => {
   rooms.value = (await api.rooms().catch(() => ({ rooms: [] as Room[] }))).rooms;
+  void pollHealth();
+  healthTimer = setInterval(() => void pollHealth(), 60_000);
+});
+
+onBeforeUnmount(() => {
+  if (healthTimer) clearInterval(healthTimer);
 });
 const currentRoom = computed(() => rooms.value.find((r) => r.id === me.value?.workspace_id));
 const sidebarRoomName = computed(() => (!currentRoom.value || currentRoom.value.kind === "hq") ? "MyOfis HQ" : currentRoom.value.name);
@@ -123,6 +144,8 @@ const allGroups: { sign: string; items: NavItem[] }[] = [
       { to: "/members", label: "Members", icon: Users, owner: true },
       { to: "/settings", label: "Settings", icon: Settings2 },
       { to: "/system", label: "System", icon: Cpu, owner: true },
+      { to: "/health", label: "Health", icon: HeartPulse, owner: true },
+      { to: "/services", label: "Services", icon: Layers, owner: true },
       { to: "/manual", label: "Manual", icon: BookOpen },
     ],
   },
@@ -145,6 +168,8 @@ const allMore: NavItem[] = [
   { to: "/members", label: "Members", icon: Users, owner: true },
   { to: "/settings", label: "Settings", icon: Settings2 },
   { to: "/system", label: "System", icon: Cpu, owner: true },
+  { to: "/health", label: "Health", icon: HeartPulse, owner: true },
+  { to: "/services", label: "Services", icon: Layers, owner: true },
   { to: "/manual", label: "Manual", icon: BookOpen },
 ];
 const groups = computed(() => allGroups.map((g) => ({ ...g, items: g.items.filter((i) => isOwner.value || !i.owner) })));
@@ -231,7 +256,11 @@ async function logout() {
           {{ office.state.paused ? "Resume all agents" : confirmPause ? "Click again to pause" : "Pause all agents" }}
         </button>
         <div class="flex items-center justify-between text-xs pt-1">
-          <span class="inline-flex items-center gap-1.5 font-medium" :class="office.connected ? 'text-accent' : 'text-signal'">
+          <RouterLink v-if="isOwner" to="/health" class="inline-flex items-center gap-1.5 font-medium hover:underline" :class="healthBad ? 'text-danger' : office.connected ? 'text-accent' : 'text-signal'" :title="healthBad ? 'Health issue detected — click to view' : 'System health'">
+            <span class="size-2 rounded-full" :class="healthBad ? 'animate-pulse bg-danger shadow-[0_0_8px_rgba(239,68,68,0.6)]' : office.connected ? 'bg-accent shadow-[0_0_8px_rgba(16,185,129,0.6)]' : 'animate-pulse bg-signal'" />
+            {{ office.connected ? "Live System" : "Reconnecting…" }}
+          </RouterLink>
+          <span v-else class="inline-flex items-center gap-1.5 font-medium" :class="office.connected ? 'text-accent' : 'text-signal'">
             <span class="size-2 rounded-full" :class="office.connected ? 'bg-accent shadow-[0_0_8px_rgba(16,185,129,0.6)]' : 'animate-pulse bg-signal'" />
             {{ office.connected ? "Live System" : "Reconnecting…" }}
           </span>

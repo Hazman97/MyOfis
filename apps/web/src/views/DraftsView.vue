@@ -15,6 +15,7 @@ const drafts = ref<ContentDraft[]>([]);
 const projects = ref<Project[]>([]);
 const error = ref("");
 const setBusy = ref<string | null>(null);
+const setNotice = ref("");
 const activeSetTab = reactive<Record<string, string>>({});
 const setSchedule = reactive<Record<string, string>>({});
 
@@ -75,16 +76,24 @@ function onDecided(d: ContentDraft) {
 async function decideSet(setId: string, decision: "approve" | "reject") {
   setBusy.value = setId;
   error.value = "";
+  setNotice.value = "";
   try {
     const rawTime = setSchedule[setId];
     const publish_at = decision === "approve" && rawTime ? new Date(rawTime).toISOString() : undefined;
-    await api.decideDraftSet(setId, { decision, ...(publish_at ? { publish_at } : {}) });
+    const res = await api.decideDraftSet(setId, { decision, ...(publish_at ? { publish_at } : {}) });
+    if (decision === "approve" && (res.past_time_count ?? 0) > 0) {
+      setNotice.value = `${res.past_time_count} draf lepas masa — tekan Publish now / jadual semula.`;
+    }
     await load();
   } catch (e) {
     error.value = (e as Error).message;
   } finally {
     setBusy.value = null;
   }
+}
+
+function isLegacyBareSetId(setId: string, list: ContentDraft[]): boolean {
+  return !setId.includes(":") && list.some((d) => d.status === "draft");
 }
 
 async function scheduleSet(setId: string) {
@@ -151,6 +160,7 @@ const pendingCount = computed(() => Object.keys(office.state.pending_drafts ?? {
     </div>
 
     <p v-if="error" class="mb-3 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs font-medium text-danger">{{ error }}</p>
+    <p v-if="setNotice" class="mb-3 rounded-xl border border-warn/30 bg-warn-soft px-3 py-2 text-xs font-medium text-warn">{{ setNotice }}</p>
 
     <div class="space-y-4">
       <template v-for="g in groups" :key="g.set_id ?? g.drafts[0]!.id">
@@ -164,6 +174,9 @@ const pendingCount = computed(() => Object.keys(office.state.pending_drafts ?? {
                 <span v-if="projectName(g.drafts[0]!.project_id)" class="chip chip-sm text-[11px]">{{ projectName(g.drafts[0]!.project_id) }}</span>
               </div>
               <div class="mt-0.5 font-mono text-[11px] text-muted">{{ g.set_id }}</div>
+              <p v-if="isLegacyBareSetId(g.set_id, g.drafts)" class="mt-1 text-[11px] font-medium text-warn">
+                Nota: set ini dibuat sebelum pengasingan ID set — sila tolak dan cipta semula sebelum siarkan.
+              </p>
             </div>
 
             <div class="flex flex-wrap items-center gap-2">

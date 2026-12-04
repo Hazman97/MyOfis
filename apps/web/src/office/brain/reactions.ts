@@ -33,4 +33,5 @@ export const REACTIONS: Record<EventType, string | null> = {
   "budget.exceeded": "the agent walks out through the entrance",
   "agent.idle": "the agent goes back to the pantry",
   "trigger.fired": null, // the created job (job.created) already sends the agent to its desk
+  "service.action": null, // PM2 service start/stop/restart audit event; nothing moves in the office
 };

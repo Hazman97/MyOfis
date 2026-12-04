@@ -9,6 +9,7 @@ import type { Db } from "./db/client.ts";
 import { contentDrafts, projects, uploads, type ProjectPublish } from "./db/schema.ts";
 import type { EventStore } from "./events.ts";
 import { HttpError, newId } from "./repo.ts";
+import { checkRoomUploads } from "./scope.ts";
 import { toDraft } from "./content.ts";
 
 /**
@@ -292,6 +293,7 @@ export class Publisher {
   async updatePublished(draftId: string, edits: { title?: string; body?: string; meta?: WebPostEdit }) {
     const row = this.#published(draftId);
     const meta = WebPost.parse({ ...row.meta, ...(edits.meta ?? {}) });
+    checkRoomUploads(this.db, row.workspace_id, edits.meta);
     const title = edits.title?.trim() || row.title;
     const body = fixEscapedNewlines(edits.body ?? row.body);
     const coverChanged = meta.cover_upload_id !== row.meta.cover_upload_id;

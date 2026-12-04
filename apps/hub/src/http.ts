@@ -68,6 +68,7 @@ import { PublicHdError } from "./publicHd.ts";
 import { renderPublicHdHtml } from "./publicHdPage.ts";
 import { checkConnection, listModels, scanModels, testModel } from "./modelCheck.ts";
 import { systemInfo } from "./systemInfo.ts";
+import { SystemHealth } from "./health.ts";
 import { Members } from "./members.ts";
 import { Rooms } from "./rooms.ts";
 import {
@@ -75,6 +76,7 @@ import {
   OWNER_WORKSPACE,
   aiWorkspace,
   assertMemberTools,
+  checkRoomUploads,
   ownAgent,
   ownApproval,
   ownDraft,
@@ -145,6 +147,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   const members = new Members(hub);
   const rooms = new Rooms(hub);
   const disk = new DiskUsage(db, config);
+  const health = new SystemHealth(hub, integrations, telegram, disk);
   const loginLimit = limiter(20, 60_000);
 
   app.onError((err, c) => {
@@ -676,7 +679,9 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     if (!run || run.runner_id !== runner.id || run.status !== "running") throw new HttpError(404, "run not found");
     const tool = body.action === "update" ? "update_web_post" : "take_down_web_post";
     if (!getAgent(db, run.agent_id)?.tools.includes(tool)) throw new HttpError(403, `this agent may not use ${tool}`);
-    ownDraft(db, body.draft_id, getJob(db, run.job_id)?.workspace_id ?? OWNER_WORKSPACE);
+    const ws = getJob(db, run.job_id)?.workspace_id ?? OWNER_WORKSPACE;
+    ownDraft(db, body.draft_id, ws);
+    if (body.action === "update") checkRoomUploads(db, ws, body.edits.meta);
     const draft = body.action === "update" ? await hub.publisher.updatePublished(body.draft_id, body.edits) : await hub.publisher.takeDown(body.draft_id);
     return c.json({ draft: { id: draft.id, title: draft.title, status: draft.status, url: draft.published_url } });
   });
@@ -779,7 +784,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.use("*", assistantGuard);
   const W = (c: Context<{ Variables: { me: Identity } }>) => c.get("me").workspace_id;
   const memberOf = (c: Context<{ Variables: { me: Identity } }>) => c.get("me").role !== "owner";
-  for (const path of ["/settings/pause", "/settings/integrations", "/settings/integrations/*", "/backups", "/skills/catalog", "/skills/catalog/*", "/proposals", "/proposals/*", "/system", "/storage", "/storage/*", "/runners", "/runners/*", "/opencut", "/members", "/members/*", "/rooms/:id", "/rooms/:id/*", "/agents/:id/move", "/projects/:id/move"]) {
+  for (const path of ["/settings/pause", "/settings/integrations", "/settings/integrations/*", "/backups", "/backups/*", "/skills/catalog", "/skills/catalog/*", "/proposals", "/proposals/*", "/system", "/system/*", "/services", "/services/*", "/storage", "/storage/*", "/runners", "/runners/*", "/opencut", "/members", "/members/*", "/rooms/:id", "/rooms/:id/*", "/agents/:id/move", "/projects/:id/move"]) {
     api.use(path, ownerOnly);
   }
 
@@ -1303,6 +1308,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({
       drafts: res.drafts.map((d) => ({ ...d, can_publish: hub.canPublish(d), placement_problems: placementCheck(d) })),
       decided_count: res.decided_count,
+      past_time_count: res.past_time_count,
     });
   });
   api.post("/drafts/sets/:setId/schedule", async (c) => {
@@ -1446,10 +1452,10 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
 
   // Quick Post (Task 047 & 048): compress -> caption -> post / bulk
   api.post("/quick-post", async (c) => c.json(await hub.studio!.quickPost(await c.req.json(), W(c)), 201));
-  api.post("/quick-post/bulk", async (c) => c.json(hub.studio!.bulkQuickPost(await c.req.json(), W(c)), 201));
+  api.post("/quick-post/bulk", async (c) => c.json(await hub.studio!.bulkQuickPost(await c.req.json(), W(c)), 201));
   api.get("/quick-post/bulk/:batchId", (c) => c.json(hub.studio!.bulkStatus(c.req.param("batchId"), W(c))));
-  api.post("/quick-post/bulk/:batchId/retry/:index", (c) =>
-    c.json(hub.studio!.retryBulkItem(c.req.param("batchId"), Number(c.req.param("index")), W(c))),
+  api.post("/quick-post/bulk/:batchId/retry/:index", async (c) =>
+    c.json(await hub.studio!.retryBulkItem(c.req.param("batchId"), Number(c.req.param("index")), W(c))),
   );
   api.post("/quick-post/caption", async (c) => {
     const body = z.object({ upload_id: z.string().min(1), notes: z.string().max(1000).optional() }).parse(await c.req.json());
@@ -1763,7 +1769,31 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   });
 
   // the System page: versions, schema (ERD), counts, connected integrations (no secrets)
+  // ---------------------------------------------------------------- Offsite encrypted backup (task 068, ownerOnly)
+  api.get("/backups/offsite", (c) =>
+    c.json({
+      config: hub.offsiteBackup.publicConfig(),
+      last: hub.offsiteBackup.lastStatus(),
+      backup_hour: config.backup.hour,
+    }),
+  );
+  api.put("/backups/offsite", async (c) => c.json({ config: hub.offsiteBackup.setConfig(await c.req.json()) }));
+  api.post("/backups/offsite/test", async (c) => c.json(await hub.offsiteBackup.testConnection()));
+  api.post("/backups/offsite/run", async (c) => c.json({ status: await hub.offsiteBackup.runNow() }));
+
   api.get("/system", (c) => c.json(systemInfo(hub, integrations)));
+  api.get("/system/health", async (c) => c.json(await health.snapshot(c.req.query("fresh") === "1")));
+
+  // ---------------------------------------------------------------- PM2 Services (task 064, ownerOnly)
+  api.get("/services", async (c) => c.json(await hub.services.list()));
+  api.put("/services/config", async (c) => c.json({ config: hub.services.setConfig(await c.req.json()) }));
+  api.get("/services/:name/logs", async (c) => {
+    const stream = c.req.query("stream") === "err" ? "err" : "out";
+    return c.json(await hub.services.logs(c.req.param("name"), stream, c.req.query("lines")));
+  });
+  api.post("/services/:name/:action", async (c) =>
+    c.json(await hub.services.act(c.req.param("name"), c.req.param("action"), "web")),
+  );
   // Settings → Storage: where the office keeps data on this PC, sizes, and "open the folder"
   api.get("/storage", async (c) => c.json(await disk.list(c.req.query("wait") === "1")));
   api.post("/storage/open", async (c) => {

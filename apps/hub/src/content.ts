@@ -17,6 +17,7 @@ import type { Db } from "./db/client.ts";
 import { contentDrafts, featureLog, projects, uploads } from "./db/schema.ts";
 import type { Emit, EventStore } from "./events.ts";
 import { HttpError, newId } from "./repo.ts";
+import { checkRoomUploads } from "./scope.ts";
 
 type ProjectRow = typeof projects.$inferSelect;
 type DraftRow = typeof contentDrafts.$inferSelect;
@@ -272,16 +273,12 @@ export class Content {
     const approve = decision.decision === "approve" ? decision : null;
     const body = approve?.body ?? row.body;
     const title = approve?.title ?? row.title;
-    // website & social posts: the owner may change fields before approving; every image/cover must belong to this room (040 review #1)
+    if (approve && !body.trim()) throw new HttpError(400, "caption cannot be empty");
+    // website & social posts: the owner may change fields before approving; every image/cover/video must belong to this room (040 re-review #1)
     let meta = row.meta;
     if (approve?.meta) {
       meta = WebPost.parse({ ...(row.meta ?? { post_type: "social" }), ...approve.meta });
-      const checkRoomUpload = (uploadId: string, label: string) => {
-        const up = this.db.select({ id: uploads.id, ws: uploads.workspace_id }).from(uploads).where(eq(uploads.id, uploadId)).get();
-        if (!up || up.ws !== row.workspace_id) throw new HttpError(400, label);
-      };
-      if (meta.cover_upload_id) checkRoomUpload(meta.cover_upload_id, "unknown cover photo");
-      for (const imgId of meta.images ?? []) checkRoomUpload(imgId, "unknown image upload");
+      checkRoomUploads(this.db, row.workspace_id, meta);
     }
     const changed = body.trim() !== row.original_body.trim() || title !== row.title || JSON.stringify(meta) !== JSON.stringify(row.meta);
     const status = !approve ? "rejected" : changed ? "edited" : "approved";

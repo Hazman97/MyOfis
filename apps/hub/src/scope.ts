@@ -94,6 +94,22 @@ export function ownUpload(db: Db, id: string, ws: string) {
   return db.select().from(uploads).where(and(eq(uploads.id, id), eq(uploads.workspace_id, ws))).get() ?? notFound("upload");
 }
 
+/** Verify every upload id referenced in a draft/post edit (cover, video, images) belongs to `ws` (040 re-review #1). */
+export function checkRoomUploads(
+  db: Db,
+  ws: string,
+  meta: { cover_upload_id?: string | null; video_upload_id?: string | null; images?: string[] | null } | null | undefined,
+): void {
+  if (!meta) return;
+  const check = (uploadId: string, label: string) => {
+    const up = db.select({ id: uploads.id, ws: uploads.workspace_id }).from(uploads).where(eq(uploads.id, uploadId)).get();
+    if (!up || up.ws !== ws) throw new HttpError(400, label);
+  };
+  if (meta.cover_upload_id) check(meta.cover_upload_id, "unknown cover photo");
+  if (meta.video_upload_id) check(meta.video_upload_id, "unknown video upload");
+  for (const imgId of meta.images ?? []) check(imgId, "unknown image upload");
+}
+
 export function ownSchedule(db: Db, id: string, ws: string) {
   return db.select().from(schedules).where(and(eq(schedules.id, id), eq(schedules.workspace_id, ws))).get() ?? notFound("schedule");
 }

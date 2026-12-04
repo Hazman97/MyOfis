@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { initialState, type OfficeState } from "@agent-office/shared";
-import { feedCounts, workFeed } from "../src/workFeed.ts";
+import { feedCounts, splitWorkFeed, workFeed, workFeedPartitioned } from "../src/workFeed.ts";
 
 const now = Date.parse("2026-10-20T10:00:00Z");
 const job = (id: string, status: string, extra: Record<string, unknown> = {}) => ({
@@ -39,4 +39,30 @@ test("fmtAgo", async () => {
   expect(fmtAgo("2026-10-20T09:55:00Z", now)).toBe("5 min ago");
   expect(fmtAgo("2026-10-20T07:00:00Z", now)).toBe("3 h ago");
   expect(fmtAgo("2026-10-18T10:00:00Z", now)).toBe("2 d ago");
+});
+
+test("Task 070 #7: workFeed skips chat, tags schedules, and splitWorkFeed collapses items older than 7 days", () => {
+  const s = initialState() as OfficeState;
+  s.pending_drafts.d_fresh = { id: "d_fresh", project_id: "p", agent_id: "agt_a", platform: "tiktok", kind: "caption", created_at: "2026-10-19T08:00:00Z" };
+  s.pending_drafts.d_old = { id: "d_old", project_id: "p", agent_id: "agt_b", platform: "instagram", kind: "caption", created_at: "2026-10-01T08:00:00Z" };
+  Object.assign(s.jobs, {
+    j_sched: job("j_sched", "done", { trigger: "schedule", run_ids: ["r_sched"] }),
+    j_chat: job("j_chat", "done", { type: "chat", run_ids: ["r_chat"] }),
+  });
+  Object.assign(s.runs, {
+    r_sched: { id: "r_sched", job_id: "j_sched", status: "done", started_at: "2026-10-20T09:00:00Z", ended_at: "2026-10-20T09:15:00Z" },
+    r_chat: { id: "r_chat", job_id: "j_chat", status: "done", started_at: "2026-10-20T09:00:00Z", ended_at: "2026-10-20T09:20:00Z" },
+  });
+  const feed = workFeed(s, now);
+  expect(feed.some((i) => i.key === "j:j_chat")).toBe(false);
+  expect(feed.find((i) => i.key === "j:j_sched")?.kind).toBe("schedule");
+  const { fresh, old } = splitWorkFeed(feed, now);
+  expect(fresh.map((i) => i.key)).toEqual(["d:d_fresh", "j:j_sched"]);
+  expect(old.map((i) => i.key)).toEqual(["d:d_old"]);
+
+  // workFeedPartitioned splits fresh/old BEFORE applying limit, pinning needs_you on top then newest first
+  const part = workFeedPartitioned(s, now, 1);
+  expect(part.fresh).toHaveLength(1);
+  expect(part.fresh[0]!.key).toBe("j:j_sched"); // j_sched (09:50) is newer than d_fresh (09:00)
+  expect(part.old.map((i) => i.key)).toEqual(["d:d_old"]);
 });

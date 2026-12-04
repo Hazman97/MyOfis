@@ -18,12 +18,16 @@ Continue from here, in this order:
 - Stages 2, 3 and 5 are built: 052, 051, 053, 049, 050, 056, 054 and 055. Their Claude review comes at checkpoints
   A–E. Do not redo them unless a review asks you to.
 - **Still to build, in this order:**
-  1. **Stage 1b (MyOfis as the centre, part 1):** `063` → `064` → `068` → **CHECKPOINT A2**.
-  2. `045` → **CHECKPOINT C**.
-  3. `044`, `046` → **CHECKPOINT D**.
-  4. Stage 6 → **CHECKPOINT F**.
-  5. Stage 7 → **CHECKPOINT G**.
-  6. Stage 8 → **CHECKPOINT H**.
+  1. ~~**Stage 1b:** `063` → `064` → `068` → CHECKPOINT A2~~ — **done, reviewed and committed 2026-12-04** (070 too).
+  2. ~~**CHECKPOINT A fixes:** `047-048-review.md` + 042/040 follow-ups~~ — done; re-checked 2026-12-04: earlier
+     Highs fixed, new findings in **`073-checkpoint-a-rereview-fixes.md`** (1 High, 5 Medium, 5 Low).
+  2a. **`073`** → **stop** (Claude re-checks A again).
+  2b. ~~`072`~~ — done, reviewed and committed 2026-12-04.
+  3. `045` → **CHECKPOINT C** (only after the owner says Checkpoint A passed).
+  4. `044`, `046` → **CHECKPOINT D**.
+  5. Stage 6 → **CHECKPOINT F**.
+  6. Stage 7 → **CHECKPOINT G**.
+  7. Stage 8 → **CHECKPOINT H**.
 
 ## Stage 1 — review fixes (must come first: real accounts and real posts depend on them)
 1. `041-review.md` fixes → append "## Fixes after review" to `041-report.md`

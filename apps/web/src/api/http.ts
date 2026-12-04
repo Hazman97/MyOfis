@@ -541,7 +541,7 @@ export const api = {
     }>(`/links/stats?${q}`);
   },
   decideDraftSet: (setId: string, body: { decision: "approve" | "reject"; publish_at?: string | null; feedback?: string }) =>
-    request<{ drafts: ContentDraft[]; decided_count: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
+    request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
   scheduleDraftSet: (setId: string, publish_at: string | null) =>
     request<{ drafts: ContentDraft[] }>(`/drafts/sets/${encodeURIComponent(setId)}/schedule`, { body: { publish_at } }),
   addZernio: (label: string, api_key: string) => request<{ connection: ZernioConnection }>("/social-accounts/zernio", { body: { label, api_key } }),
@@ -559,7 +559,7 @@ export const api = {
   quickPost: (body: { upload_id: string; accounts: string[]; caption: string; compress: boolean; brand?: boolean; when: "now" | "schedule" | "draft" | "queue"; publish_at?: string | null; project_id?: string | null }) =>
     request<{ job_id?: string; drafts?: ContentDraft[]; posting?: boolean }>("/quick-post", { body }),
   quickPostStatus: (jobId: string) =>
-    request<{ job_id: string; status: string; upload_id: string | null; drafts: ContentDraft[]; error: string | null }>(`/quick-post/${encodeURIComponent(jobId)}`),
+    request<{ job_id: string; status: string; upload_id: string | null; drafts: ContentDraft[]; errors?: { account_id: string; error: string }[]; error: string | null }>(`/quick-post/${encodeURIComponent(jobId)}`),
   quickPostCaption: (upload_id: string, notes = "") => request<{ job_id: string }>("/quick-post/caption", { body: { upload_id, notes } }),
   quickPostCaptionStatus: (jobId: string) =>
     request<{ job_id: string; status: string; caption: string; error: string | null }>(`/quick-post/caption/${encodeURIComponent(jobId)}`),
@@ -830,7 +830,76 @@ export const api = {
   updateProvider: (id: string, body: Record<string, unknown>) =>
     request<{ provider: ProviderPublic }>(`/providers/${id}`, { method: "PATCH", body }),
   deleteProvider: (id: string) => request<{ ok: true }>(`/providers/${id}`, { method: "DELETE" }),
+  systemHealth: (fresh = false) => request<SystemHealthView>(`/system/health${fresh ? "?fresh=1" : ""}`),
+  services: () => request<ServicesListView>("/services"),
+  updateServicesConfig: (body: { allow: string[]; urls: Record<string, string>; labels: Record<string, string> }) =>
+    request<{ config: ServicesListView["config"] }>("/services/config", { method: "PUT", body }),
+  serviceAction: (name: string, action: "start" | "stop" | "restart") =>
+    request<{ ok: boolean; name: string; action: string; self_restart?: boolean; error?: string }>(`/services/${encodeURIComponent(name)}/${action}`, { method: "POST" }),
+  serviceLogs: (name: string, stream: "out" | "err" = "out", lines = 200) =>
+    request<{ name: string; stream: "out" | "err"; lines: string[] }>(`/services/${encodeURIComponent(name)}/logs?stream=${stream}&lines=${lines}`),
+  offsiteBackup: () => request<OffsiteBackupView>("/backups/offsite"),
+  saveOffsiteBackup: (body: Record<string, unknown>) => request<{ config: OffsiteBackupView["config"] }>("/backups/offsite", { method: "PUT", body }),
+  testOffsiteBackup: () => request<{ ok: true; key: string }>("/backups/offsite/test", { method: "POST" }),
+  runOffsiteBackup: () => request<{ status: NonNullable<OffsiteBackupView["last"]> }>("/backups/offsite/run", { method: "POST" }),
 };
+
+export interface OffsiteBackupView {
+  backup_hour: number;
+  config: {
+    enabled: boolean;
+    endpoint: string;
+    bucket: string;
+    region: string;
+    access_key_id: string;
+    has_secret: boolean;
+    secret_hint: string | null;
+    has_passphrase: boolean;
+    include_media: boolean;
+    include_env: boolean;
+    max_upload_gb_per_night: number;
+  };
+  last: {
+    ok: boolean;
+    at: string;
+    date: string | null;
+    files_uploaded: number;
+    bytes_uploaded: number;
+    skipped_media: string[];
+    deferred_cap: string[];
+    pruned_dates: string[];
+    verified_at: string | null;
+    error: string | null;
+    detail: string;
+  } | null;
+}
+
+export interface ServicesListView {
+  pm2_available: boolean;
+  services: {
+    name: string;
+    pm_id: number;
+    status: string;
+    cpu: number;
+    memory: number;
+    restarts: number;
+    uptime_ms: number;
+    cwd: string;
+    out_log: string | null;
+    err_log: string | null;
+  }[];
+  config: {
+    allow: string[];
+    urls: Record<string, string>;
+    labels: Record<string, string>;
+  };
+}
+
+export interface SystemHealthView {
+  generated_at: string;
+  has_bad: boolean;
+  items: { key: string; label: string; state: "ok" | "warn" | "bad" | "off"; detail: string; since: string | null }[];
+}
 
 /** Some browsers leave the type empty for .md / .docx: guess it from the name. */
 function guessType(name: string): string {

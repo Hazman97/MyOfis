@@ -80,7 +80,7 @@ describe("office map", () => {
   const { map } = buildOfficeMap();
   const layout = parseOfficeMap(map);
 
-  test("has every zone, 8 desks, an entrance and unique place ids", () => {
+  test("has every zone, 21 desks, an entrance and unique place ids", () => {
     for (const z of REQUIRED_ZONES) expect(layout.zones[z]).toBeDefined();
     expect(layout.places.filter((p) => p.kind === "desk")).toHaveLength(DESKS.length);
     expect(layout.places.some((p) => p.zone === "entrance")).toBe(true);

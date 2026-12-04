@@ -6,6 +6,7 @@ import PageHeader from "../components/PageHeader.vue";
 import McpServersCard from "../components/McpServersCard.vue";
 import GoogleSettingsCard from "../components/GoogleSettingsCard.vue";
 import WhatsAppCard from "../components/WhatsAppCard.vue";
+import OffsiteBackupCard from "../components/OffsiteBackupCard.vue";
 import SettingsTabs from "../components/SettingsTabs.vue";
 import { api, type BackupInfo, type GiteaSettings, type TelegramSettings, type TtsSettings, type WebSearchProvider, type WebSearchSettings } from "../api/http.ts";
 import { fmtBytes, fmtDateTime } from "../format.ts";
@@ -616,6 +617,7 @@ const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
         </div>
       </section>
 
+      <OffsiteBackupCard />
       <McpServersCard />
       <GoogleSettingsCard />
       <WhatsAppCard />

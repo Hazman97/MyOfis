@@ -281,4 +281,81 @@ describe("Task 040 Step 4: Hub parts PNG gate, swap-schedule, and meta.images sc
     });
     expect(bigImg.status).toBe(400);
   });
+
+  test("040 re-review #1 (High): cross-room video_upload_id on decideDraft and cover_upload_id on updatePublished + /api/runner/web-post are refused with 400", async () => {
+    const { srv, dir } = setup();
+    const db = srv.hub.db;
+    const filesDir = join(dir, "files");
+    mkdirSync(filesDir, { recursive: true });
+    writeFileSync(join(filesDir, "hq_vid.mp4"), new Uint8Array(64).fill(1));
+    writeFileSync(join(filesDir, "hq_cov.png"), new Uint8Array(64).fill(2));
+
+    // Seed HQ uploads (workspace_id = "owner") and a separate room ("ws_member")
+    const projId = newId("prj");
+    const agtId = newId("agt");
+    const rnrId = newId("rnr");
+    const jobId = newId("job");
+    const runId = newId("run");
+    const runnerTok = "tok_runner_040_r1";
+    db.insert(projects).values({ id: projId, workspace_id: "ws_member", slug: "mem-proj", name: "Mem", enabled: true }).run();
+    db.insert(agents).values({ id: agtId, workspace_id: "ws_member", slug: "mem-agt", name: "MemAgt", provider: "mock", model: "mock-script", tools: ["update_web_post"] }).run();
+    db.insert(runners).values({ id: rnrId, name: "r1", token_hash: hashToken(runnerTok), status: "online" }).run();
+    db.insert(jobs).values({ id: jobId, workspace_id: "ws_member", agent_id: agtId, project_id: projId, type: "chat", title: "t", input: {}, trigger: "manual", status: "running" }).run();
+    db.insert(runs).values({ id: runId, job_id: jobId, agent_id: agtId, runner_id: rnrId, status: "running", log_path: "runs/r.ndjson" }).run();
+    db.insert(uploads).values([
+      { id: "up_hq_secret_vid", workspace_id: "owner", name: "hq.mp4", content_type: "video/mp4", size: 64, path: "hq_vid.mp4" },
+      { id: "up_hq_secret_cov", workspace_id: "owner", name: "hq.png", content_type: "image/png", size: 64, path: "hq_cov.png" },
+    ]).run();
+
+    // 1) Cross-room video_upload_id on decideDraft -> 400
+    const draftVidId = newId("drf");
+    db.insert(contentDrafts).values({
+      id: draftVidId,
+      workspace_id: "ws_member",
+      project_id: projId,
+      agent_id: agtId,
+      run_id: runId,
+      platform: "tiktok",
+      kind: "video",
+      title: "Member Video",
+      body: "Caption",
+      original_body: "Caption",
+      status: "draft",
+      self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+      meta: { post_type: "social", excerpt: "", tags: [], event_date: "", event_time: "", location: "", video_url: "", cover_upload_id: null, video_upload_id: null, social_account: null, images: [] },
+    }).run();
+    expect(() =>
+      srv.hub.content.decideDraft(draftVidId, { decision: "approve", meta: { video_upload_id: "up_hq_secret_vid" } }),
+    ).toThrow(/unknown video upload/i);
+
+    // 2) Cross-room cover_upload_id on Publisher.updatePublished -> 400
+    const pubDraftId = newId("drf");
+    db.insert(contentDrafts).values({
+      id: pubDraftId,
+      workspace_id: "ws_member",
+      project_id: projId,
+      agent_id: agtId,
+      run_id: runId,
+      platform: "website",
+      kind: "web_post",
+      title: "Live Post",
+      body: "Body",
+      original_body: "Body",
+      status: "published",
+      published_url: "https://example.com/p",
+      self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+      meta: { post_type: "blog", excerpt: "", tags: [], event_date: "", event_time: "", location: "", video_url: "", cover_upload_id: null, video_upload_id: null, social_account: null, images: [] },
+    }).run();
+    await expect(
+      srv.hub.publisher.updatePublished(pubDraftId, { meta: { cover_upload_id: "up_hq_secret_cov" } }),
+    ).rejects.toThrow(/unknown cover photo/i);
+
+    // 3) Cross-room cover_upload_id on runner /api/runner/web-post -> 400
+    const runnerRes = await fetch(`${srv.url}/api/runner/web-post`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${runnerTok}`, "content-type": "application/json" },
+      body: JSON.stringify({ run_id: runId, draft_id: pubDraftId, action: "update", edits: { meta: { cover_upload_id: "up_hq_secret_cov" } } }),
+    });
+    expect(runnerRes.status).toBe(400);
+  });
 });

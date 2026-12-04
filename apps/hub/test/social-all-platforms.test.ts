@@ -571,4 +571,47 @@ describe("Task 042 Step 2 & 3: Generic Zernio posting, routing, pending links, p
     expect(decSp.body.decided_count).toBe(1);
     expect(env.hub.hub.content.draft(kdDraft.id)?.status).toBe("draft");
   });
+
+  test("042 re-review #2, #4, #5: past/unparseable/>60d proposed_publish_at approved without throwing or posting (past_time_count reported); auto-publish keeps future proposed_publish_at", async () => {
+    state.posts = [];
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1` });
+    const p1 = (await env.api("/api/projects", { body: { slug: "sp-r2", name: "SP R2" } })).body.project;
+    const agent = (await env.api("/api/agents", { body: { slug: "sm-r2", name: "SM R2", provider: "mock", model: "mock-script", tools: ["save_draft"] } })).body.agent;
+    const conn = (await env.api("/api/social-accounts/zernio", { body: { label: "Main", api_key: KEY_MAIN } })).body.connection;
+    await env.api(`/api/social-accounts/${conn.id}`, { method: "PATCH", body: { accounts: { acc_th: { enabled: true } } } });
+    await env.api(`/api/projects/${p1.id}/social-accounts`, { method: "PUT", body: { accounts: { threads: "acc_th" } } });
+
+    const futureIso = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const pastIso = new Date(Date.now() - 3600_000).toISOString();
+    const tooFarIso = new Date(Date.now() + 75 * 86_400_000).toISOString();
+
+    addDraft(env, { id: "drf_r2_ok", projectId: p1.id, agentId: agent.id, platform: "threads", title: "OK", body: "Future", status: "draft", meta: { placement: "threads", set_id: "run_r2:wk", proposed_publish_at: futureIso } });
+    addDraft(env, { id: "drf_r2_past", projectId: p1.id, agentId: agent.id, platform: "threads", title: "Past", body: "Past", status: "draft", meta: { placement: "threads", set_id: "run_r2:wk", proposed_publish_at: pastIso } });
+    addDraft(env, { id: "drf_r2_bad", projectId: p1.id, agentId: agent.id, platform: "threads", title: "Bad", body: "Bad", status: "draft", meta: { placement: "threads", set_id: "run_r2:wk", proposed_publish_at: "not-a-date" } });
+    addDraft(env, { id: "drf_r2_far", projectId: p1.id, agentId: agent.id, platform: "threads", title: "Far", body: "Far", status: "draft", meta: { placement: "threads", set_id: "run_r2:wk", proposed_publish_at: tooFarIso } });
+
+    const dec = await env.api("/api/drafts/sets/run_r2%3Awk/decide", { body: { decision: "approve" } });
+    expect(dec.status).toBe(200);
+    expect(dec.body.decided_count).toBe(4);
+    expect(dec.body.past_time_count).toBe(3);
+    expect(state.posts).toHaveLength(0);
+    expect(env.hub.hub.content.draft("drf_r2_ok")?.publish_at).toBe(futureIso);
+    expect(env.hub.hub.content.draft("drf_r2_past")?.publish_at).toBeNull();
+    expect(env.hub.hub.content.draft("drf_r2_bad")?.publish_at).toBeNull();
+    expect(env.hub.hub.content.draft("drf_r2_far")?.publish_at).toBeNull();
+
+    // Item 4: save_draft schema rejects non-ISO proposed_publish_at and accepts offset ISO
+    const { TOOL_REGISTRY } = await import("@agent-office/tools");
+    const saveDraftTool = TOOL_REGISTRY["save_draft"]!;
+    const baseInput = {
+      project: "sp-r2",
+      platform: "threads",
+      kind: "caption",
+      title: "T",
+      body: "Body",
+      self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+    };
+    expect(saveDraftTool.input.safeParse({ ...baseInput, proposed_publish_at: "tomorrow 8pm" }).success).toBe(false);
+    expect(saveDraftTool.input.safeParse({ ...baseInput, proposed_publish_at: "2026-12-10T20:00:00+08:00" }).success).toBe(true);
+  });
 });

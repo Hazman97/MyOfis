@@ -1,0 +1,8 @@
+{
+  "name": "@agent-office/watchdog",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@agent-office/shared": "workspace:*"
+  }
+}

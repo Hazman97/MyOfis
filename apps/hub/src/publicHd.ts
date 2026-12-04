@@ -14,7 +14,7 @@ import {
   type SocialPlacement,
   type TikTokHdMode,
 } from "@agent-office/shared";
-import { HD_SUFFIX, buildHdArgs, detectStoryCutPoints, ffmpegBin, ffprobeBin, parseProbe, type Encoder, type VideoProbe } from "@agent-office/tools";
+import { HD_SUFFIX, buildHdArgs, detectStoryCutPoints, ffmpegBin, ffprobeBin, parseProbe, scrubbedEnv, type Encoder, type VideoProbe } from "@agent-office/tools";
 
 export interface PublicHdConfig {
   dir: string;
@@ -126,8 +126,23 @@ function emptyDir(dir: string): void {
   }
 }
 
+const TARGET_MAXRATE_KBPS: Record<HdTarget, number> = {
+  tiktok: 10_000,
+  vertical: 10_000,
+  story: 10_000,
+  feed_4x5: 10_000,
+  square: 10_000,
+  whatsapp: 2_500,
+  whatsapp_status: 2_500,
+};
+
+function estimateOutputBytes(target: HdTarget, durationSec: number): number {
+  const kbps = TARGET_MAXRATE_KBPS[target] ?? 10_000;
+  return Math.ceil(((kbps * 1000) / 8) * Math.max(1, durationSec) * 1.1);
+}
+
 async function spawnLogged(cmd: string[], cwd: string, lowerPriority = false): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn({ cmd, cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn({ cmd, cwd, env: scrubbedEnv(), stdout: "pipe", stderr: "pipe" });
   if (lowerPriority && proc.pid) {
     try {
       setPriority(proc.pid, osConstants.priority.PRIORITY_LOW);
@@ -530,9 +545,25 @@ export class PublicHd {
         throw new Error(`Video terlalu panjang (${Math.round(before.duration / 60)} minit; had ${settings.max_minutes} minit)`);
       }
 
-      // 039 review #2: enforce real file count (Story > 60s splits into ceil(duration/60) files)
+      const inputKind = sniffContainer(readHead(inputPath));
+      if (!inputKind) throw new Error("Bukan fail video yang sah");
+      const withInputFmt = (args: string[]) => {
+        const idx = args.indexOf("-i");
+        if (idx < 0) return args;
+        return [...args.slice(0, idx), "-f", inputKind, ...args.slice(idx)];
+      };
+
+      // 040 re-review #3: run detectStoryCutPoints + storyParts BEFORE max_files check so real segment count is enforced
+      let storySegs: { start: number; end: number }[] | null = null;
+      if (job.targets.includes("story") && before.duration > STORY_MAX_SECONDS) {
+        const cuts = await detectStoryCutPoints(ffmpeg, inputPath, this.dir, new AbortController().signal, before.duration, inputKind, {
+          lowerPriority: true,
+          hasAudio: before.has_audio,
+        });
+        storySegs = storyParts(before.duration, cuts);
+      }
       const realFiles = job.targets.reduce(
-        (sum, t) => sum + (t === "story" && before.duration > STORY_MAX_SECONDS ? Math.ceil(before.duration / STORY_MAX_SECONDS) : 1),
+        (sum, t) => sum + (t === "story" && storySegs ? storySegs.length : 1),
         0,
       );
       if (realFiles > settings.max_files) {
@@ -545,17 +576,9 @@ export class PublicHd {
         this.#nvencOk = encCheck.stdout.includes("h264_nvenc");
       }
 
-      const inputKind = sniffContainer(readHead(inputPath));
-      if (!inputKind) throw new Error("Bukan fail video yang sah");
-      const withInputFmt = (args: string[]) => {
-        const idx = args.indexOf("-i");
-        if (idx < 0) return args;
-        return [...args.slice(0, idx), "-f", inputKind, ...args.slice(idx)];
-      };
-
       const capBytes = settings.storage_cap_gb * 1024 ** 3;
-      const assertStorageCap = () => {
-        if (this.storageBytes() > capBytes) {
+      const assertStorageCap = (reserveBytes = 0) => {
+        if (this.storageBytes() + reserveBytes > capBytes) {
           throw new Error("Server penuh, cuba lagi nanti");
         }
       };
@@ -568,12 +591,11 @@ export class PublicHd {
       for (const target of job.targets) {
         assertStorageCap();
         const covers = coversByTarget?.[target];
-        if (target === "story" && before.duration > STORY_MAX_SECONDS) {
-          const cuts = await detectStoryCutPoints(ffmpeg, inputPath, this.dir, new AbortController().signal, before.duration, inputKind);
-          const segs = storyParts(before.duration, cuts);
+        if (target === "story" && storySegs) {
+          const segs = storySegs;
           for (let idx = 0; idx < segs.length; idx++) {
-            assertStorageCap();
             const seg = segs[idx]!;
+            assertStorageCap(estimateOutputBytes("story", seg.end - seg.start));
             const part = idx + 1;
             const outName = `${id}${HD_SUFFIX.story}_${part}.mp4`;
             const outPath = join(this.outDir, outName);
@@ -613,6 +635,7 @@ export class PublicHd {
           continue;
         }
 
+        assertStorageCap(estimateOutputBytes(target, before.duration));
         const outName = `${id}${HD_SUFFIX[target]}.mp4`;
         const outPath = join(this.outDir, outName);
         writtenFiles.push(outPath);

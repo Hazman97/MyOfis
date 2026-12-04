@@ -84,7 +84,12 @@ interface TgChat {
 export class TelegramBot {
   #abort: AbortController | null = null;
   #offset = 0;
+  /** Highest offset the poll loop has already sent to Telegram (which confirms every update below it). */
+  #sentOffset = 0;
   #unsubscribe: (() => void) | null = null;
+  #lastPollOkAt: string | null = null;
+  #lastPollError: string | null = null;
+  readonly #handledCallbacks = new Set<string>();
   /** approval id -> the message with its buttons (so a web decision can update it). */
   readonly #approvalMessages = new Map<string, { chat: string; message_id: number }>();
   /** run id -> drafts saved, sent as cards once the run ends. */
@@ -104,9 +109,31 @@ export class TelegramBot {
     if (this.hub.studio) {
       this.hub.studio.onTelegramHdDone = (job, uploadId) => void this.#onTelegramHdDone(job, uploadId).catch((err) => console.error("[telegram] /post HD hook failed:", redactString(String(err))));
       this.hub.studio.onTelegramCaptionDone = (job, caption, error) => void this.#onTelegramCaptionDone(job, caption, error).catch((err) => console.error("[telegram] /post caption hook failed:", redactString(String(err))));
+      this.hub.studio.onBulkSetReady = (setId, ws) => {
+        if (ws !== "owner") return;
+        const rows = this.hub.db
+          .select()
+          .from(contentDrafts)
+          .where(and(eq(contentDrafts.workspace_id, ws), eq(contentDrafts.status, "draft")))
+          .all()
+          .filter((r) => r.meta?.set_id === setId);
+        if (rows.length) {
+          void this.#sendSetCard(setId, rows, "Bulk Quick Post").catch((err) =>
+            console.error("[telegram] bulk set card failed:", redactString(String(err))),
+          );
+        }
+      };
     }
     this.integrations.onTelegramChange(() => this.#restartPolling());
     this.#restartPolling();
+  }
+
+  get lastPollOkAt(): string | null {
+    return this.#lastPollOkAt;
+  }
+
+  get lastPollError(): string | null {
+    return this.#lastPollError;
   }
 
   stop(): void {
@@ -204,7 +231,14 @@ export class TelegramBot {
   ):
     | { kind: "approval" | "draft" | "set"; id: string; yes: boolean; queue?: boolean }
     | { kind: "quickpost"; id: string; action: "now" | "8pm" | "cancel" }
+    | { kind: "service"; name: string; action: "start" | "stop" | "restart" | "cancel" }
     | null {
+    const svcm = data.match(/^sv:(start|stop|restart|cancel):([A-Za-z0-9._-]{1,40}):([A-Za-z0-9_-]{12})$/);
+    if (svcm) {
+      const [, action, name, sig] = svcm as unknown as [string, "start" | "stop" | "restart" | "cancel", string, string];
+      if (!this.#verify(`sv:${name}`, action, sig)) return null;
+      return { kind: "service", name, action };
+    }
     const qm = data.match(/^q:([A-Za-z0-9_-]{3,40}):(now|8pm|cancel):([A-Za-z0-9_-]{12})$/);
     if (qm) {
       const [, id, action, sig] = qm as unknown as [string, string, "now" | "8pm" | "cancel", string];
@@ -228,6 +262,11 @@ export class TelegramBot {
 
   quickPostCallbackData(draftId: string, action: "now" | "8pm" | "cancel"): string {
     return `q:${draftId}:${action}:${this.#sign(`q:${draftId}`, action)}`;
+  }
+
+  serviceCallbackData(name: string, action: "start" | "stop" | "restart" | "cancel"): string {
+    if (name.length > 40) throw new Error("Service name too long for Telegram button (max 40 chars)");
+    return `sv:${action}:${name}:${this.#sign(`sv:${name}`, action)}`;
   }
 
   callbackData(approvalId: string, d: "y" | "n"): string {
@@ -422,6 +461,7 @@ export class TelegramBot {
     let backoff = 2000;
     while (!signal.aborted) {
       try {
+        this.#sentOffset = Math.max(this.#sentOffset, this.#offset);
         const updates = await this.#call<TgUpdate[]>(
           token,
           "getUpdates",
@@ -430,13 +470,17 @@ export class TelegramBot {
           signal,
         );
         backoff = 2000;
+        this.#lastPollOkAt = new Date().toISOString();
+        this.#lastPollError = null;
         for (const u of updates) {
           this.#offset = Math.max(this.#offset, u.update_id + 1);
           await this.handleUpdate(token, u).catch((err) => console.error("[telegram] update failed:", redactString(String(err))));
         }
       } catch (err) {
         if (signal.aborted) return;
-        console.error("[telegram] polling:", redactString(String(err)));
+        const msg = redactString(String(err));
+        this.#lastPollError = msg.slice(0, 160);
+        console.error("[telegram] polling:", msg);
         await Bun.sleep(backoff);
         backoff = Math.min(backoff * 2, 60_000);
       }
@@ -444,6 +488,7 @@ export class TelegramBot {
   }
 
   async handleUpdate(token: string, u: TgUpdate): Promise<void> {
+    this.#offset = Math.max(this.#offset, u.update_id + 1);
     const owner = this.integrations.telegram()?.chatId ?? "";
     if (u.message) {
       const msg = u.message;
@@ -457,6 +502,13 @@ export class TelegramBot {
       }
       if (chat !== owner) return;
       if (cmd === "/post") return this.#handlePostCommand(token, msg, text.slice(cmd.length).trim());
+      // Never await a potentially hung pm2 call inside the Telegram poll loop
+      if (cmd === "/services" || cmd === "/svcstart" || cmd === "/svcstop" || cmd === "/svcrestart") {
+        void this.#handleServiceCommand(cmd, text.slice(cmd.length).trim()).catch((err) =>
+          console.error("[telegram] service cmd failed:", redactString(String(err))),
+        );
+        return;
+      }
       if (cmd) return this.#command(cmd, text.slice(cmd.length).trim());
       const file = fileOf(msg);
       if (file && msg.media_group_id) return this.#collectAlbum(token, msg, file);
@@ -474,6 +526,20 @@ export class TelegramBot {
     if (parsed.kind === "draft") return this.#decideDraft(token, cq.id, cq.message, parsed.id, parsed.yes, !!parsed.queue);
     if (parsed.kind === "set") return this.#decideSet(token, cq.id, cq.message, parsed.id, parsed.yes);
     if (parsed.kind === "quickpost") return this.#decideQuickPost(token, cq.id, cq.message, parsed.id, parsed.action);
+    if (parsed.kind === "service") {
+      // Dedup callback ids (prevents replay after a self-restart) and never block the poll loop
+      const dedupKey = `${u.update_id}:${cq.id}`;
+      if (this.#handledCallbacks.has(dedupKey)) return;
+      this.#handledCallbacks.add(dedupKey);
+      if (this.#handledCallbacks.size > 200) {
+        const first = this.#handledCallbacks.values().next().value;
+        if (first) this.#handledCallbacks.delete(first);
+      }
+      void this.#decideService(token, cq.id, cq.message, parsed.name, parsed.action).catch((err) =>
+        console.error("[telegram] service callback failed:", redactString(String(err))),
+      );
+      return;
+    }
     let reply: string;
     try {
       ownApproval(this.hub.db, parsed.id, OWNER_WORKSPACE);
@@ -499,6 +565,9 @@ export class TelegramBot {
         const published = res.drafts.filter((d) => d.status === "published").length;
         const failed = res.drafts.filter((d) => !!d.publish_error).length;
         reply = `✅ Lulus semua (${res.decided_count} draf${published ? `, ${published} disiarkan` : ""}${failed ? `, ${failed} gagal` : ""})`;
+        if (res.past_time_count > 0) {
+          reply += `\n⚠️ ${res.past_time_count} draf lepas masa — tekan Publish now / jadual semula`;
+        }
       }
     } catch (err) {
       reply = `Not changed: ${(err as Error).message}`;
@@ -685,6 +754,95 @@ export class TelegramBot {
     if (state.project_id) return state.project_id;
     const withSite = this.hub.db.select({ id: projects.id, publish: projects.publish }).from(projects).where(and(eq(projects.enabled, true), eq(projects.workspace_id, OWNER_WORKSPACE))).all().filter((p) => p.publish?.info);
     return withSite.length === 1 ? withSite[0]!.id : null;
+  }
+
+  async #handleServiceCommand(cmd: string, arg: string): Promise<void> {
+    if (cmd === "/services") {
+      try {
+        const res = await this.hub.services.list();
+        if (!res.pm2_available) {
+          await this.notify("⚠️ PM2 is not available on this host.");
+          return;
+        }
+        const lines = res.services.map((s) => {
+          const icon = s.status === "online" ? "🟢" : s.status === "launching" || s.status === "stopping" ? "🟡" : "🔴";
+          const allow = res.config.allow.includes(s.name) ? "" : " (read-only)";
+          return `${icon} ${s.name}: ${s.status} · ↻${s.restarts}${allow}`;
+        });
+        await this.notify(lines.length ? `PM2 Services:\n${lines.join("\n")}` : "No PM2 services found.");
+      } catch (err) {
+        await this.notify(`⚠️ ${redactString((err as Error).message)}`);
+      }
+      return;
+    }
+    const action = cmd.slice(4) as "start" | "stop" | "restart"; // /svcstart -> start
+    const name = arg.trim();
+    if (!name) {
+      await this.notify(`Usage: ${cmd} <service-name>`);
+      return;
+    }
+    if (name.length > 40) {
+      await this.notify(`⚠️ Service name "${name.slice(0, 40)}…" exceeds 40 chars (Telegram button limit). Control it from the web UI.`);
+      return;
+    }
+    if (name === "myofis-hub" && action === "stop") {
+      await this.notify("⚠️ Stopping myofis-hub is not allowed (use /svcrestart myofis-hub instead).");
+      return;
+    }
+    try {
+      const res = await this.hub.services.list();
+      if (!res.config.allow.includes(name)) {
+        await this.notify(`🔒 ${name} is read-only. Enable it in MyOfis → Services → Settings first.`);
+        return;
+      }
+      await this.notify(`Confirm ${action.toUpperCase()} for ${name}?`, {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: `✅ ${action} ${name}`, callback_data: this.serviceCallbackData(name, action) },
+            { text: "❌ Cancel", callback_data: this.serviceCallbackData(name, "cancel") },
+          ]],
+        },
+      });
+    } catch (err) {
+      await this.notify(`⚠️ ${redactString((err as Error).message)}`);
+    }
+  }
+
+  async #decideService(
+    token: string,
+    callbackId: string,
+    message: { message_id: number; chat: { id: number } } | undefined,
+    name: string,
+    action: "start" | "stop" | "restart" | "cancel",
+  ): Promise<void> {
+    let reply: string;
+    if (action === "cancel") {
+      reply = `❌ Cancelled ${name}.`;
+    } else {
+      try {
+        // Before restarting myofis-hub, confirm the Telegram offset so the same callback is never replayed after boot.
+        // If that confirm fails (e.g. 409 because the long poll is running), the poll loop may already have sent
+        // a newer offset; otherwise refuse, or Telegram would replay this callback after boot and restart again.
+        let confirmed = true;
+        if (name === "myofis-hub" && action === "restart") {
+          const target = this.#offset;
+          confirmed = await this.#call(token, "getUpdates", { offset: target, timeout: 0 }, 5_000)
+            .then(() => true)
+            .catch(() => this.#sentOffset >= target);
+        }
+        const res = confirmed
+          ? await this.hub.services.act(name, action, "telegram")
+          : { ok: false, self_restart: false, error: "Could not confirm with Telegram, try again" };
+        reply = res.ok ? `✅ ${action} ${name}${res.self_restart ? " (restarting hub…)" : ""}` : `⚠️ Failed: ${redactString(res.error ?? "error")}`;
+      } catch (err) {
+        reply = `⚠️ Not allowed: ${redactString((err as Error).message)}`;
+      }
+    }
+    await this.#call(token, "answerCallbackQuery", { callback_query_id: callbackId, text: reply.slice(0, 190) }).catch(() => {});
+    if (message) {
+      await this.#call(token, "editMessageReplyMarkup", { chat_id: message.chat.id, message_id: message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+      await this.notify(reply, { reply_to_message_id: message.message_id });
+    }
   }
 
   async #command(cmd: string, arg: string): Promise<void> {

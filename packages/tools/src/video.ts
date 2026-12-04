@@ -40,6 +40,7 @@ import {
   type BrandKit,
 } from "@agent-office/shared";
 import { embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
+import { constants as osConstants, setPriority } from "node:os";
 import { scrubbedEnv } from "./safety.ts";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
 
@@ -332,10 +333,24 @@ interface Proc {
   log: string;
 }
 
-export async function spawn(argv: string[], cwd: string, signal: AbortSignal, onStdout?: (chunk: string) => void, timeoutMs = 60 * 60_000): Promise<Proc> {
+export async function spawn(
+  argv: string[],
+  cwd: string,
+  signal: AbortSignal,
+  onStdout?: (chunk: string) => void,
+  timeoutMs = 60 * 60_000,
+  lowerPriority = false,
+): Promise<Proc> {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn(argv, { cwd, env: scrubbedEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    if (lowerPriority && proc.pid) {
+      try {
+        setPriority(proc.pid, osConstants.priority.PRIORITY_LOW);
+      } catch {
+        // ignore if OS/container disallows priority change
+      }
+    }
   } catch (err) {
     throw new ToolDenied(`could not start ${argv[0]}: ${(err as Error).message}. Install ffmpeg on the runner PC (ffmpeg.org) and restart the runner.`);
   }
@@ -949,7 +964,7 @@ export const HD_PRESET: Record<HdTarget, VideoPresetId> = {
   whatsapp_status: "whatsapp_v",
 };
 
-/** Detect silence midpoints first, then scene changes, as preferred Story split points near 60 s (039 review #4). */
+/** Detect silence midpoints and scene changes separately so `storyParts` tries silences first, then scene changes (040 re-review #5). */
 export async function detectStoryCutPoints(
   bin: string,
   inputFile: string,
@@ -957,31 +972,35 @@ export async function detectStoryCutPoints(
   signal: AbortSignal,
   duration: number,
   inputFormat?: "mov" | "matroska",
-): Promise<number[]> {
+  opts: { lowerPriority?: boolean; hasAudio?: boolean } = {},
+): Promise<{ silences: number[]; scenes: number[] }> {
+  const lower = Boolean(opts.lowerPriority);
   const silences: number[] = [];
-  try {
-    const args = [
-      bin,
-      "-hide_banner",
-      "-nostdin",
-      ...(inputFormat ? ["-f", inputFormat] : []),
-      "-i",
-      inputFile,
-      "-vn",
-      "-af",
-      "silencedetect=n=-30dB:d=0.3",
-      "-f",
-      "null",
-      "-",
-    ];
-    const r = await spawn(args, cwd, signal, undefined, 120_000);
-    if (r.code === 0) {
-      for (const s of parseSilences(r.stderr, duration)) {
-        silences.push(Math.round(((s.s + s.e) / 2) * 1000) / 1000);
+  if (opts.hasAudio !== false) {
+    try {
+      const args = [
+        bin,
+        "-hide_banner",
+        "-nostdin",
+        ...(inputFormat ? ["-f", inputFormat] : []),
+        "-i",
+        inputFile,
+        "-vn",
+        "-af",
+        "silencedetect=n=-30dB:d=0.3",
+        "-f",
+        "null",
+        "-",
+      ];
+      const r = await spawn(args, cwd, signal, undefined, 120_000, lower);
+      if (r.code === 0) {
+        for (const s of parseSilences(r.stderr, duration)) {
+          silences.push(Math.round(((s.s + s.e) / 2) * 1000) / 1000);
+        }
       }
+    } catch {
+      /* ignore silence detection failure */
     }
-  } catch {
-    /* ignore silence detection failure */
   }
   const scenes: number[] = [];
   try {
@@ -999,7 +1018,7 @@ export async function detectStoryCutPoints(
       "null",
       "-",
     ];
-    const r = await spawn(args, cwd, signal, undefined, 120_000);
+    const r = await spawn(args, cwd, signal, undefined, 120_000, lower);
     if (r.code === 0) {
       for (const m of r.stderr.matchAll(/pts_time:([\d.]+)/g)) {
         const t = Math.round(Number(m[1]) * 1000) / 1000;
@@ -1011,8 +1030,7 @@ export async function detectStoryCutPoints(
   } catch {
     /* ignore scene detection failure */
   }
-  // Silence points first, then scene-change points (storyParts prefers earlier/closer cuts)
-  return [...silences, ...scenes];
+  return { silences, scenes };
 }
 
 /** Compute exact output frame dimensions (even pixels) for a target preset + source probe. Pure. */
@@ -1338,9 +1356,9 @@ async function runVideoHd(
   const base = name.replace(/\.[^.]+$/, "").replace(/[^\w.-]+/g, "_").slice(0, 60) || `video-${video}`;
   const outBase = `${base}${HD_SUFFIX[target]}`;
 
-  // Story > 60 s: split into ≤ 60 s parts using silence cut points when available
+  // Story > 60 s: split into ≤ 60 s parts using silence cut points first, then scene changes (works for silent videos too)
   if (target === "story" && before.duration > STORY_MAX_SECONDS) {
-    const cuts = before.has_audio ? await detectStoryCutPoints(bin, file, dir, ctx.signal, before.duration) : [];
+    const cuts = await detectStoryCutPoints(bin, file, dir, ctx.signal, before.duration, undefined, { hasAudio: before.has_audio });
     const segs = storyParts(before.duration, cuts);
     const files: HdFileOutput[] = [];
     for (let idx = 0; idx < segs.length; idx++) {

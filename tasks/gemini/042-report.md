@@ -165,3 +165,51 @@ packages\shared\test\social.test.ts:
  147 expect() calls
 Ran 14 tests across 2 files. [3.88s]
 ```
+
+## Re-review (Claude, 2026-12-04) — 041 + 042 fixes pass, small follow-ups
+All 14 items (042 #1–9, 041 #1–5) are fixed; nothing posts to the wrong account, without approval, twice, or across
+rooms. Tests 37/37. Follow-ups (do them together with `047-048-review.md`):
+1. **Medium — stale ComfyUI pid can kill another program** (`packages/tools/src/comfy.ts:209-235`): after a hard kill
+   + reboot the pid may be the owner's game. Kill only if `/system_stats` answers on the stored port **and** the pid's
+   command line contains ComfyUI's `main.py`; otherwise just delete the pid file.
+2. **Medium — "Lulus semua" silently leaves past-time drafts unposted** (`core.ts:414`, `telegram.ts:548`): reply
+   "N draf lepas masa — tekan Publish now / jadual semula" (and show it in DraftsView).
+3. **Medium — game check gaps** (`comfy.ts:459-462`, `shared/comfy.ts:139`): record the VRAM baseline after `/free`
+   also when a generation fails/aborts; cap the baseline at (VRAM used before start + 1,500 MB) so a game started
+   mid-generation is still counted.
+4. Low — an unparseable or > 60-day `proposed_publish_at` is treated like a past time (approve, do not post), never
+   "post now" and never a throw mid-set (`core.ts:402-406`, `content.ts:56`); validate it in `save_draft`
+   (`tools/content.ts:141`) with `.datetime({offset:true})`.
+5. Low — auto-publish keeps a suggested time ≥ 1 min ahead as `publish_at` (`core.ts:1042`).
+6. Low — before going live, reject/re-create pending sets made before the fix (bare `set_id`s like "week"): add a
+   one-time note on the Drafts page or a migration that rejects them.
+
+## Fixes after review (2026-12-04 — Re-review follow-ups #1–6)
+- **Item 1 (Medium — stale ComfyUI PID guard):**
+  - `packages/tools/src/comfy.ts:110-137, 232-270`: `cleanupStalePid` is now async and only kills a stale PID when `/system_stats` answers 200 on the stored port **and** the PID's command line contains ComfyUI's `main.py`; otherwise it only deletes the pid file (protecting recycled game/app PIDs).
+- **Item 2 (Medium — "Lulus semua" past-time drafts notice):**
+  - `apps/hub/src/core.ts:385-427`, `apps/hub/src/http.ts:1305-1309`, `apps/hub/src/telegram.ts:564-572`, `apps/web/src/api/http.ts:543-544`, `apps/web/src/views/DraftsView.vue:75-95, 160-161`: `decideDraftSet` returns `past_time_count`; Telegram replies with `⚠️ N draf lepas masa — tekan Publish now / jadual semula`, and `DraftsView.vue` displays the same notice banner.
+- **Item 3 (Medium — game check gaps on fail/abort & mid-generation game launch):**
+  - `packages/tools/src/comfy.ts:440-505`: records `preStartVramMb` before starting generation, moves `/free` + post-generation VRAM baseline recording into `finally` (so failed/aborted runs also release models and record baseline), and caps `baselineVramMb` at `preStartVramMb + 1500` MB so a game launched mid-generation is still detected.
+- **Item 4 (Low — unparseable / > 60-day `proposed_publish_at`):**
+  - `apps/hub/src/core.ts:401-420`: unparseable, past, or > 60-day `proposed_publish_at` is treated as past time (approved without posting, counted in `past_time_count`, never throwing mid-set).
+  - `packages/tools/src/content.ts:141`: `save_draft` validates `proposed_publish_at` with `z.string().datetime({ offset: true }).max(40).optional()`.
+- **Item 5 (Low — auto-publish preserves future `proposed_publish_at`):**
+  - `apps/hub/src/core.ts:1040-1055`: `#autoPublish` keeps a valid suggested time (≥ 1 min and ≤ 60 days ahead) as `publish_at` instead of posting immediately.
+- **Item 6 (Low — legacy bare `set_id` note on Drafts page):**
+  - `apps/web/src/views/DraftsView.vue:96-98, 173-176`: pending set cards whose `set_id` lacks `:` display a warning note instructing the owner to reject and re-create the set before posting.
+- **New tests added:**
+  - `packages/tools/test/comfy.test.ts`: stale PID with non-ComfyUI cmdline (`Cyberpunk2077.exe`) is NOT killed while `main.py` + `/system_stats` IS killed; `042 re-review #3: failed generation still calls /free + records baseline, and caps baseline at preStartVram + 1500 MB`.
+  - `apps/hub/test/social-all-platforms.test.ts`: `042 re-review #2, #4, #5: past/unparseable/>60d proposed_publish_at approved without throwing or posting (past_time_count reported); save_draft datetime({offset:true}) validation`.
+- **Raw verification output:**
+```text
+$ bun test apps/hub/test/social-all-platforms.test.ts packages/tools/test/comfy.test.ts
+ 12 pass
+ 0 fail
+ 124 expect() calls
+Ran 12 tests across 2 files. [6.61s]
+
+$ bun run typecheck -> exit 0
+$ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
+$ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
+```

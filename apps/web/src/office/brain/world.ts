@@ -2,7 +2,6 @@ import { dayKey, type OfficeState } from "@agent-office/shared";
 import { hashString, outfitFor } from "../art/characters.ts";
 import type { Facing, OfficeLayout, Place } from "../map/tmj.ts";
 import { Pathfinder } from "./path.ts";
-import { clipSpeechBubble } from "../../chat/chatThreadHelpers.ts";
 import {
   busyFamilies,
   intentStep,
@@ -69,8 +68,171 @@ export interface CharacterSnapshot {
   held: boolean;
   /** Your own character (id "me"). */
   isMe: boolean;
-  /** Temporary speech bubble text (e.g. recent chat reply, ~60 chars max). */
+  /** Temporary speech bubble text (≤ 80 chars, word-boundary clipped) when visible as a full bubble. */
   speechText?: string | null;
+  /** True when the agent has a recent reply demoted to a small "💬" chip (tap to reveal for 6 s). */
+  speechChip?: boolean;
+  /** Horizontal sideways shift (in tile units, -1..1) for a 💬 chip so it never overlaps a visible bubble. */
+  speechChipOffsetX?: number;
+  /** True when the agent is actively working (used by 3D scene for always-on nameplates & green monitor glow). */
+  working?: boolean;
+  /** Whether the scene should draw this character's name label (decided by the brain). */
+  showName?: boolean;
+}
+
+export interface CharacterViewContext {
+  selected?: string | null;
+  hover?: string | null;
+  zoomSteps?: number;
+}
+
+export type ScreenGlow = "working" | "alert" | "off";
+
+/** Pure helper: decide whether a character's name label should be shown. */
+export function shouldShowName(
+  c: { id: string; working?: boolean; needsApproval: boolean; isMe?: boolean },
+  view: CharacterViewContext = {},
+): boolean {
+  const { selected = null, hover = null, zoomSteps = 0 } = view;
+  return (
+    c.id === selected ||
+    c.id === hover ||
+    !!c.working ||
+    c.needsApproval ||
+    zoomSteps >= 2 ||
+    (!!c.isMe && !hover && !selected)
+  );
+}
+
+export type TimeOfDayPeriod = "morning" | "day" | "evening" | "night";
+export interface TimeOfDayTint {
+  period: TimeOfDayPeriod;
+  sunColor: string;
+  sunIntensity: number;
+  hemiSky: string;
+  hemiGround: string;
+  hemiIntensity: number;
+  bgLight: string;
+  bgDark: string;
+}
+
+/** Pure KL (Asia/Kuala_Lumpur) time-of-day lighting tint (Task 070). */
+export function klTimeOfDayTint(at: Date | number = Date.now()): TimeOfDayTint {
+  const date = typeof at === "number" ? new Date(at) : at;
+  const hourStr = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kuala_Lumpur",
+    hour: "2-digit",
+    hour12: false,
+  }).format(date);
+  const hour = Number(hourStr) % 24;
+  if (hour >= 6 && hour <= 10) {
+    return {
+      period: "morning",
+      sunColor: "#ffe5c0",
+      sunIntensity: 2.15,
+      hemiSky: "#fff6e5",
+      hemiGround: "#d8c7b0",
+      hemiIntensity: 1.55,
+      bgLight: "#f6eee0",
+      bgDark: "#1b2420",
+    };
+  }
+  if (hour >= 11 && hour <= 16) {
+    return {
+      period: "day",
+      sunColor: "#fff5e6",
+      sunIntensity: 2.25,
+      hemiSky: "#fffaf2",
+      hemiGround: "#d8c9b4",
+      hemiIntensity: 1.6,
+      bgLight: "#f3ede3",
+      bgDark: "#1b2622",
+    };
+  }
+  if (hour >= 17 && hour <= 19) {
+    return {
+      period: "evening",
+      sunColor: "#ffd0a1",
+      sunIntensity: 2.0,
+      hemiSky: "#ffe8d1",
+      hemiGround: "#cdb8a0",
+      hemiIntensity: 1.45,
+      bgLight: "#f1e5d6",
+      bgDark: "#1f2226",
+    };
+  }
+  return {
+    period: "night",
+    sunColor: "#c8dcff",
+    sunIntensity: 1.75,
+    hemiSky: "#d9e6fa",
+    hemiGround: "#9aa8be",
+    hemiIntensity: 1.35,
+    bgLight: "#e7ecf3",
+    bgDark: "#131922",
+  };
+}
+
+/** Clip speech bubble text to ≤ maxChars (default 80) on a word boundary with "…". Pure. */
+export function clipSpeech80(raw: string, maxChars = 80): string {
+  const text = raw.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  if (text.length <= maxChars) return text;
+  const slice = text.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+/**
+ * Resolve which speech bubbles show as full text vs. demoted "💬" chips (Task 070 / 072).
+ * - At most `maxVisible` (3) full bubbles at once (newest `seq` wins).
+ * - Two agents closer than `minDistPx` (~1.5 tiles = 24 px): the older becomes a chip.
+ * - Each chip is also checked against visible bubbles' drawn positions (bubble height ≈ 1.2 tiles = 19.2 px
+ *   above the feet); if it overlaps, shift the chip sideways by up to 1 tile (`chipOffsets`).
+ */
+export function resolveSpeechBubbles(
+  entries: { id: string; x: number; y: number; text: string; seq: number }[],
+  maxVisible = 3,
+  minDistPx = 24,
+): { visible: Map<string, string>; chips: Set<string>; chipOffsets: Map<string, number> } {
+  const sorted = [...entries].sort((a, b) => b.seq - a.seq);
+  const visible = new Map<string, string>();
+  const placed: { x: number; y: number }[] = [];
+  const chips = new Set<string>();
+  const chipEntries: { id: string; x: number; y: number }[] = [];
+  for (const e of sorted) {
+    const collides = placed.some((p) => Math.hypot(p.x - e.x, p.y - e.y) < minDistPx);
+    if (visible.size < maxVisible && !collides) {
+      visible.set(e.id, e.text);
+      placed.push({ x: e.x, y: e.y });
+    } else {
+      chips.add(e.id);
+      chipEntries.push({ id: e.id, x: e.x, y: e.y });
+    }
+  }
+  const BUBBLE_HEIGHT_PX = 1.2 * T; // ~19.2 px above feet
+  const chipOffsets = new Map<string, number>();
+  for (const c of chipEntries) {
+    const cy = c.y - BUBBLE_HEIGHT_PX;
+    const overlapsAt = (offsetTiles: number) => {
+      const cx = c.x + offsetTiles * T;
+      return placed.some((p) => {
+        const py = p.y - BUBBLE_HEIGHT_PX;
+        return Math.abs(cx - p.x) < minDistPx && Math.abs(cy - py) < minDistPx;
+      });
+    };
+    if (overlapsAt(0)) {
+      if (!overlapsAt(1)) chipOffsets.set(c.id, 1);
+      else if (!overlapsAt(-1)) chipOffsets.set(c.id, -1);
+      else {
+        // Pick whichever side (±1 tile) increases distance from the nearest visible bubble
+        const nearest = placed.reduce((best, p) => (Math.hypot(p.x - c.x, p.y - c.y) < Math.hypot(best.x - c.x, best.y - c.y) ? p : best), placed[0]!);
+        chipOffsets.set(c.id, c.x >= nearest.x ? 1 : -1);
+      }
+    }
+  }
+  return { visible, chips, chipOffsets };
 }
 
 export type RackState = "on" | "off" | "error";
@@ -127,16 +289,21 @@ export class OfficeWorld {
   #notes = 0;
   #racks: RackState[] = [];
   #lamp: LampState = "warn";
-  /** Speech bubbles active over agents (text + expiry). */
-  #speechBubbles = new Map<string, { text: string; expiresAt: number }>();
+  /** Speech bubbles active over agents (text + 6 s bubble expiry + 60 s chip expiry + monotonic recency seq). */
+  #speechBubbles = new Map<string, { text: string; expiresAt: number; chipExpiresAt: number; demoted: boolean; seq: number }>();
+  #speechSeq = 0;
+  #lastIdleSlot = -1;
+  /** Wall-clock ms when this world was created (only runs ending after createdAtMs - 5 s may speak). */
+  readonly #createdAtMs: number;
   /** IDs of done runs already processed for speech bubbles, so old runs don't pop up bubbles. */
   #seenChatRuns = new Set<string>();
   /** Your own character, walking where you tap (not an agent: reconcile never touches it). */
   #me: Char | null = null;
 
-  constructor(layout: OfficeLayout, looks?: readonly string[]) {
+  constructor(layout: OfficeLayout, looks?: readonly string[], nowFn: () => number = () => Date.now()) {
     this.layout = layout;
     this.#looks = looks;
+    this.#createdAtMs = nowFn();
     this.#path = new Pathfinder(layout);
     for (const p of layout.places) {
       this.#places.set(p.id, p);
@@ -164,25 +331,92 @@ export class OfficeWorld {
   update(dtMs: number): void {
     this.#t += dtMs;
     for (const [id, s] of this.#speechBubbles) {
-      if (this.#t >= s.expiresAt) this.#speechBubbles.delete(id);
+      const limit = s.demoted ? s.chipExpiresAt : s.expiresAt;
+      if (this.#t >= limit) this.#speechBubbles.delete(id);
     }
-    if (this.#state && this.#t - this.#lastReconcile >= RECONCILE_MS) this.#reconcile(false);
+    const idleSlot = Math.floor(this.#t / 25_000);
+    const idleDue = idleSlot !== this.#lastIdleSlot;
+    if (this.#state && (idleDue || this.#t - this.#lastReconcile >= RECONCILE_MS)) {
+      this.#lastIdleSlot = idleSlot;
+      this.#reconcile(false);
+    }
     for (const ch of this.#chars.values()) this.#tick(ch, dtMs);
     if (this.#me) this.#tick(this.#me, dtMs);
     for (const [id, ch] of this.#chars) if (ch.phase === "gone") this.#chars.delete(id);
   }
 
-  /** Show a temporary speech bubble over an agent for durationMs (default 6000 ms). */
+  /** Show a temporary speech bubble over an agent for durationMs (default 6000 ms; demoted 💬 chips last 60 s). */
   saySpeech(agentId: string, text: string, durationMs = 6000): void {
-    const clean = clipSpeechBubble(text, 60);
+    const clean = clipSpeech80(text, 80);
     if (!clean) return;
-    this.#speechBubbles.set(agentId, { text: clean, expiresAt: this.#t + durationMs });
+    this.#speechBubbles.set(agentId, {
+      text: clean,
+      expiresAt: this.#t + durationMs,
+      chipExpiresAt: this.#t + Math.max(60_000, durationMs),
+      demoted: false,
+      seq: ++this.#speechSeq,
+    });
   }
 
-  characters(): CharacterSnapshot[] {
+  /** Promote a demoted "💬" chip to a visible speech bubble for 6 s (when tapped). */
+  revealSpeech(agentId: string, durationMs = 6000): boolean {
+    const cur = this.#speechBubbles.get(agentId);
+    if (!cur) return false;
+    cur.seq = ++this.#speechSeq;
+    cur.demoted = false;
+    cur.expiresAt = this.#t + durationMs;
+    cur.chipExpiresAt = Math.max(cur.chipExpiresAt, this.#t + 60_000);
+    return true;
+  }
+
+  /** Bounding box (in tile units) of all present characters + occupied desks, for 3D camera framing. */
+  focusBounds(): { minX: number; maxX: number; minY: number; maxY: number } {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    const include = (tx: number, ty: number) => {
+      minX = Math.min(minX, tx);
+      maxX = Math.max(maxX, tx);
+      minY = Math.min(minY, ty);
+      maxY = Math.max(maxY, ty);
+    };
+    for (const ch of this.#chars.values()) {
+      if (ch.phase !== "in") continue;
+      include(ch.x / T, ch.y / T);
+    }
+    if (this.#me) include(this.#me.x / T, this.#me.y / T);
+    for (const deskId of this.#desks.values()) {
+      const p = this.#places.get(deskId);
+      if (p) include(p.tx + 0.5, p.ty - 1);
+    }
+    if (!Number.isFinite(minX)) {
+      const dz = this.layout.zones.desks;
+      if (dz) return { minX: dz.x / T, maxX: (dz.x + dz.w) / T, minY: dz.y / T, maxY: (dz.y + dz.h) / T };
+      return { minX: 0, maxX: this.layout.width, minY: 0, maxY: this.layout.height };
+    }
+    return {
+      minX: Math.max(0, minX - 2),
+      maxX: Math.min(this.layout.width, maxX + 2),
+      minY: Math.max(0, minY - 2),
+      maxY: Math.min(this.layout.height, maxY + 2),
+    };
+  }
+
+  characters(view: CharacterViewContext = {}): CharacterSnapshot[] {
     const chatting = this.#chatters();
     const near = this.nearMe();
     const all = [...this.#chars.values(), ...(this.#me ? [this.#me] : [])];
+    const speechEntries: { id: string; x: number; y: number; text: string; seq: number }[] = [];
+    for (const ch of all) {
+      const s = this.#speechBubbles.get(ch.id);
+      if (s && ch.alpha > 0.1) speechEntries.push({ id: ch.id, x: ch.x, y: ch.y, text: s.text, seq: s.seq });
+    }
+    const resolvedSpeech = resolveSpeechBubbles(speechEntries, 3, 24);
+    for (const id of resolvedSpeech.chips) {
+      const s = this.#speechBubbles.get(id);
+      if (s) s.demoted = true;
+    }
     return all.map((ch) => {
       const step = ch.step;
       const at = ch.arrived && step;
@@ -192,7 +426,11 @@ export class OfficeWorld {
       if (!seated && pose !== "hand") pose = "stand";
       // the agent next to you turns to look at you
       const facing = near === ch.id && this.#me && !seated && ch.arrived ? faceTowards(ch, this.#me) : ch.facing;
-      const speech = this.#speechBubbles.get(ch.id);
+      const visibleText = resolvedSpeech.visible.get(ch.id) ?? null;
+      const isChip = resolvedSpeech.chips.has(ch.id);
+      const isWorking = ch.id !== ME_ID && this.#state?.agents[ch.id]?.activity === "working";
+      const needsApproval = ch.id !== ME_ID && ch.intent.bubble === "alert";
+      const isMe = ch.id === ME_ID;
       return {
         id: ch.id,
         name: ch.name,
@@ -207,10 +445,14 @@ export class OfficeWorld {
         carrying: !!step?.carrying && !ch.arrived,
         effect: at && !ch.held ? step.effect : null,
         alpha: ch.alpha,
-        needsApproval: ch.id !== ME_ID && ch.intent.bubble === "alert",
+        needsApproval,
         held: ch.held,
-        isMe: ch.id === ME_ID,
-        speechText: speech ? speech.text : null,
+        isMe,
+        speechText: visibleText,
+        speechChip: isChip,
+        speechChipOffsetX: resolvedSpeech.chipOffsets.get(ch.id) ?? 0,
+        working: isWorking,
+        showName: shouldShowName({ id: ch.id, working: isWorking, needsApproval, isMe }, view),
       };
     });
   }
@@ -222,6 +464,17 @@ export class OfficeWorld {
       const ch = this.#chars.get(agentId);
       const n = Number(placeId.replace(/^desk-/, ""));
       if (Number.isFinite(n)) out.set(n, ch && ch.phase === "in" ? ch.intent.screen : "off");
+    }
+    return out;
+  }
+
+  /** Desk number (1-based) -> monitor glow state for 3D scene ("working" | "alert" | "off"). */
+  screenGlows(): Map<number, ScreenGlow> {
+    const out = new Map<number, ScreenGlow>();
+    for (const [desk, kind] of this.screens()) {
+      if (kind === "alert") out.set(desk, "alert");
+      else if (kind === "code" || kind === "browser") out.set(desk, "working");
+      else out.set(desk, "off");
     }
     return out;
   }
@@ -448,20 +701,16 @@ export class OfficeWorld {
       this.#trayBase = Object.values(state.runs).filter((r) => r.status === "done" && r.ended_at && dayKey(r.ended_at) === today).length;
     }
 
-    // track completed chat runs and trigger speech bubbles
-    if (first) {
-      for (const r of Object.values(state.runs)) {
-        if (r.status === "done") this.#seenChatRuns.add(r.id);
-      }
-    } else {
-      for (const r of Object.values(state.runs)) {
-        if (r.status === "done" && !this.#seenChatRuns.has(r.id)) {
-          this.#seenChatRuns.add(r.id);
-          const job = state.jobs[r.job_id];
-          if (job && job.type === "chat" && r.output?.trim()) {
-            this.saySpeech(r.agent_id, r.output, 6000);
-          }
-        }
+    // track completed chat runs and trigger speech bubbles ONLY for runs ending after world creation (-5 s grace; Task 070 #1)
+    for (const r of Object.values(state.runs)) {
+      if (r.status !== "done" || this.#seenChatRuns.has(r.id)) continue;
+      this.#seenChatRuns.add(r.id);
+      if (first) continue;
+      const endedMs = r.ended_at ? Date.parse(r.ended_at) : Number.NaN;
+      if (!Number.isFinite(endedMs) || endedMs < this.#createdAtMs - 5_000) continue;
+      const job = state.jobs[r.job_id];
+      if (job && job.type === "chat" && r.output?.trim()) {
+        this.saySpeech(r.agent_id, r.output, 6000);
       }
     }
     if (this.#seenChatRuns.size > 200) {
@@ -481,18 +730,48 @@ export class OfficeWorld {
     }
 
     const queued = new Set(Object.values(state.jobs).filter((j) => j.status === "queued").map((j) => j.agent_id));
+    // Task 070 #4: distribute idle agents so at most 3 are in pantry and at most 3 in library; the rest sit at their home desk
+    const idleIds = this.#agents
+      .filter((a) => {
+        if (!a.enabled) return false;
+        const v = state.agents[a.id];
+        if (v?.activity === "away" || v?.activity === "working" || v?.activity === "waiting_approval") return false;
+        if (queued.has(a.id) && !state.paused) return false;
+        return true;
+      })
+      .map((a) => a.id)
+      .sort((a, b) => a.localeCompare(b));
+    const idleRotate = idleIds.length > 6 ? Math.floor(this.#t / 25_000) % idleIds.length : 0;
+    const rotatedIdle = idleRotate ? [...idleIds.slice(idleRotate), ...idleIds.slice(0, idleRotate)] : idleIds;
+    const idleZoneOf = new Map<string, "pantry" | "library" | "desk">();
+    rotatedIdle.forEach((id, idx) => {
+      if (idx < 3) idleZoneOf.set(id, "pantry");
+      else if (idx < 6) idleZoneOf.set(id, "library");
+      else idleZoneOf.set(id, "desk");
+    });
+
     const seen = new Set<string>();
     for (const agent of this.#agents) {
       seen.add(agent.id);
       const view = state.agents[agent.id];
       const runnerOnline = !!agent.external || (agent.runner_id ? !!state.runners[agent.runner_id]?.online : anyOnline);
-      const intent = steadyIntent(agent, view, {
+      const rawIntent = steadyIntent(agent, view, {
         desk: this.#desks.get(agent.id) ?? null,
         runnerOnline,
         inMeeting: inMeeting.has(agent.id),
         hasQueuedJob: queued.has(agent.id),
         paused: state.paused,
       });
+      const idleSpot = idleZoneOf.get(agent.id);
+      const deskId = this.#desks.get(agent.id);
+      const intent: Intent =
+        idleSpot === "desk"
+          ? deskId
+            ? { ...rawIntent, target: { place: deskId }, pose: "sit" }
+            : { ...rawIntent, target: { zone: "meeting_room" }, pose: "sit" }
+          : idleSpot === "library"
+            ? { ...rawIntent, target: { zone: "library" }, pose: "stand" }
+            : rawIntent;
       const look = outfitFor(agent, this.#looks);
       let ch = this.#chars.get(agent.id);
       if (!ch || ch.phase === "gone") {
@@ -748,22 +1027,23 @@ function pathLength(x: number, y: number, path: { x: number; y: number }[]): num
 }
 
 /**
- * Desk per agent, stable: agents with desk_x/desk_y set get the nearest free
- * desk to that tile, everyone else the first free desk in list order.
+ * Desk per agent, stable by agent id order: agents with desk_x/desk_y set get the nearest free
+ * desk to that tile, everyone else gets the next free desk in stable id order.
  */
 export function assignDesks(agents: AgentInfo[], layout: OfficeLayout): Map<string, string> {
   const desks = layout.places.filter((p) => p.kind === "desk");
   const free = new Set(desks.map((d) => d.id));
   const out = new Map<string, string>();
-  for (const a of agents.filter((x) => x.desk_x || x.desk_y)) {
+  const pinned = agents.filter((x) => x.desk_x || x.desk_y).sort((a, b) => a.id.localeCompare(b.id));
+  for (const a of pinned) {
     const best = desks.filter((d) => free.has(d.id)).sort((p, q) => Math.hypot(p.tx - a.desk_x, p.ty - a.desk_y) - Math.hypot(q.tx - a.desk_x, q.ty - a.desk_y))[0];
     if (best) {
       out.set(a.id, best.id);
       free.delete(best.id);
     }
   }
-  for (const a of agents) {
-    if (out.has(a.id)) continue;
+  const rest = agents.filter((x) => !out.has(x.id)).sort((a, b) => a.id.localeCompare(b.id));
+  for (const a of rest) {
     const d = desks.find((x) => free.has(x.id));
     if (!d) continue;
     out.set(a.id, d.id);

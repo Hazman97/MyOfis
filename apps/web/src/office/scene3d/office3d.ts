@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { CSS2DObject, CSS2DRenderer } from "three/examples/jsm/renderers/CSS2DRenderer.js";
 import { OUTFITS, type Outfit } from "../art/characters.ts";
-import type { CharacterSnapshot } from "../brain/world.ts";
+import { klTimeOfDayTint, type CharacterSnapshot } from "../brain/world.ts";
 import type { OfficeGame, OfficeGameOptions } from "../scene/game.ts";
 import { buildPerson, posePerson, type Person } from "./character.ts";
 import { box, buildChair, buildFurniture, mat } from "./furniture.ts";
@@ -22,8 +22,15 @@ const DRAG_PX = 6;
 const PAN_PX = 4;
 const LONG_PRESS_MS = 500;
 const BLUR_FPS = 30;
-/** The opening view and the centre button: 1.25² = two zoom-in steps from fitting the whole office. */
-const DEFAULT_ZOOM = 1.25 ** 2;
+/** Default zoom on top of the people+desks focus bounds: one step closer than fitting them. */
+const DEFAULT_FOCUS_ZOOM = 1.25;
+const ZOOM_STORAGE_KEY = "office.zoom.3d";
+const ROOM_PLATES: { zone: string; label: string }[] = [
+  { zone: "pantry", label: "Pantry" },
+  { zone: "meeting_room", label: "Meeting room" },
+  { zone: "library", label: "Library" },
+  { zone: "server_room", label: "Server room" },
+];
 const KEYS: Record<string, "up" | "down" | "left" | "right"> = {
   ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down", ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right",
 };
@@ -51,11 +58,39 @@ interface CharView {
   label: HTMLDivElement;
   bubble: HTMLDivElement;
   speechBubble: HTMLDivElement;
+  speechChip: HTMLButtonElement;
   /** Shown / hidden through `visible`: CSS2DRenderer rewrites the element's display every frame. */
   labelObj: CSS2DObject;
   bubbleObj: CSS2DObject;
   speechBubbleObj: CSS2DObject;
+  speechChipObj: CSS2DObject;
   last: CharacterSnapshot | null;
+}
+
+function makeFloorTexture(baseHex: string, lineHex: string): THREE.CanvasTexture | null {
+  try {
+    const c = document.createElement("canvas");
+    c.width = 64;
+    c.height = 64;
+    const g = c.getContext("2d");
+    if (!g) return null;
+    g.fillStyle = baseHex;
+    g.fillRect(0, 0, 64, 64);
+    g.strokeStyle = lineHex;
+    g.lineWidth = 1;
+    g.strokeRect(0.5, 0.5, 63, 63);
+    g.fillStyle = "rgba(255,255,255,0.08)";
+    g.fillRect(2, 2, 30, 30);
+    g.fillStyle = "rgba(0,0,0,0.03)";
+    g.fillRect(34, 34, 28, 28);
+    const tex = new THREE.CanvasTexture(c);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  } catch {
+    return null;
+  }
 }
 
 export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): OfficeGame {
@@ -80,15 +115,26 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
   parent.appendChild(labels.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(PALETTE.background);
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 400);
   const viewDir = new THREE.Vector3(1, 1.25, 1.35).normalize();
-  const target = center.clone();
-  // 0 = the default view: two zoom steps in from "whole office" (owner's choice: desks big enough to see)
-  let zoom = 0;
+  const initialFocus = () => {
+    const b = o.world.focusBounds();
+    return new THREE.Vector3((b.minX + b.maxX) / 2, 0, (b.minY + b.maxY) / 2);
+  };
+  const target = initialFocus();
+  const readStoredZoomSteps = (): number => {
+    try {
+      const v = Number(localStorage.getItem(ZOOM_STORAGE_KEY));
+      return Number.isFinite(v) && v >= -4 && v <= 8 ? v : 0;
+    } catch {
+      return 0;
+    }
+  };
+  let zoomSteps = readStoredZoomSteps();
   let fitZoom = 1;
 
-  scene.add(new THREE.HemisphereLight("#fffaf2", "#d8c9b4", 1.6));
+  const hemi = new THREE.HemisphereLight("#fffaf2", "#d8c9b4", 1.6);
+  scene.add(hemi);
   const sun = new THREE.DirectionalLight("#fff3e2", 2.2);
   sun.position.set(center.x - 14, 30, center.z + 18);
   sun.target.position.copy(center);
@@ -103,8 +149,35 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
   sun.shadow.radius = 4;
   scene.add(sun, sun.target);
 
+  const applyTimeOfDay = () => {
+    const tint = klTimeOfDayTint(Date.now());
+    const dark = document.documentElement.classList.contains("dark");
+    scene.background = new THREE.Color(dark ? tint.bgDark : tint.bgLight);
+    sun.color.set(tint.sunColor);
+    sun.intensity = dark ? tint.sunIntensity * 0.92 : tint.sunIntensity;
+    hemi.color.set(tint.hemiSky);
+    hemi.groundColor.set(tint.hemiGround);
+    hemi.intensity = dark ? tint.hemiIntensity * 0.9 : tint.hemiIntensity;
+  };
+  applyTimeOfDay();
+  const todTimer = setInterval(applyTimeOfDay, 60_000);
+  const themeMo = new MutationObserver(applyTimeOfDay);
+  themeMo.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+  const reducedMotionMq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+  let reducedMotion = !!reducedMotionMq?.matches;
+  const onMotionChange = (e: MediaQueryListEvent) => {
+    reducedMotion = e.matches;
+  };
+  reducedMotionMq?.addEventListener?.("change", onMotionChange);
+
   // ---------------------------------------------------------------- the room
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), mat(PALETTE.floor, 0.95));
+  const floorTex = makeFloorTexture(PALETTE.floor, PALETTE.floorLine);
+  if (floorTex) floorTex.repeat.set(W / 2, D / 2);
+  const floorMat = floorTex
+    ? new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.94, metalness: 0 })
+    : mat(PALETTE.floor, 0.95);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), floorMat);
   floor.rotation.x = -Math.PI / 2;
   floor.position.copy(center);
   floor.receiveShadow = true;
@@ -117,6 +190,19 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
     rug.position.set(z.x + z.w / 2, 0.005, z.z + z.d / 2);
     rug.receiveShadow = true;
     scene.add(rug);
+  }
+  // Room name plates on the floor/walls (Task 070 #5, follow light/dark via CSS tokens)
+  const roomPlates: CSS2DObject[] = [];
+  for (const rp of ROOM_PLATES) {
+    const z = o.layout.zones[rp.zone];
+    if (!z) continue;
+    const el = document.createElement("div");
+    el.className = "office3d-room-plate";
+    el.textContent = rp.label;
+    const obj = new CSS2DObject(el);
+    obj.position.set((z.x + z.w / 2) / T, 0.08, (z.y + z.h - 8) / T);
+    scene.add(obj);
+    roomPlates.push(obj);
   }
   const wallGeo = new THREE.BoxGeometry(1, 1, 1);
   for (const [tall, height, color] of [
@@ -134,6 +220,7 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
 
   const screens = new Map<number, THREE.Mesh[]>();
   const rackLights: THREE.Mesh[] = [];
+  const planters: THREE.Group[] = [];
   let execDesk: THREE.Group | null = null;
   for (const f of plan.furniture) {
     const side = f.front === "left" || f.front === "right";
@@ -143,6 +230,7 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
     scene.add(parts.group);
     if (f.desk) screens.set(f.desk, parts.screens);
     rackLights.push(...parts.lights);
+    if (f.kind === "planter") planters.push(parts.group);
     if (f.kind === "exec_desk") execDesk = parts.group;
   }
   for (const c of plan.chairs) {
@@ -218,22 +306,38 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
       else o.onSelect(c.id);
     });
     const bubbleObj = new CSS2DObject(bubble);
-    bubbleObj.position.set(0, 1.9, 0);
+    // Raise icon clearly above the name label (y = 1.55) so both stay readable with a clean gap (Task 072 #1)
+    bubbleObj.position.set(0, 2.55, 0);
     bubbleObj.visible = false;
     person.root.add(bubbleObj);
     const speechBubble = document.createElement("div");
     speechBubble.className = "office3d-speech-bubble";
     const speechBubbleObj = new CSS2DObject(speechBubble);
-    speechBubbleObj.position.set(0, 2.25, 0);
+    speechBubbleObj.position.set(0, 2.95, 0);
     speechBubbleObj.visible = false;
     person.root.add(speechBubbleObj);
-    const v: CharView = { person, label, bubble, speechBubble, labelObj, bubbleObj, speechBubbleObj, last: null };
+    const speechChip = document.createElement("button");
+    speechChip.type = "button";
+    speechChip.className = "office3d-speech-chip";
+    speechChip.textContent = "💬";
+    speechChip.setAttribute("aria-label", `Show reply from ${c.name}`);
+    speechChip.style.pointerEvents = "auto";
+    speechChip.addEventListener("pointerup", (e) => {
+      e.stopPropagation();
+      o.world.revealSpeech(c.id, 6000);
+    });
+    const speechChipObj = new CSS2DObject(speechChip);
+    speechChipObj.position.set(0.32, 2.5, 0);
+    speechChipObj.visible = false;
+    person.root.add(speechChipObj);
+    const v: CharView = { person, label, bubble, speechBubble, speechChip, labelObj, bubbleObj, speechBubbleObj, speechChipObj, last: null };
     chars.set(c.id, v);
     return v;
   };
 
   // ---------------------------------------------------------------- camera fit + zoom
-  const corners = [new THREE.Vector3(0, 0, 0), new THREE.Vector3(W, 0, 0), new THREE.Vector3(0, TALL, 0), new THREE.Vector3(W, 0, D), new THREE.Vector3(0, 0, D), new THREE.Vector3(W, TALL, 0)];
+  // Compute focus box once (start + recenter) so zooming/resizing never drifts as characters walk
+  let focusBox = o.world.focusBounds();
   function placeCamera() {
     const w = parent.clientWidth || 640;
     const h = parent.clientHeight || 400;
@@ -244,20 +348,28 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
     camera.position.copy(target).addScaledVector(viewDir, 120);
     camera.lookAt(target);
     camera.updateMatrixWorld();
-    // the whole office (with its tall walls) in view, with a margin
+    const fb = focusBox;
+    const boxCorners = [
+      new THREE.Vector3(fb.minX, 0, fb.minY),
+      new THREE.Vector3(fb.maxX, 0, fb.minY),
+      new THREE.Vector3(fb.minX, TALL * 0.85, fb.minY),
+      new THREE.Vector3(fb.maxX, 0, fb.maxY),
+      new THREE.Vector3(fb.minX, 0, fb.maxY),
+      new THREE.Vector3(fb.maxX, TALL * 0.85, fb.minY),
+    ];
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     const inv = camera.matrixWorldInverse;
-    for (const c of corners) {
+    for (const c of boxCorners) {
       const p = c.clone().applyMatrix4(inv);
       minX = Math.min(minX, p.x);
       maxX = Math.max(maxX, p.x);
       minY = Math.min(minY, p.y);
       maxY = Math.max(maxY, p.y);
     }
-    const spanX = (maxX - minX) * 1.06;
-    const spanY = (maxY - minY) * 1.1;
+    const spanX = Math.max(4, (maxX - minX) * 1.06);
+    const spanY = Math.max(4, (maxY - minY) * 1.08);
     fitZoom = Math.min(w / spanX, h / spanY);
-    const z = zoom || fitZoom * DEFAULT_ZOOM;
+    const z = Math.min(fitZoom * 5, Math.max(fitZoom * 0.65, fitZoom * DEFAULT_FOCUS_ZOOM * 1.25 ** zoomSteps));
     camera.left = -w / 2 / z;
     camera.right = w / 2 / z;
     camera.top = h / 2 / z;
@@ -394,7 +506,12 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
   canvas.style.cursor = "grab";
 
   function zoomBy(step: number) {
-    zoom = Math.min(fitZoom * 5, Math.max(fitZoom * 0.7, (zoom || fitZoom * DEFAULT_ZOOM) * 1.25 ** step));
+    zoomSteps = Math.max(-3, Math.min(6, zoomSteps + step));
+    try {
+      localStorage.setItem(ZOOM_STORAGE_KEY, String(zoomSteps));
+    } catch {
+      /* ignore private mode */
+    }
     placeCamera();
   }
 
@@ -423,16 +540,15 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
     const t = now / 1000;
     const selected = o.selected();
     const seen = new Set<string>();
-    for (const c of world.characters()) {
+    for (const c of world.characters({ selected, hover, zoomSteps })) {
       seen.add(c.id);
       const v = chars.get(c.id) ?? makeChar(c);
       v.last = c;
       v.person.root.position.set(c.x / T, 0, c.y / T);
-      posePerson(v.person, c, dtMs / 1000, t);
-      const showName = c.id === selected || c.id === hover || (c.isMe && !hover && !selected);
+      posePerson(v.person, c, dtMs / 1000, t, reducedMotion);
       const name = c.isMe ? `${c.name} (you)` : c.name;
       if (v.label.textContent !== name) v.label.textContent = name;
-      v.labelObj.visible = showName && c.alpha > 0.1;
+      v.labelObj.visible = !!c.showName && c.alpha > 0.1;
       const icon = c.bubble ? BUBBLE[c.bubble] : null;
       if (icon && c.alpha > 0.1) {
         if (v.bubble.textContent !== icon) v.bubble.textContent = icon;
@@ -442,8 +558,14 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
       if (c.speechText && c.alpha > 0.1) {
         if (v.speechBubble.textContent !== c.speechText) v.speechBubble.textContent = c.speechText;
         v.speechBubbleObj.visible = true;
+        v.speechChipObj.visible = false;
+      } else if (c.speechChip && c.alpha > 0.1) {
+        v.speechBubbleObj.visible = false;
+        v.speechChipObj.position.set(0.32 + (c.speechChipOffsetX ?? 0), 2.5, 0);
+        v.speechChipObj.visible = true;
       } else {
         v.speechBubbleObj.visible = false;
+        v.speechChipObj.visible = false;
       }
       if (c.id === selected) {
         ring.position.set(c.x / T, 0.02, c.y / T);
@@ -458,6 +580,7 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
       v.label.remove();
       v.bubble.remove();
       v.speechBubble.remove();
+      v.speechChip.remove();
       chars.delete(id);
       if (hover === id) hover = null;
     }
@@ -468,16 +591,29 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
       o.onNear?.(n);
     }
 
-    const states = world.screens();
+    // Monitor glow per desk (decided in brain via world.screenGlows(); scene only draws)
+    const glows = world.screenGlows();
     for (const [desk, meshes] of screens) {
-      const kind = states.get(desk) ?? "off";
-      const color = PALETTE.screen[kind] ?? PALETTE.screen.off!;
+      const glow = glows.get(desk) ?? "off";
+      const color = glow === "alert" ? PALETTE.screen.alert! : glow === "working" ? PALETTE.screen.code! : PALETTE.screen.off!;
+      const intensity =
+        glow === "alert"
+          ? 0.85
+          : glow === "working"
+            ? reducedMotion
+              ? 0.78
+              : 0.72 + Math.sin(t * 5 + desk) * 0.12
+            : 0.08;
       for (const s of meshes) {
         const m = s.material as THREE.MeshStandardMaterial;
         m.color.set(color);
         m.emissive.set(color);
-        m.emissiveIntensity = kind === "off" ? 0.15 : kind === "code" ? 0.75 + Math.sin(t * 6 + desk) * 0.15 : 0.8;
+        m.emissiveIntensity = intensity;
       }
+    }
+    // Gentle plant sway (honours prefers-reduced-motion; Task 070 #6)
+    for (let i = 0; i < planters.length; i++) {
+      planters[i]!.rotation.z = reducedMotion ? 0 : Math.sin(t * 1.3 + i * 1.1) * 0.032;
     }
     const racks = world.racks();
     rackLights.forEach((l, i) => {
@@ -509,13 +645,24 @@ export function createOffice3d(parent: HTMLElement, o: OfficeGameOptions): Offic
       o.world.poke(agentId);
     },
     recenter() {
-      zoom = 0;
-      target.copy(center);
+      zoomSteps = 0;
+      try {
+        localStorage.removeItem(ZOOM_STORAGE_KEY);
+      } catch {
+        /* ignore */
+      }
+      focusBox = o.world.focusBounds();
+      target.copy(initialFocus());
       placeCamera();
     },
     destroy() {
       cancelAnimationFrame(raf);
+      clearInterval(todTimer);
+      themeMo.disconnect();
+      reducedMotionMq?.removeEventListener?.("change", onMotionChange);
       ro.disconnect();
+      for (const rp of roomPlates) rp.element.remove();
+      floorTex?.dispose();
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);

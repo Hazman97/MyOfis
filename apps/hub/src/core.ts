@@ -45,6 +45,8 @@ import type { EvergreenService } from "./evergreen.ts";
 import type { TriggerService } from "./triggers.ts";
 import type { McpService } from "./mcp.ts";
 import type { GmailService } from "./gmail.ts";
+import type { ServicesManager } from "./services.ts";
+import type { OffsiteBackup } from "./offsiteBackup.ts";
 import type { WhatsAppService } from "./whatsapp.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
@@ -141,6 +143,8 @@ export class Hub {
   triggers!: TriggerService;
   mcp!: McpService;
   gmail!: GmailService;
+  services!: ServicesManager;
+  offsiteBackup!: OffsiteBackup;
   whatsapp!: WhatsAppService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
@@ -382,12 +386,14 @@ Error: ${r.error}` : ""}` });
     setId: string,
     workspaceId: string,
     input: { decision: "approve" | "reject"; publish_at?: string | null; post_now?: boolean; feedback?: string },
-  ): Promise<{ drafts: ContentDraft[]; decided_count: number }> {
+  ): Promise<{ drafts: ContentDraft[]; decided_count: number; past_time_count: number }> {
     const all = this.content.listDraftsBySet(workspaceId, setId);
     if (!all.length) throw new HttpError(404, "draft set not found");
     const out: ContentDraft[] = [];
     let decidedCount = 0;
+    let pastTimeCount = 0;
     const minFutureMs = Date.now() + 60_000;
+    const maxFutureMs = Date.now() + 60 * 86_400_000;
     for (const d of all) {
       if (d.status !== "draft") {
         // Already decided or published: never double-post on retry
@@ -397,9 +403,10 @@ Error: ${r.error}` : ""}` });
       const canPub = this.canPublish(d);
       const rawCandidate = input.decision === "approve" && canPub ? (input.publish_at ?? d.meta?.proposed_publish_at ?? null) : null;
       const candMs = rawCandidate ? Date.parse(rawCandidate) : Number.NaN;
-      const isFuture = Number.isFinite(candMs) && candMs >= minFutureMs;
-      const isPastProposed = !isFuture && rawCandidate !== null && Number.isFinite(candMs);
-      const publishAt = isFuture ? rawCandidate! : undefined;
+      const isValidFuture = Number.isFinite(candMs) && candMs >= minFutureMs && candMs <= maxFutureMs;
+      // Past, unparseable, or >60-day proposed_publish_at: approve without posting (never throw mid-set or post immediately).
+      const isPastOrInvalidProposed = rawCandidate !== null && !isValidFuture;
+      const publishAt = isValidFuture ? new Date(candMs).toISOString() : undefined;
 
       const decided = this.content.decideDraft(d.id, {
         decision: input.decision,
@@ -407,13 +414,16 @@ Error: ${r.error}` : ""}` });
         publish_at: publishAt,
       });
       decidedCount++;
-      if (decided.status !== "rejected" && !decided.publish_at && canPub && (!isPastProposed || input.post_now === true)) {
+      if (decided.status !== "rejected" && !decided.publish_at && canPub && (!isPastOrInvalidProposed || input.post_now === true)) {
         out.push(await this.afterApprove(decided));
       } else {
+        if (decided.status !== "rejected" && isPastOrInvalidProposed && input.post_now !== true) {
+          pastTimeCount++;
+        }
         out.push(decided);
       }
     }
-    return { drafts: out, decided_count: decidedCount };
+    return { drafts: out, decided_count: decidedCount, past_time_count: pastTimeCount };
   }
 
   /** Schedule (or clear schedule on) every draft in a set in `workspaceId`. */
@@ -1035,7 +1045,18 @@ Error: ${r.error}` : ""}` });
     }
     let out: ContentDraft;
     try {
-      out = await this.afterApprove(this.content.decideDraft(draftId, { decision: "approve", feedback: AUTO_PUBLISHED }));
+      const prop = d.meta?.proposed_publish_at ?? null;
+      const propMs = prop ? Date.parse(prop) : Number.NaN;
+      const keepPublishAt =
+        Number.isFinite(propMs) && propMs >= Date.now() + 60_000 && propMs <= Date.now() + 60 * 86_400_000
+          ? new Date(propMs).toISOString()
+          : undefined;
+      const decided = this.content.decideDraft(draftId, {
+        decision: "approve",
+        feedback: AUTO_PUBLISHED,
+        publish_at: keepPublishAt,
+      });
+      out = decided.publish_at ? decided : await this.afterApprove(decided);
     } catch (err) {
       out = { ...(this.content.draft(draftId) ?? d), publish_error: (err as Error).message };
     }
@@ -1113,7 +1134,10 @@ Error: ${r.error}` : ""}` });
   #afterRun(run: typeof runs.$inferSelect, status: string, error: string | undefined): void {
     const job = getJob(this.db, run.job_id);
     if (job?.type === "video_render" && status === "done") this.studio?.afterRender(run.id, job);
-    if ((job?.type === "video_hd" || job?.type === "tiktok_hd") && status === "done") this.studio?.afterHd(run.id, job);
+    if (job?.type === "video_hd" || job?.type === "tiktok_hd") {
+      if (status === "done") this.studio?.afterHd(run.id, job);
+      else this.studio?.afterHdFailed(job, status, error);
+    }
     if (job?.type === "caption_only") this.studio?.afterCaption(run.id, job, status, error);
     if (job?.type === "wa_send") void this.whatsapp?.afterSend(job, status, error);
     if (job?.type === "consult") {
@@ -1307,7 +1331,7 @@ Error: ${r.error}` : ""}` });
         : featureNote
           ? FEATURE_NOTE_TOOLS
           : captionOnly
-            ? agent.tools.filter((t) => !["save_draft", "draft_web_post", "update_web_post", "take_down_web_post", "handoff", "consult_agent", "consult_team"].includes(t))
+            ? agent.tools.filter((t) => t === "skills_list" || t === "skill_view")
             : job.type === "consult"
               ? agent.tools.filter((t) => t !== "consult_agent" && t !== "consult_team" && t !== "handoff")
               : agent.tools

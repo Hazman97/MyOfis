@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DESKS } from "../src/office/map/officeMap.ts";
 import { parseOfficeMap, type TiledMap } from "../src/office/map/tmj.ts";
 import { officePlan } from "../src/office/scene3d/plan.ts";
 
@@ -23,9 +24,9 @@ test("the 3D plan builds furniture exactly on the blocked cells, never on a walk
   layout.blocked.forEach((b, i) => b && expect(wall.has(i) || covered.has(i)).toBe(true));
 });
 
-test("eight numbered desks facing their chairs, and the rooms get their furniture", () => {
+test("numbered desks facing their chairs, and the rooms get their furniture", () => {
   const desks = plan.furniture.filter((f) => f.kind === "desk");
-  expect(desks.map((d) => d.desk)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  expect(desks.map((d) => d.desk)).toEqual(Array.from({ length: DESKS.length }, (_, i) => i + 1));
   expect(desks.every((d) => d.front === "down")).toBe(true);
   const kinds = new Set(plan.furniture.map((f) => f.kind));
   for (const k of ["exec_desk", "meeting_table", "counter", "sofa", "pantry_table", "bookshelf", "rack", "cabinet", "planter"]) expect(kinds.has(k as never)).toBe(true);
@@ -33,7 +34,7 @@ test("eight numbered desks facing their chairs, and the rooms get their furnitur
   const sofa = plan.furniture.find((f) => f.kind === "sofa")!;
   const seats = layout.places.filter((p) => p.id.startsWith("sofa-"));
   expect(seats.every((s) => s.ty === sofa.y + sofa.h)).toBe(true);
-  expect(plan.chairs.filter((c) => c.id.startsWith("desk-"))).toHaveLength(8);
+  expect(plan.chairs.filter((c) => c.id.startsWith("desk-"))).toHaveLength(DESKS.length);
 });
 
 test("back walls stand tall, the rest are low so the camera sees in", () => {

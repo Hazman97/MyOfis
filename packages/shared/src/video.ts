@@ -313,32 +313,35 @@ export function hdOutputsFor(placements: SocialPlacement[]): HdOutputGroup[] {
 
 /**
  * Split a Story video longer than `maxPart` (60 s) into consecutive parts of ≤ `maxPart` seconds.
- * When a cut point (scene change or silence) lies within `windowSec` (5 s) before the limit, cut there;
- * otherwise cut right at `start + maxPart`. Pure.
+ * Tries silence cut points first within `windowSec` (5 s) before the limit, then falls back to scene
+ * changes, and finally cuts right at `start + maxPart`. Pure.
  */
 export function storyParts(
   duration: number,
-  cutPoints: number[] = [],
+  cutPoints: number[] | { silences?: number[]; scenes?: number[] } = [],
   maxPart = STORY_MAX_SECONDS,
   windowSec = 5,
 ): { start: number; end: number }[] {
   const total = Math.round(duration * 1000) / 1000;
   if (total <= 0) return [];
   if (total <= maxPart) return [{ start: 0, end: total }];
-  const sorted = [...cutPoints].filter((c) => Number.isFinite(c) && c > 0 && c < total).sort((a, b) => a - b);
+  const clean = (arr: number[] | undefined) =>
+    [...(arr ?? [])].filter((c) => Number.isFinite(c) && c > 0 && c < total).sort((a, b) => a - b);
+  const primary = Array.isArray(cutPoints) ? clean(cutPoints) : clean(cutPoints.silences);
+  const fallback = Array.isArray(cutPoints) ? [] : clean(cutPoints.scenes);
+  const pickInWindow = (sorted: number[], minCut: number, limit: number): number | null => {
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const c = sorted[i]!;
+      if (c <= limit && c >= minCut) return c;
+    }
+    return null;
+  };
   const parts: { start: number; end: number }[] = [];
   let start = 0;
   while (total - start > maxPart) {
     const limit = start + maxPart;
     const minCut = Math.max(start + 1, limit - windowSec);
-    let chosen: number | null = null;
-    for (let i = sorted.length - 1; i >= 0; i--) {
-      const c = sorted[i]!;
-      if (c <= limit && c >= minCut) {
-        chosen = c;
-        break;
-      }
-    }
+    const chosen = pickInWindow(primary, minCut, limit) ?? pickInWindow(fallback, minCut, limit);
     const end = Math.round((chosen ?? limit) * 1000) / 1000;
     parts.push({ start, end });
     start = end;

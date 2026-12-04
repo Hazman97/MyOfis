@@ -145,3 +145,49 @@ packages\tools\test\design.test.ts:
  746 expect() calls
 Ran 13 tests across 3 files. [6.85s]
 ```
+
+## Re-review (Claude, 2026-12-04) — 039 + 040 fixes pass, follow-ups (one High)
+All items addressed; tests 54/54. Do these together with `047-048-review.md`:
+1. **High — cross-room video on approve.** `WebPostEdit.video_upload_id` (`packages/shared/src/marketing.ts:326`) is
+   merged in `decideDraft` (`content.ts:277`) without a room check, and `Social` uploads it (`social.ts:1276-1277`):
+   a member could post an HQ video. Same gap for `cover_upload_id` in `Publisher.updatePublished`
+   (`publisher.ts:297-299`, reachable from `/drafts/:id/update-published` and the runner update action `http.ts:675`).
+   One helper (`checkRoomUpload` for every upload id in an edit: images, cover, video) used in all three places + tests.
+2. **Medium — public ffmpeg gets the hub env** (`publicHd.ts:130` `spawnLogged`, no `env`): pass `scrubbedEnv()`;
+   run the public cut-detection passes at low priority too.
+3. Low — `max_files`: run `detectStoryCutPoints` + `storyParts` before the check and count real segments
+   (`publicHd.ts:534-536`); the page's plan line counts Story parts too (`publicHdPage.ts:474`).
+4. Low — reserve an output estimate (maxrate × duration) before each public encode (`publicHd.ts:558`).
+5. Low — `storyParts` tries silences first, then scene changes (`packages/shared/src/video.ts:328-341`); silent
+   videos still get scene cut points (`tools/src/video.ts:1343`).
+
+## Fixes after review (2026-12-04 — Re-review follow-ups #1–5)
+- **Item 1 (High — security-sensitive: cross-room upload guard on approve & updatePublished):**
+  - `apps/hub/src/scope.ts:97-112`: added shared `checkRoomUploads(db, ws, meta)` checking `cover_upload_id`, `video_upload_id`, and every `images[]` entry against `ws` (throwing HTTP 400 on mismatch).
+  - Used in all three entry points: `apps/hub/src/content.ts:278` (`decideDraft`), `apps/hub/src/publisher.ts:295` (`Publisher.updatePublished` — covers `/drafts/:id/update-published`), and `apps/hub/src/http.ts:683` (`/api/runner/web-post` update action).
+- **Item 2 (Medium — security-sensitive: scrubbed env & low priority for public ffmpeg):**
+  - `apps/hub/src/publicHd.ts:141-143`: `spawnLogged` passes `env: scrubbedEnv()` from `@agent-office/tools`.
+  - `packages/tools/src/video.ts:336-352, 960-1015` & `apps/hub/src/publicHd.ts:547`: `detectStoryCutPoints` accepts `{ lowerPriority, hasAudio }` and applies `PRIORITY_LOW` to public cut-detection passes as well.
+- **Item 3 (Low — real Story segment count for `max_files` & plan line):**
+  - `apps/hub/src/publicHd.ts:545-561`: runs `detectStoryCutPoints` + `storyParts` before the `max_files` check and counts `storySegs.length` in `realFiles`.
+  - `apps/hub/src/publicHdPage.ts:460-489, 585-605`: reads selected video duration via `<video>` `loadedmetadata` and counts Story parts (`Math.ceil(duration / 60)`) in the plan line and over-limit indicator.
+- **Item 4 (Low — reserve output estimate before each public encode):**
+  - `apps/hub/src/publicHd.ts:129-140, 567-588, 639`: added `estimateOutputBytes(target, durationSec)` (`maxrate × duration × 1.1`) and reserved it via `assertStorageCap(reserveBytes)` before every Story part and single-target encode.
+- **Item 5 (Low — `storyParts` silence-first, then scene changes; silent videos get scene cuts):**
+  - `packages/shared/src/video.ts:314-354`: `storyParts` accepts `number[] | { silences?: number[]; scenes?: number[] }`, checking silences first in each window before falling back to scene changes.
+  - `packages/tools/src/video.ts:960-1025, 1343-1350`: `detectStoryCutPoints` returns `{ silences, scenes }`, skips only the silence pass when `hasAudio === false`, and `video_hd` always runs it so silent videos still get scene cut points.
+- **New tests added:**
+  - `apps/hub/test/design.test.ts`: `040 re-review #1 (High): cross-room video_upload_id on decideDraft and cover_upload_id on updatePublished + /api/runner/web-post are refused with 400`.
+  - `packages/shared/test/video.test.ts`: `040 re-review #5: storyParts tries silences first, then falls back to scene changes`.
+- **Raw verification output:**
+```text
+$ bun test apps/hub/test/design.test.ts
+ 5 pass, 0 fail (26 expect() calls) [2.79s]
+
+$ bun test apps/hub/test/public-hd.test.ts packages/shared/test/video.test.ts
+ 11 pass, 0 fail (7 in public-hd.test.ts, 4 in packages/shared/test/video.test.ts)
+
+$ bun run typecheck -> exit 0
+$ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
+$ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
+```

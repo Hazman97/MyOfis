@@ -78,3 +78,41 @@ Exit code: `0`
 ## Re-check against 042 Review Fixes (2026-12-03)
 - **`set_id` uniqueness & Telegram 64-byte callback safety:** Bulk Quick Post uses `bulk:<batchId>` (unique per batch, ≤ 35 bytes, allowed by `StoredSetId` and `TelegramBridge.parseCallback` `s:` regex) and sets explicit `meta.social_account` on every draft.
 - **Verification:** `apps/hub/test/queue-bulk.test.ts` re-run after 042 fixes → `4 pass, 0 fail`.
+
+## Fixes after review (2026-12-04 — `047-048-review.md`)
+- **Item 1 (High — duplicate guard with compress ON & partial-account skipping):**
+  - `packages/shared/src/marketing.ts:299-302`: added `source_upload_id` and `queued` to `WebPost`.
+  - `apps/hub/src/studio.ts:950-1240`: stores `meta.source_upload_id = item.upload_id` on every Quick Post/Bulk draft, computes per-item `target_accounts` / `skipped_accounts`, and skips duplicate accounts one by one instead of creating drafts for them.
+  - `apps/hub/src/social.ts:1357-1365`: `postViaZernio` records both `meta.video_upload_id` and `meta.source_upload_id` hashes.
+- **Item 2 (High — bulk retry never double-posts):**
+  - `apps/hub/src/studio.ts:88-93, 1170-1260`: persists `draft_by_account` per item as each account succeeds, rolls back any newly inserted draft if `queueDraft`/`decideDraft` throws, and skips already-created accounts (and already-completed HD) on `retryBulkItem`.
+- **Item 3 (Medium — failed/cancelled HD job no longer stalls the batch):**
+  - `apps/hub/src/core.ts:1120-1123` & `apps/hub/src/studio.ts:810-832`: `Hub.#afterRun` calls `Studio.afterHdFailed(job, status, error)` on non-`done` HD runs, marking the item `failed` with the error and calling `#advanceBulk`.
+- **Item 5 (Medium — bulk with `compress: false` runs ffprobe TikTok fit check):**
+  - `apps/hub/src/studio.ts:996-1020, 1044-1055, 1272-1285`: runs `#probeLocalVideo` + `checkTikTokOriginalFit` per uncompressed item (both on initial submit and retry), marking unfit items `failed` with the reasons.
+- **Item 6 (Medium — bulk `ai_caption` approve-first & empty-body server guard):**
+  - `apps/hub/src/studio.ts:1138-1168` & `apps/hub/src/telegram.ts:112-125`: bulk AI-generated captions always stay `status: "draft"` (approve-first) and trigger the Telegram set approval card (`onBulkSetReady`) when the batch finishes.
+  - `apps/hub/src/content.ts:275` & `apps/hub/src/social.ts:914`: `decideDraft` and `queueDraft` both refuse empty captions with HTTP 400.
+- **Item 7 (Medium — `compactQueue` respects `meta.queued`, `paused`, and emits `draft.updated`):**
+  - `apps/hub/src/social.ts:930-980`: `queueDraft` stamps `meta.queued = true`; `compactQueue` refuses when `queue.paused` (400), only moves `meta.queued: true` drafts while keeping hand-scheduled drafts pinned as `taken`, and emits `draft.updated` for every moved draft.
+- **Item 8 (Medium — streamed upload hashing cached on `uploads.sha256`):**
+  - `apps/hub/src/db/schema.ts:358`, `apps/hub/drizzle/0017_uploads_sha256.sql`, `apps/hub/drizzle/meta/_journal.json`, `apps/hub/src/social.ts:1005-1024`: `uploadHash` now streams `Bun.file(f.file).stream()` into `createHash("sha256")` and caches the digest in `uploads.sha256`.
+- **New tests added (`apps/hub/test/queue-bulk.test.ts`):**
+  - `Item 1 & 8: duplicate guard works end-to-end with compress ON (source + HD hash cached on uploads.sha256) and skips partial duplicate accounts one by one`
+  - `Item 2: bulk retry never creates a second draft for an account that already succeeded`
+  - `Item 3: failed/cancelled HD job marks bulk item failed and advances the 3rd queued item`
+  - `Item 5: bulk with compress:false checks ffprobe TikTok fit per item (2s rejected, 4s accepted)`
+  - `Item 6: bulk ai_caption stays pending (approve-first) and empty body cannot be approved or queued`
+  - `Item 7: compactQueue moves ONLY meta.queued drafts, preserves hand-scheduled drafts, respects paused, emits draft.updated`
+- **Raw verification output:**
+```text
+$ bun test apps/hub/test/queue-bulk.test.ts
+ 10 pass
+ 0 fail
+ 106 expect() calls
+Ran 10 tests across 1 file. [7.09s]
+
+$ bun run typecheck -> exit 0
+$ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
+$ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
+```

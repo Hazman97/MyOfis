@@ -88,7 +88,7 @@ export function buildPerson(outfit: Outfit, id: string): Person {
 }
 
 /** Pose the person from the snapshot. `dt` in seconds, `t` = time in seconds. */
-export function posePerson(p: Person, c: CharacterSnapshot, dt: number, t: number): void {
+export function posePerson(p: Person, c: CharacterSnapshot, dt: number, t: number, reducedMotion = false): void {
   // turn smoothly toward the facing direction
   const target = FACING_YAW[c.facing];
   let diff = target - p.yaw;
@@ -114,12 +114,12 @@ export function posePerson(p: Person, c: CharacterSnapshot, dt: number, t: numbe
     legSwing = 0;
   }
   if (c.pose === "type") {
-    armForward = -1.1 + Math.sin(t * 14) * 0.08;
+    armForward = reducedMotion ? -1.1 : -1.1 + Math.sin(t * 14) * 0.08;
     lean = 0.08;
   }
   if (c.pose === "hand") raise = -2.6;
-  if (c.effect === "jump") lift += Math.abs(Math.sin(t * 9)) * 0.25;
-  if (c.effect === "dizzy") p.body.rotation.z = Math.sin(t * 6) * 0.12;
+  if (c.effect === "jump" && !reducedMotion) lift += Math.abs(Math.sin(t * 9)) * 0.25;
+  if (c.effect === "dizzy" && !reducedMotion) p.body.rotation.z = Math.sin(t * 6) * 0.12;
   else p.body.rotation.z = 0;
   if (c.held) {
     lift = 0.6;
@@ -134,7 +134,7 @@ export function posePerson(p: Person, c: CharacterSnapshot, dt: number, t: numbe
   p.legL.rotation.x = hip + legSwing;
   p.legR.rotation.x = hip - legSwing;
   p.armL.rotation.x = (armForward || armSwing) + (c.carrying ? -0.9 : 0);
-  p.armR.rotation.x = raise || (armForward ? armForward + Math.sin(t * 14 + 1) * 0.08 : -armSwing) + (c.carrying ? -0.9 : 0);
+  p.armR.rotation.x = raise || (armForward ? (reducedMotion ? armForward : armForward + Math.sin(t * 14 + 1) * 0.08) : -armSwing) + (c.carrying ? -0.9 : 0);
   p.torso.rotation.x = lean;
   p.doc.visible = c.carrying;
 

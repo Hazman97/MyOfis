@@ -5,6 +5,7 @@ import {
   DEFAULT_DISABLED_ZERNIO_PLATFORMS,
   EMPTY_QUEUE,
   QueueConfig,
+  WebPost,
   ZERNIO_PLATFORMS,
   buildZernioPostBody,
   defaultPlacementFor,
@@ -15,13 +16,13 @@ import {
   withSignature,
   type AccountSignature,
   type ContentDraft,
-  type WebPost,
   type ZernioMediaItem,
   type ZernioPlatform,
 } from "@agent-office/shared";
+import { isPrivateAddress } from "@agent-office/tools";
 import { keyHint, randomToken, type Secrets } from "./crypto.ts";
 import type { Db } from "./db/client.ts";
-import { contentDrafts, projects, settings, workspaces } from "./db/schema.ts";
+import { contentDrafts, projects, settings, uploads, workspaces } from "./db/schema.ts";
 import type { EventStore } from "./events.ts";
 import { HttpError, newId } from "./repo.ts";
 import { toDraft } from "./content.ts";
@@ -544,15 +545,9 @@ export class Social {
     } catch {
       throw new HttpError(400, "set PUBLIC_BASE_URL first");
     }
-    const host = parsed.hostname.toLowerCase();
-    const isLoopback =
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "[::1]" ||
-      host === "0.0.0.0" ||
-      host.endsWith(".localhost");
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || isLoopback) {
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    const isPrivate = host === "localhost" || host.endsWith(".localhost") || isPrivateAddress(host);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || isPrivate) {
       throw new HttpError(400, "set PUBLIC_BASE_URL first (must be a public non-loopback URL)");
     }
 
@@ -639,21 +634,19 @@ export class Social {
     try {
       const refreshed = await this.refreshZernio(state.ws, state.conn);
       const accId = (query.accountId ?? "").trim();
-      if (accId) {
+      const matchedRefreshed = accId
+        ? refreshed.accounts.find((a) => a.id === accId && (!state.platform || a.platform === state.platform))
+        : undefined;
+      if (matchedRefreshed) {
         const conns = this.#conns(state.ws);
         const c = conns.find((x) => x.id === state.conn);
-        const acc = c?.accounts.find((a) => a.id === accId);
+        const acc = c?.accounts.find((a) => a.id === matchedRefreshed.id && a.platform === matchedRefreshed.platform);
         if (c && acc) {
           acc.enabled = true;
           this.#saveConns(state.ws, conns);
         }
       }
-      const safeAccId =
-        accId && refreshed.accounts.some((a) => a.id === accId)
-          ? accId
-          : /^[a-zA-Z0-9_-]{1,100}$/.test(accId)
-            ? accId
-            : "";
+      const safeAccId = matchedRefreshed ? matchedRefreshed.id : "";
       return safeAccId ? `/settings/social?linked=${encodeURIComponent(safeAccId)}` : "/settings/social?linked=1";
     } catch {
       return fail("failed");
@@ -917,6 +910,7 @@ export class Social {
       const row = tx.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
       if (!row || row.workspace_id !== ws) throw new HttpError(404, "draft not found");
       if (row.status !== "draft") throw new HttpError(409, `draft is already ${row.status}`);
+      if (!row.body.trim()) throw new HttpError(400, "caption cannot be empty");
       const draft = toDraft(row);
       if (!canPublish(draft)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
       const accountId = this.queueAccountIdFor(draft, ws);
@@ -933,9 +927,10 @@ export class Social {
       if (!slot) throw new HttpError(400, "no free posting slots in the next 60 days");
 
       const publishAtUtc = new Date(slot).toISOString();
+      const nextMeta = WebPost.parse({ ...(row.meta ?? { post_type: "social" }), queued: true });
       const r = tx
         .update(contentDrafts)
-        .set({ status: "approved", decided_at: now.toISOString(), publish_at: publishAtUtc })
+        .set({ status: "approved", decided_at: now.toISOString(), publish_at: publishAtUtc, meta: nextMeta })
         .where(eq(contentDrafts.id, draftId))
         .returning()
         .get()!;
@@ -946,26 +941,31 @@ export class Social {
   }
 
   /**
-   * "Rapatkan queue": move future queued/scheduled drafts for an account up into earlier free slots.
+   * "Rapatkan queue": move future queued drafts (`meta.queued: true`) for an account up into earlier free slots.
+   * Hand-scheduled drafts stay fixed at their chosen times and count as taken slots; paused queues are refused.
    */
   compactQueue(ws: string, accountId: string, now = new Date()): { moved: number; drafts: ContentDraft[] } {
     if (!this.ownsAccount(ws, accountId)) throw new HttpError(404, "account not found");
     const queue = this.#readQueue(ws, accountId);
     if (!queue.slots.length) throw new HttpError(400, "set posting times first");
+    if (queue.paused) throw new HttpError(400, "posting queue is paused for this account");
 
-    return this.store.transact((tx) => {
+    return this.store.transact((tx, emit) => {
       const nowIso = now.toISOString();
       const future = this.#scheduledForAccount(tx, ws, accountId).filter((r) => r.publish_at! > nowIso);
-      if (!future.length) return { moved: 0, drafts: [] };
+      const queuedRows = future.filter((r) => Boolean(r.meta?.queued));
+      if (!queuedRows.length) return { moved: 0, drafts: [] };
+      const pinnedTimes = future.filter((r) => !r.meta?.queued).map((r) => r.publish_at!);
 
-      const slots = nextSlots(queue, [], now, future.length, { ignorePaused: true });
+      const slots = nextSlots(queue, pinnedTimes, now, queuedRows.length);
       let moved = 0;
       const out: ContentDraft[] = [];
-      for (let i = 0; i < future.length; i++) {
-        const row = future[i]!;
+      for (let i = 0; i < queuedRows.length; i++) {
+        const row = queuedRows[i]!;
         const target = slots[i] ? new Date(slots[i]!).toISOString() : row.publish_at!;
         if (target !== row.publish_at) {
           const r = tx.update(contentDrafts).set({ publish_at: target }).where(eq(contentDrafts.id, row.id)).returning().get()!;
+          emit({ type: "draft.updated", payload: { draft_id: row.id, video_upload_id: r.meta?.video_upload_id ?? null } }, { agent_id: row.agent_id });
           moved++;
           out.push(toDraft(r));
         } else {
@@ -999,11 +999,25 @@ export class Social {
     return prev.some((e) => e.at >= cutoff && e.hash === hash);
   }
 
-  /** Compute SHA-256 hex digest of an upload's bytes on disk (null if missing). */
-  uploadHash(uploadId: string): string | null {
-    const f = this.publisher.readUpload(uploadId);
+  /** Stream-compute and cache SHA-256 hex digest of an upload's bytes on disk (null if missing). */
+  async uploadHash(uploadId: string): Promise<string | null> {
+    const f = this.publisher.uploadFile(uploadId);
     if (!f) return null;
-    return createHash("sha256").update(f.bytes).digest("hex");
+    if (f.row.sha256) return f.row.sha256;
+    const hasher = createHash("sha256");
+    const reader = Bun.file(f.file).stream().getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) hasher.update(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const hex = hasher.digest("hex");
+    this.db.update(uploads).set({ sha256: hex }).where(eq(uploads.id, uploadId)).run();
+    return hex;
   }
 
   #wsOf(projectId: string): string {
@@ -1350,8 +1364,12 @@ export class Social {
           .run();
       }
       if (meta?.video_upload_id) {
-        const h = this.uploadHash(meta.video_upload_id);
+        const h = await this.uploadHash(meta.video_upload_id);
         if (h) this.recordPostedHash(ws, cfg.accountId, h, draftId);
+      }
+      if (meta?.source_upload_id && meta.source_upload_id !== meta.video_upload_id) {
+        const sh = await this.uploadHash(meta.source_upload_id);
+        if (sh) this.recordPostedHash(ws, cfg.accountId, sh, draftId);
       }
       return this.#finish(draftId, row.agent_id, plat?.platformPostUrl ?? "posted", null);
     } catch (err) {
