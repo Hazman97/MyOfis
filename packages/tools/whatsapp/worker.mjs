@@ -3,8 +3,8 @@
 // every incoming message is ignored and never stored or forwarded.
 //
 // Protocol: one JSON object per line.
-//   stdin  -> { id, cmd: "start" | "pair" | "send" | "logout" | "stop", ... }
-//   stdout <- { id, ok, ... } answers, and { event: "state", state, me? } updates
+//   stdin  -> { id, cmd: "start" | "pair" | "qr" | "send" | "logout" | "stop", ... }
+//   stdout <- { id, ok, ... } answers, and { event: "state", state, me?, qr? } updates (qr = a new login QR)
 // Logs go to stderr (never message text, never full phone numbers).
 import { mkdirSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -48,6 +48,13 @@ let state = "closed";
 let me = null;
 let stopping = false;
 let retry = 0;
+/** True once WhatsApp sent this socket its first QR: only then does it accept a pairing-code request. */
+let socketReady = false;
+/** The newest login QR (WhatsApp rotates it about every 20 s). */
+let latestQr = null;
+/** One pairing code per number for a while: asking again makes WhatsApp drop the code already on screen. */
+let pairing = null; // { phone, code, at }
+const PAIR_REUSE_MS = 150_000;
 
 function setState(next, extra = {}) {
   state = next;
@@ -60,7 +67,9 @@ async function connect() {
   const s = makeWASocket({
     auth,
     logger: quiet,
-    browser: Browsers.windows("MyOfis"),
+    // Must be a browser WhatsApp knows: a custom name ("MyOfis") is sent as OTHER_WEB_CLIENT and the phone
+    // answers "Couldn't link device" to the pairing code. Shows as "Chrome (Windows)" in Linked devices.
+    browser: Browsers.windows("Chrome"),
     markOnlineOnConnect: false,
     syncFullHistory: false,
     shouldSyncHistoryMessage: () => false,
@@ -68,12 +77,20 @@ async function connect() {
     getMessage: async () => undefined,
   });
   sock = s;
+  socketReady = false;
+  latestQr = null;
   s.ev.on("creds.update", saveCreds);
   s.ev.on("connection.update", (u) => {
     if (sock !== s) return;
-    if (u.qr && !auth.creds.registered) setState("need_pairing");
+    if (u.qr && !auth.creds.registered) {
+      socketReady = true;
+      latestQr = u.qr;
+      setState("need_pairing", { qr: u.qr });
+    }
     if (u.connection === "open") {
       retry = 0;
+      pairing = null;
+      latestQr = null;
       me = auth.creds.me?.id?.replace(/:\d+@/, "@") ?? null;
       setState("open");
     }
@@ -107,10 +124,33 @@ async function handle(req) {
       if (sock.authState.creds.registered) return { ok: true, already: true, state };
       const phone = String(req.phone ?? "").replace(/\D/g, "");
       if (!/^\d{8,15}$/.test(phone)) return { ok: false, error: "bad phone number" };
-      // the socket must be up (the first QR event) before WhatsApp accepts a pairing request
-      for (let i = 0; i < 40 && state !== "need_pairing"; i++) await new Promise((r) => setTimeout(r, 250));
-      const code = await sock.requestPairingCode(phone);
-      return { ok: true, code };
+      if (pairing && pairing.phone === phone && Date.now() - pairing.at < PAIR_REUSE_MS) return { ok: true, code: pairing.code, reused: true };
+      // The socket must be up (WhatsApp's first QR event) before it accepts a pairing request. `state` is
+      // already "need_pairing" right after connect(), so wait on the QR itself (asking earlier = "Connection Closed").
+      for (let i = 0; i < 80 && !socketReady; i++) await new Promise((r) => setTimeout(r, 250));
+      if (!socketReady) return { ok: false, error: "WhatsApp did not answer in 20 s, try again" };
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const code = await sock.requestPairingCode(phone);
+          pairing = { phone, code, at: Date.now() };
+          return { ok: true, code };
+        } catch (e) {
+          lastErr = e;
+          log(`pairing request failed: ${e?.message ?? e}`);
+          // the socket reconnects on its own; wait for its next QR and try once more
+          socketReady = false;
+          for (let i = 0; i < 80 && !socketReady; i++) await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      return { ok: false, error: lastErr?.message ?? "pairing failed" };
+    }
+    case "qr": {
+      if (!sock) await connect();
+      if (sock.authState.creds.registered) return { ok: true, already: true, state };
+      for (let i = 0; i < 80 && !latestQr; i++) await new Promise((r) => setTimeout(r, 250));
+      if (!latestQr) return { ok: false, error: "WhatsApp did not send a QR in 20 s, try again" };
+      return { ok: true, qr: latestQr };
     }
     case "send": {
       if (!USER_JID.test(String(req.to))) return { ok: false, error: "refused: only one-to-one user chats" };

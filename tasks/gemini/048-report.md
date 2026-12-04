@@ -116,3 +116,40 @@ $ bun run typecheck -> exit 0
 $ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
 $ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
 ```
+
+
+---
+
+## Fixes after re-review (073)
+
+- **H1 (Bulk AI-caption posting intent honoured on set & single approval):**
+  - `apps/hub/src/studio.ts`: `#finalizeBulkDrafts` stores `meta.bulk_when` (`"queue"` or `"daily"`) and `meta.proposed_publish_at` (for `"daily"`) on pending bulk drafts.
+  - Reuses the existing `meta.bulk_when === "queue"` branch in `core.ts` (`decideDraftSet`), `http.ts` (`/drafts/:id/decide`), and `telegram.ts` (`#decideDraft`), and adds single-approval handling for `bulk_when === "daily"` (`proposed_publish_at`).
+  - Test: `apps/hub/test/rereview-073.test.ts` — `H1: Bulk of 3 with AI captions + when=queue -> Lulus semua queues 3 drafts in 3 distinct slots with 0 Zernio posts`.
+- **M1 (Empty-body draft does not break set approval partway):**
+  - `apps/hub/src/core.ts`, `apps/hub/src/http.ts`, `apps/hub/src/telegram.ts`, `apps/web/src/api/http.ts`, `apps/web/src/views/DraftsView.vue`: `decideDraftSet` skips empty-body pending drafts and returns `empty_body_count` (surfaced in Telegram & DraftsView); `scheduleDraftSet` also skips empty-body pending drafts.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `M1: Empty-body draft does not break decideDraftSet / scheduleDraftSet; returns empty_body_count`.
+- **M2 (`retryBulkItem` re-reads batch after async probe):**
+  - `apps/hub/src/studio.ts`: `retryBulkItem` re-reads the fresh batch after `await #checkOriginalFit` before mutating only the target item, preserving concurrent updates to other items.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `M2: retryBulkItem re-reads batch after slow async probe so concurrent updates to other items are not wiped`.
+- **M4 (No ghost pending draft on queue failure rollback):**
+  - `apps/hub/src/social.ts` (`queueDraftInTx`) & `apps/hub/src/studio.ts` (`#finalizeBulkDrafts`): inserts and queues/schedules the draft inside a single `store.transact(...)` so a queue failure rolls back both the DB row and `draft.created` event (0 orphan DB rows and 0 ghost pending drafts in the reducer).
+  - Test: `apps/hub/test/rereview-073.test.ts` — `M4: Forced queue failure rolls back via decideDraft(reject) so reducer has 0 ghost pending drafts`.
+- **M5 (Cancelling a queued HD job advances the batch):**
+  - `apps/hub/src/core.ts`: `cancelJob` triggers `studio.afterHdFailed` (and `afterExplainerVideoFailed` / `afterCaption`) when cancelling a queued job with no run yet.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `M5: Cancelling a queued HD job triggers afterHdFailed and advances the next queued bulk item`.
+- **L1 (Clear `meta.queued` on manual schedule / swap):**
+  - `apps/hub/src/content.ts`: `scheduleDraft` and `swapDraftSchedule` clear `meta.queued` so `compactQueue` never pulls hand-moved drafts back. *(Note: drafts queued before this change have no `meta.queued` flag and are already skipped by `compactQueue`.)*
+  - Test: `apps/hub/test/rereview-073.test.ts` — `L1: scheduleDraft and swapDraftSchedule clear meta.queued so compactQueue does not move hand-moved drafts back`.
+- **L3 (Duplicate bulk batch guard within 10 minutes):**
+  - `apps/hub/src/studio.ts`: `bulkQuickPost` refuses (`409`) a second batch with the same sorted `upload_ids` + `accounts` made in the last 10 minutes (unless `post_anyway: true`).
+  - Test: `apps/hub/test/rereview-073.test.ts` — `L3 & L4: Duplicate bulk batch with same file set within 10 min is refused (409); owner-typed bulk fires onBulkSetReady`.
+- **L4 (`#maybeNotifyBulkSet` on owner-typed caption path):**
+  - `apps/hub/src/studio.ts`: `#proceedAfterBulkHd` calls `this.#maybeNotifyBulkSet(batch)` after `#finalizeBulkDrafts` on the owner-typed caption path.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `L3 & L4: Duplicate bulk batch with same file set within 10 min is refused (409); owner-typed bulk fires onBulkSetReady`.
+
+### Verification (Raw Totals)
+- Targeted 073 tests (`apps/hub/test/rereview-073.test.ts`, `apps/hub/test/queue-bulk.test.ts`, `apps/hub/test/triggers-mcp.test.ts`, `packages/tools/test/comfy.test.ts`): `30 pass, 0 fail, 256 expect() calls` (`16.80s`, exit `0`).
+- `bun run typecheck`: exit `0`.
+- `bun run --cwd apps/web build`: `✓ 4142 modules transformed. ✓ built in 5.46s` (exit `0`, zero `node:crypto` warnings).
+- Full `bun test`: `609 pass, 1 skip, 1 fail` across `112` files (`7007 expect() calls`, `509.54s`). The single failure was transient (`apps/hub/test/content.test.ts > feature log`), which passed immediately on re-run (`6 pass, 0 fail, 5.43s`).

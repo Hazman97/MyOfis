@@ -30,7 +30,7 @@ export function whatsappAvailable(): boolean {
 }
 
 type Answer = { id: number; ok: boolean; error?: string; [k: string]: unknown };
-type StateEvent = { event: "state"; state: string; me?: string | null };
+type StateEvent = { event: "state"; state: string; me?: string | null; qr?: string };
 
 /** The running worker (one per runner process). Tests replace it with `setWaWorkerFactory`. */
 export interface WaWorker {
@@ -188,9 +188,9 @@ const linkState = (s: string): string => (s === "open" ? "linked" : s === "need_
 
 export const whatsappLinkTool = defineTool({
   name: "whatsapp_link",
-  description: "Link this PC to the bot's WhatsApp number with a pairing code, check the link, or unlink. Owner button only.",
+  description: "Link this PC to the bot's WhatsApp number with a pairing code or a QR, check the link, or unlink. Owner button only.",
   category: "notify",
-  input: z.object({ action: z.enum(["status", "link", "logout"]), phone: z.string().max(20).optional() }),
+  input: z.object({ action: z.enum(["status", "link", "qr", "logout"]), phone: z.string().max(20).optional() }),
   risk: () => "safe",
   describe: (i) => `WhatsApp ${i.action}`,
   async execute(input, ctx: ToolContext) {
@@ -208,6 +208,30 @@ export const whatsappLinkTool = defineTool({
         const me = w.me;
         await report({ state: linkState(settled), me });
         return { ok: true, summary: `WhatsApp: ${linkState(settled)}`, output: { state: linkState(settled) } };
+      }
+      if (input.action === "qr") {
+        const q = await w.call("qr", {}, 45_000);
+        if (!q.ok) throw new Error(q.error ?? "no QR from WhatsApp");
+        if (q.already) {
+          await report({ state: "linked" });
+          return { ok: true, summary: "WhatsApp already linked", output: { state: "linked" } };
+        }
+        let last = String(q.qr ?? "");
+        await report({ state: "pairing", qr: last });
+        ctx.emit({ type: "agent.thinking", payload: { summary: "Scan the QR: WhatsApp → Linked devices → Link a device" } });
+        // WhatsApp rotates the QR about every 20 s: pass each new one to the page
+        const end = await waitState(w, ["open", "logged_out"], 180_000, ctx.signal, (s) => {
+          if (s.qr && s.qr !== last) {
+            last = s.qr;
+            void report({ state: "pairing", qr: last });
+          }
+        });
+        if (end === "open") await report({ state: "linked", me: w.me });
+        if (end !== "open") {
+          await report({ state: "unlinked", error: end === "cancelled" ? "cancelled" : "the QR was not scanned in time" });
+          return { ok: false, summary: "WhatsApp not linked (QR not scanned in time)", output: { state: end } };
+        }
+        return { ok: true, summary: "WhatsApp linked", output: { state: "linked" } };
       }
       const phone = (input.phone ?? "").replace(/\D/g, "");
       if (!phone) throw new ToolDenied("the bot's phone number is needed to link");

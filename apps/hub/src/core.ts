@@ -268,6 +268,10 @@ export class Hub {
       tx.update(jobs).set({ status: "cancelled" }).where(eq(jobs.id, jobId)).run();
       emit({ type: "job.cancelled", payload: { job_id: jobId, reason } }, { agent_id: job.agent_id });
     });
+    // Task 073 M5: cancelling a queued job (no run yet) must still trigger studio failure hooks so batches don't stall.
+    if (job.type === "video_hd" || job.type === "tiktok_hd") this.studio?.afterHdFailed(job, "cancelled", reason);
+    if (job.type === "explainer_video") this.studio?.afterExplainerVideoFailed(job, "cancelled", reason);
+    if (job.type === "caption_only") this.studio?.afterCaption("", job, "cancelled", reason);
   }
 
   cancelRun(runId: string, reason = "cancelled by owner"): void {
@@ -340,6 +344,7 @@ Error: ${r.error}` : ""}` });
    */
   /** Whether approving this draft sends it somewhere (its website, or a connected social account). */
   canPublish(draft: ContentDraft): boolean {
+    if (draft.kind === "video_script") return false;
     if (draft.kind === "web_post") return true;
     return this.social.canPost(draft);
   }
@@ -386,12 +391,13 @@ Error: ${r.error}` : ""}` });
     setId: string,
     workspaceId: string,
     input: { decision: "approve" | "reject"; publish_at?: string | null; post_now?: boolean; feedback?: string },
-  ): Promise<{ drafts: ContentDraft[]; decided_count: number; past_time_count: number }> {
+  ): Promise<{ drafts: ContentDraft[]; decided_count: number; past_time_count: number; empty_body_count: number }> {
     const all = this.content.listDraftsBySet(workspaceId, setId);
     if (!all.length) throw new HttpError(404, "draft set not found");
     const out: ContentDraft[] = [];
     let decidedCount = 0;
     let pastTimeCount = 0;
+    let emptyBodyCount = 0;
     const minFutureMs = Date.now() + 60_000;
     const maxFutureMs = Date.now() + 60 * 86_400_000;
     for (const d of all) {
@@ -400,7 +406,19 @@ Error: ${r.error}` : ""}` });
         out.push(d);
         continue;
       }
+      // Task 073 M1: never break set approval partway on an empty-body draft; skip and report count.
+      if (input.decision === "approve" && !d.body.trim()) {
+        emptyBodyCount++;
+        out.push(d);
+        continue;
+      }
       const canPub = this.canPublish(d);
+      if (input.decision === "approve" && !input.publish_at && d.meta?.bulk_when === "queue" && canPub && input.post_now !== true) {
+        const queued = this.queueDraft(d.id, workspaceId);
+        decidedCount++;
+        out.push(queued);
+        continue;
+      }
       const rawCandidate = input.decision === "approve" && canPub ? (input.publish_at ?? d.meta?.proposed_publish_at ?? null) : null;
       const candMs = rawCandidate ? Date.parse(rawCandidate) : Number.NaN;
       const isValidFuture = Number.isFinite(candMs) && candMs >= minFutureMs && candMs <= maxFutureMs;
@@ -423,7 +441,7 @@ Error: ${r.error}` : ""}` });
         out.push(decided);
       }
     }
-    return { drafts: out, decided_count: decidedCount, past_time_count: pastTimeCount };
+    return { drafts: out, decided_count: decidedCount, past_time_count: pastTimeCount, empty_body_count: emptyBodyCount };
   }
 
   /** Schedule (or clear schedule on) every draft in a set in `workspaceId`. */
@@ -442,6 +460,11 @@ Error: ${r.error}` : ""}` });
         continue;
       }
       if (publishAt && !this.canPublish(d)) {
+        out.push(d);
+        continue;
+      }
+      // Task 073 M1: skip empty-body pending drafts instead of aborting mid-set
+      if (d.status === "draft" && !d.body.trim()) {
         out.push(d);
         continue;
       }
@@ -969,17 +992,37 @@ Error: ${r.error}` : ""}` });
     const cleanedTitle = fixEscapedNewlines(msg.title);
     const cleanedBody = fixEscapedNewlines(msg.body);
     const rawSetId = msg.meta?.set_id ? scopeSetId(run.id, msg.meta.set_id) : msg.meta?.set_id;
-    const finalMeta = withAccount(
-      msg.meta
-        ? {
-            ...msg.meta,
-            ...(rawSetId !== undefined ? { set_id: rawSetId } : {}),
-            excerpt: fixEscapedNewlines(msg.meta.excerpt),
-            cover_upload_id: safeCover,
-            video_upload_id: videoOk ? video!.id : null,
-            images: safeImages,
-          }
-        : null,
+    const isExplainerDaily = job?.type === "explainer_daily";
+    const scriptRound = typeof job?.input.script_round === "number" && job.input.script_round >= 1 ? job.input.script_round : 1;
+    const withExplainerMeta = (m: WebPost | null): WebPost | null => {
+      if (!isExplainerDaily) return m;
+      const base = m ?? WebPost.parse({ post_type: "social" });
+      if (msg.kind === "video_script") {
+        return {
+          ...base,
+          script_round: scriptRound,
+          ...(account ? { tiktok_account: account, social_account: account } : {}),
+        };
+      }
+      return {
+        ...base,
+        bulk_when: "queue",
+        ...(msg.platform === "tiktok" && !m?.placement ? { placement: "tiktok" as const } : {}),
+      };
+    };
+    const finalMeta = withExplainerMeta(
+      withAccount(
+        msg.meta
+          ? {
+              ...msg.meta,
+              ...(rawSetId !== undefined ? { set_id: rawSetId } : {}),
+              excerpt: fixEscapedNewlines(msg.meta.excerpt),
+              cover_upload_id: safeCover,
+              video_upload_id: videoOk ? video!.id : null,
+              images: safeImages,
+            }
+          : null,
+      ),
     );
     // 042 review #5: hub always re-checks placement on draft insert
     const placementProblems = !refusal
@@ -1138,8 +1181,13 @@ Error: ${r.error}` : ""}` });
       if (status === "done") this.studio?.afterHd(run.id, job);
       else this.studio?.afterHdFailed(job, status, error);
     }
+    if (job?.type === "explainer_video") {
+      if (status === "done") this.studio?.afterExplainerVideo(run.id, job);
+      else this.studio?.afterExplainerVideoFailed(job, status, error);
+    }
     if (job?.type === "caption_only") this.studio?.afterCaption(run.id, job, status, error);
     if (job?.type === "wa_send") void this.whatsapp?.afterSend(job, status, error);
+    if (job?.type === "wa_link") this.whatsapp?.afterLink(job, status, error);
     if (job?.type === "consult") {
       const parentId = job.input.parent_run_id;
       const consultId = job.input.consult_id;
@@ -1327,14 +1375,18 @@ Error: ${r.error}` : ""}` });
     // a consult answer is one level deep: no asking or handing off from there
     const tools = (
       direct
-        ? [direct]
+        ? direct === "explainer_render"
+          ? ["explainer_render", "video_hd"]
+          : [direct]
         : featureNote
           ? FEATURE_NOTE_TOOLS
           : captionOnly
             ? agent.tools.filter((t) => t === "skills_list" || t === "skill_view")
-            : job.type === "consult"
-              ? agent.tools.filter((t) => t !== "consult_agent" && t !== "consult_team" && t !== "handoff")
-              : agent.tools
+            : job.type === "explainer_daily"
+              ? agent.tools.filter((t) => !["explainer_render", "video_hd", "video_tiktok_hd", "video_edit"].includes(t))
+              : job.type === "consult"
+                ? agent.tools.filter((t) => t !== "consult_agent" && t !== "consult_team" && t !== "handoff")
+                : agent.tools
     )
       // members' own agents run on the owner's PC: only the safe tool set (checked on save too)
       .filter((t) => !memberAgent || MEMBER_TOOLS.has(t))
@@ -1378,7 +1430,7 @@ Error: ${r.error}` : ""}` });
       memory: { memory: this.learning.entries("memory", agent.id, ws), user: this.learning.entries("user", agent.id, ws) },
       memory_write_approval: forMember ? false : this.learning.writeApproval,
       skills: tools.some((t) => t.startsWith("skill")) ? skillsFor(config, this.learning.skills()) : [],
-      mcp_servers: this.mcp ? this.mcp.forAgent(ws, config) : [],
+      mcp_servers: !captionOnly && this.mcp ? this.mcp.forAgent(ws, config) : [],
       projects: this.db
         .select({ id: projects.id, slug: projects.slug, name: projects.name, live_url: projects.live_url, repo_url: projects.repo_url })
         .from(projects)

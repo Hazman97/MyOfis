@@ -52,6 +52,7 @@ import {
   WebPost,
   ExternalActivityInput,
   freshFetch,
+  validateNumbersInFactSheet,
 } from "@agent-office/shared";
 import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY } from "@agent-office/tools";
 import { DiskUsage } from "./diskUsage.ts";
@@ -1309,6 +1310,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       drafts: res.drafts.map((d) => ({ ...d, can_publish: hub.canPublish(d), placement_problems: placementCheck(d) })),
       decided_count: res.decided_count,
       past_time_count: res.past_time_count,
+      empty_body_count: res.empty_body_count,
     });
   });
   api.post("/drafts/sets/:setId/schedule", async (c) => {
@@ -1333,8 +1335,9 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   });
   api.post("/drafts/:id/publish", async (c) => {
     // "Publish now / again": a website post goes to its site, a Facebook caption to the Page
-    if (hub.content.draft(c.req.param("id"))?.publish_at) hub.content.clearSchedule(c.req.param("id"));
     const d = hub.content.draft(c.req.param("id"));
+    if (d?.kind === "video_script") throw new HttpError(400, "video_script drafts cannot be published directly; approve to render the video first");
+    if (d?.publish_at) hub.content.clearSchedule(c.req.param("id"));
     if (d && d.kind !== "web_post" && isZernioPlatform(d.platform)) return c.json({ draft: await hub.social.post(d.id) });
     return c.json({ draft: await hub.publisher.publish(c.req.param("id")) });
   });
@@ -1479,12 +1482,74 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.get("/evergreen/:accountId/summary", (c) => c.json(hub.evergreen.performanceSummary(W(c), c.req.param("accountId"))));
 
   api.post("/drafts/:id/decide", async (c) => {
+    const id = c.req.param("id");
     const decision = DraftDecision.parse(await c.req.json());
+    const existing = hub.content.draft(id);
     if (decision.decision === "approve" && decision.publish_at) {
-      const d = hub.content.draft(c.req.param("id"));
-      if (d && !hub.canPublish(d)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
+      if (existing && !hub.canPublish(existing)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
     }
-    const draft = hub.content.decideDraft(c.req.param("id"), decision);
+
+    // Task 074 Step 1: `video_script` draft -> approve starts direct `explainer_video` job; reject with feedback starts revision (max 3 rounds).
+    if (existing?.kind === "video_script") {
+      if (decision.decision === "approve" && decision.publish_at) {
+        throw new HttpError(400, "video_script drafts cannot be scheduled; approve the script first to render the video");
+      }
+      let nextDecision = decision;
+      if (decision.decision === "approve" && decision.meta?.script) {
+        const numCheck = validateNumbersInFactSheet(decision.meta.script);
+        if (!numCheck.ok && !decision.meta.owner_override) {
+          nextDecision = {
+            ...decision,
+            meta: {
+              ...decision.meta,
+              owner_override: `Nombor belum disahkan dalam fact_sheet: ${numCheck.unverifiedNumbers.join(", ")}`.slice(0, 500),
+            },
+          };
+        }
+      }
+      const draft = hub.content.decideDraft(id, nextDecision);
+      if (draft.status === "rejected") {
+        await hub.afterReject(draft);
+        const fb = decision.feedback?.trim();
+        if (fb && hub.studio) {
+          const rev = hub.studio.reviseExplainerScript(draft, fb);
+          return c.json({ draft, revision_job_id: rev.job?.id ?? null, revision_refused: rev.refused ?? null });
+        }
+        return c.json({ draft });
+      }
+      const { job } = hub.studio!.startExplainerVideo(draft.id, W(c));
+      return c.json({ draft: hub.content.draft(draft.id) ?? draft, render_job_id: job.id });
+    }
+
+    // Task 073/074: drafts with meta.bulk_when === "queue" go into the account's next queue slot on approve (never post immediately)
+    if (decision.decision === "approve" && !decision.publish_at && existing?.status === "draft" && existing.meta?.bulk_when === "queue" && hub.canPublish(existing)) {
+      if (decision.body !== undefined || decision.title !== undefined || decision.meta !== undefined) {
+        const nextBody = decision.body ?? existing.body;
+        if (!nextBody.trim()) throw new HttpError(400, "caption cannot be empty");
+        const nextTitle = decision.title ?? existing.title;
+        const nextMeta = decision.meta ? WebPost.parse({ ...existing.meta, ...decision.meta }) : existing.meta;
+        if (decision.meta) checkRoomUploads(db, W(c), nextMeta);
+        db.update(contentDrafts).set({ body: nextBody, title: nextTitle, meta: nextMeta }).where(eq(contentDrafts.id, id)).run();
+      }
+      const queued = hub.queueDraft(id, W(c));
+      return c.json({ draft: queued, queued: true });
+    }
+    // Task 073 H1: single approval of a `bulk_when === "daily"` draft honours its planned `proposed_publish_at`
+    let effectiveDecision = decision;
+    if (
+      decision.decision === "approve" &&
+      !decision.publish_at &&
+      existing?.status === "draft" &&
+      existing.meta?.bulk_when === "daily" &&
+      existing.meta.proposed_publish_at &&
+      hub.canPublish(existing)
+    ) {
+      const candMs = Date.parse(existing.meta.proposed_publish_at);
+      if (Number.isFinite(candMs) && candMs >= Date.now() + 60_000 && candMs <= Date.now() + 60 * 86_400_000) {
+        effectiveDecision = { ...decision, publish_at: new Date(candMs).toISOString() };
+      }
+    }
+    const draft = hub.content.decideDraft(id, effectiveDecision);
     if (draft.status === "rejected") {
       await hub.afterReject(draft);
       return c.json({ draft });
@@ -1497,6 +1562,13 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     }
     // a website post goes live once the owner approves it (the result or error is kept on the draft)
     return c.json({ draft: await hub.afterApprove(draft) });
+  });
+
+  /** Task 074: retry rendering a failed `video_script` draft. */
+  api.post("/drafts/:id/retry-render", (c) => {
+    const id = c.req.param("id");
+    const { job } = hub.studio!.startExplainerVideo(id, W(c), { retry: true });
+    return c.json({ job_id: job.id, draft: hub.content.draft(id) });
   });
 
   // chat with an agent (each message is a "chat" job; replies are the run's text)
@@ -1647,8 +1719,10 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ settings: hub.whatsapp.saveSettings(body) });
   });
   api.post("/whatsapp/link", ownerOnly, async (c) => {
-    const body = z.object({ phone: z.string().min(6).max(30) }).parse(await c.req.json());
-    return c.json({ job: hub.whatsapp.link(body.phone, W(c)) }, 201);
+    const body = z
+      .object({ phone: z.string().min(6).max(30).optional(), method: z.enum(["code", "qr"]).default("code") })
+      .parse(await c.req.json());
+    return c.json({ job: hub.whatsapp.link(body.phone, W(c), body.method) }, 201);
   });
   api.post("/whatsapp/check", ownerOnly, (c) => c.json({ job: hub.whatsapp.check(W(c)) }, 201));
   api.post("/whatsapp/unlink", ownerOnly, (c) => c.json({ job: hub.whatsapp.unlink(W(c)) }, 201));
@@ -2036,6 +2110,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         state: z.string().max(20),
         me: z.string().max(40).nullable().optional(),
         code: z.string().max(16).nullable().optional(),
+        qr: z.string().max(1000).nullable().optional(),
         error: z.string().max(500).nullable().optional(),
       })
       .parse(await c.req.json());

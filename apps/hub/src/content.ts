@@ -303,14 +303,15 @@ export class Content {
     return toDraft(updated);
   }
 
-  /** Set or clear the time an approved draft goes out. Only before it is published. */
+  /** Set or clear the time an approved draft goes out. Only before it is published. Clears `meta.queued` (Task 073 L1). */
   scheduleDraft(id: string, publishAt: string | null): ContentDraft {
     const row = this.db.select().from(contentDrafts).where(eq(contentDrafts.id, id)).get();
     if (!row) throw new HttpError(404, "draft not found");
     if (row.status !== "approved" && row.status !== "edited") throw new HttpError(409, row.status === "draft" ? "approve the draft first" : `draft is already ${row.status}`);
+    const nextMeta = row.meta?.queued ? { ...row.meta, queued: undefined } : row.meta;
     const r = this.db
       .update(contentDrafts)
-      .set({ publish_at: publishAt ? scheduleTime(publishAt) : null })
+      .set({ publish_at: publishAt ? scheduleTime(publishAt) : null, ...(row.meta?.queued ? { meta: nextMeta } : {}) })
       .where(eq(contentDrafts.id, id))
       .returning()
       .get()!;
@@ -329,8 +330,20 @@ export class Content {
     const isScheduled = (r: DraftRow) => !!r.publish_at && (r.status === "approved" || r.status === "edited");
     if (!isScheduled(rowA) || !isScheduled(rowB)) throw new HttpError(400, "both drafts must be scheduled");
     const [a, b] = this.store.transact((tx) => {
-      const updatedA = tx.update(contentDrafts).set({ publish_at: rowB.publish_at }).where(eq(contentDrafts.id, rowA.id)).returning().get()!;
-      const updatedB = tx.update(contentDrafts).set({ publish_at: rowA.publish_at }).where(eq(contentDrafts.id, rowB.id)).returning().get()!;
+      const metaA = rowA.meta?.queued ? { ...rowA.meta, queued: undefined } : rowA.meta;
+      const metaB = rowB.meta?.queued ? { ...rowB.meta, queued: undefined } : rowB.meta;
+      const updatedA = tx
+        .update(contentDrafts)
+        .set({ publish_at: rowB.publish_at, ...(rowA.meta?.queued ? { meta: metaA } : {}) })
+        .where(eq(contentDrafts.id, rowA.id))
+        .returning()
+        .get()!;
+      const updatedB = tx
+        .update(contentDrafts)
+        .set({ publish_at: rowA.publish_at, ...(rowB.meta?.queued ? { meta: metaB } : {}) })
+        .where(eq(contentDrafts.id, rowB.id))
+        .returning()
+        .get()!;
       return [updatedA, updatedB] as const;
     });
     return { a: toDraft(a), b: toDraft(b) };

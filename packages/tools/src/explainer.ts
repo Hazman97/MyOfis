@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
 import {
   ExplainerScript,
+  validateExplainerFacts,
   validateExplainerScript,
   validateNumbersInFactSheet,
   buildComposition,
@@ -64,11 +65,12 @@ export const explainerRenderTool = defineTool({
       throw new ToolDenied(`Script validation failed: ${vRes.errors.join("; ")}`);
     }
 
-    // 2. Fact sheet verification (blocks render on unverified numbers unless pasted: true)
+    // 2. Fact sheet & pillar policy verification (blocks render on unverified numbers or policy violations unless pasted: true)
     const factCheck = validateNumbersInFactSheet(script);
-    if (!factCheck.ok) {
+    const policyCheck = validateExplainerFacts(script);
+    if (!policyCheck.ok) {
       throw new ToolDenied(
-        `Unverified numbers not found in fact_sheet (with source_url): ${factCheck.unverifiedNumbers.join(", ")}. Verify with web_fetch and add them to fact_sheet.`,
+        `Fact/policy check failed: ${policyCheck.errors.join("; ")}. Verify with web_fetch and fix the script before rendering.`,
       );
     }
 
@@ -376,10 +378,12 @@ export const explainerRenderTool = defineTool({
       name: finalMp4Name,
       content_type: "video/mp4",
       fact_sheet: script.fact_sheet,
+      pillar: script.pillar,
       unverified: factCheck.unverified,
     });
 
-    const summary = `Berjaya bina video penerangan "${script.topic}" (${round2(totalDuration)}s, ${sceneClips.length} babak). Guna save_draft(video: "${upload.id}") untuk simpan draf.`;
+    const ttsNote = voiceSynthesized ? "" : " (NOTA: TTS tidak tersedia — dirender tanpa suara dengan teks atas skrin; catat dalam self_check.notes.)";
+    const summary = `Berjaya bina video penerangan "${script.topic}" (${round2(totalDuration)}s, ${sceneClips.length} babak)${ttsNote}. Guna save_draft(video: "${upload.id}") untuk simpan draf.`;
 
     return {
       ok: true,

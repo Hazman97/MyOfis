@@ -21,13 +21,24 @@ Continue from here, in this order:
   1. ~~**Stage 1b:** `063` → `064` → `068` → CHECKPOINT A2~~ — **done, reviewed and committed 2026-12-04** (070 too).
   2. ~~**CHECKPOINT A fixes:** `047-048-review.md` + 042/040 follow-ups~~ — done; re-checked 2026-12-04: earlier
      Highs fixed, new findings in **`073-checkpoint-a-rereview-fixes.md`** (1 High, 5 Medium, 5 Low).
-  2a. **`073`** → **stop** (Claude re-checks A again).
   2b. ~~`072`~~ — done, reviewed and committed 2026-12-04.
-  3. `045` → **CHECKPOINT C** (only after the owner says Checkpoint A passed).
-  4. `044`, `046` → **CHECKPOINT D**.
-  5. Stage 6 → **CHECKPOINT F**.
-  6. Stage 7 → **CHECKPOINT G**.
-  7. Stage 8 → **CHECKPOINT H**.
+
+## New order (owner, 2026-12-05): MyOfis is for the owner's own use first
+The owner does not sell MyOfis. He uses it himself, fully automated, and grows his own creator account (TikTok
+affiliate) as the proof that it works. So the creator autopilot and the WhatsApp collection bot come first, and
+the selling/customer items move to the end. Do the items **in this order**, one at a time, and stop at each stop:
+  1. ~~**`074-review.md`** fixes (H1, M1–M3, L1–L3) → append "## Fixes after review" to `074-report.md` → **stop**.
+     074 was built before 073; that order break is accepted, do not undo it.~~ Done, reviewed and committed 2026-12-05.
+  2. ~~**`073`** (reuse the `meta.bulk_when` queue branch that 074 added; do not add a second mechanism) → **stop**
+     (Claude re-checks Checkpoint A). No auto-posting to real accounts before this passes.~~ Done, reviewed and committed 2026-12-05 (Checkpoint A passed).
+  3. **`057`** WhatsApp collection bot ("Kutipan", Netflix money), including all its "Update 2026-12-05" sections.
+     Do the two leftovers at the top of 057 ("Leftovers from the 073/074 review") first → **stop**.
+  4. **`066`** affiliate centre → **stop**.
+  5. **`044`** weekly autopilot → **stop**.
+  6. `045` post performance, then `046` comments/DM replies → **CHECKPOINT D**.
+  7. Stage 7 (`062`, `061`) → **CHECKPOINT G**.
+  8. Then `065`, `067`, `069` (Stage 8 without 066).
+  9. Last (selling/customers, owner not doing this now): `059`, `058`, `060`.
 
 ## Stage 1 — review fixes (must come first: real accounts and real posts depend on them)
 1. `041-review.md` fixes → append "## Fixes after review" to `041-report.md`

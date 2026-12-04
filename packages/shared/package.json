@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./node/pm2": "./src/node/pm2.ts",
-    "./node/offsiteCrypto": "./src/node/offsiteCrypto.ts"
+    "./node/offsiteCrypto": "./src/node/offsiteCrypto.ts",
+    "./node/triggers": "./src/node/triggers.ts"
   },
   "dependencies": {
     "zod": "4.6.7"

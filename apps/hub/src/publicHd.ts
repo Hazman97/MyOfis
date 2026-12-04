@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, openSync, closeSync, readSync, writeSync, readdi
 import { constants as osConstants, setPriority } from "node:os";
 import { basename, join } from "node:path";
 import {
+  HD_TARGETS,
   STORY_MAX_SECONDS,
   TIMEZONE,
   freshFetch,
@@ -126,19 +127,10 @@ function emptyDir(dir: string): void {
   }
 }
 
-const TARGET_MAXRATE_KBPS: Record<HdTarget, number> = {
-  tiktok: 10_000,
-  vertical: 10_000,
-  story: 10_000,
-  feed_4x5: 10_000,
-  square: 10_000,
-  whatsapp: 2_500,
-  whatsapp_status: 2_500,
-};
-
-function estimateOutputBytes(target: HdTarget, durationSec: number): number {
-  const kbps = TARGET_MAXRATE_KBPS[target] ?? 10_000;
-  return Math.ceil(((kbps * 1000) / 8) * Math.max(1, durationSec) * 1.1);
+/** Task 073 L5 (040 #4): reserve output disk space using the target's actual `max_mbps` from `HD_TARGETS` (30 TikTok/vertical, 25 Story/feed, 2.5 WhatsApp). */
+export function estimateOutputBytes(target: HdTarget, durationSec: number): number {
+  const maxMbps = HD_TARGETS[target]?.max_mbps ?? 10;
+  return Math.ceil(((maxMbps * 1_000_000) / 8) * Math.max(1, durationSec) * 1.1);
 }
 
 async function spawnLogged(cmd: string[], cwd: string, lowerPriority = false): Promise<{ code: number; stdout: string; stderr: string }> {

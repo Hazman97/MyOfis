@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ExplainerScript } from "./explainer.ts";
 import { SocialPlacement } from "./video.ts";
 
 /**
@@ -206,6 +207,7 @@ export const DraftKind = z.enum([
   "style_guide",
   "web_post",
   "video",
+  "video_script",
   "email",
   "other",
 ]);
@@ -221,6 +223,8 @@ export const WebPostFactItem = z.object({
   claim: z.string().min(1).max(300),
   value: z.string().min(1).max(100),
   source_url: z.string().url().max(500).optional(),
+  title: z.string().max(150).optional(),
+  published_at: z.string().max(40).optional(),
   verified: z.boolean().default(true),
 });
 
@@ -292,6 +296,24 @@ export const WebPost = z.object({
   proposed_publish_at: z.string().max(40).nullable().optional(),
   /** Optional verified fact sheet attached by explainer_render via save_draft. */
   fact_sheet: z.array(WebPostFactItem).max(20).optional(),
+  /** Content pillar for daily infographic drafts (Task 074). */
+  pillar: z.enum(["tech", "general", "money", "trend"]).optional(),
+  /** Full ExplainerScript stored on `video_script` drafts before rendering (Task 074). */
+  script: ExplainerScript.optional(),
+  /** Approved TikTok caption carried from `video_script` to the rendered `video` draft (Task 074). */
+  caption: z.string().max(2200).optional(),
+  /** Target TikTok account id carried on `video_script` and rendered `video` drafts (Task 074). */
+  tiktok_account: z.string().max(100).nullable().optional(),
+  /** Source `video_script` draft id on the rendered `video` draft (Task 074). */
+  script_draft_id: z.string().max(64).nullable().optional(),
+  /** Revision round (1..3) for feedback loops on `video_script` drafts (Task 074). */
+  script_round: z.number().int().min(1).max(10).optional(),
+  /** Warning recorded when the owner approves an edited `video_script` whose numbers are not in fact_sheet (Task 074). */
+  owner_override: z.string().max(500).nullable().optional(),
+  /** Direct `explainer_video` job id created when a `video_script` draft is approved (Task 074). */
+  render_job_id: z.string().max(64).nullable().optional(),
+  /** Approve-time posting intent: "queue" puts the draft in the account's next queue slot instead of posting now (Task 073/074). */
+  bulk_when: z.enum(["queue", "daily", "draft"]).optional(),
   /** True when the video script was pasted without fact-sheet verification. */
   unverified: z.boolean().optional(),
   /** Who authored the draft: "owner" (Quick Post / Telegram /post) or "agent". */
@@ -334,6 +356,9 @@ export const WebPostEdit = z.object({
   set_id: z.string().max(64).nullable().optional(),
   proposed_publish_at: z.string().max(40).nullable().optional(),
   first_comment: z.string().max(1000).optional(),
+  script: ExplainerScript.optional(),
+  caption: z.string().max(2200).optional(),
+  owner_override: z.string().max(500).nullable().optional(),
 });
 export type WebPostEdit = z.infer<typeof WebPostEdit>;
 

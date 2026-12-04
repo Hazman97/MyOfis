@@ -82,6 +82,36 @@ export const directRuntime: AgentRuntime = {
       const out = await runTool(def, { ...params, video: n + 1 }, toolCtx);
       if (!out.ok) throw new Error(out.summary);
       msg.push(out.summary);
+    } else if (tool === "explainer_render") {
+      // Task 074: direct explainer_video job (0 LLM tokens) -> explainer_render(script) -> video_hd(vertical)
+      const renderOut = await runTool(def, job.input.script, toolCtx);
+      if (!renderOut.ok) throw new Error(renderOut.summary);
+      const rObj = (renderOut.output ?? {}) as { video_id?: string; voice_synthesized?: boolean };
+      let finalVideoId = rObj.video_id ?? toolCtx.renders.at(-1)?.id ?? "";
+      const voiceSynthesized = Boolean(rObj.voice_synthesized);
+      const hdDef = TOOL_REGISTRY["video_hd"];
+      let hdFailed: string | undefined;
+      if (finalVideoId && hdDef && agent.tools.includes("video_hd")) {
+        toolCtx.attachments.push({ id: finalVideoId, name: "explainer.mp4", content_type: "video/mp4" });
+        const hdOut = await runTool(
+          hdDef,
+          {
+            video: toolCtx.attachments.length,
+            target: "vertical",
+            mode: "auto",
+            ...(job.input.brand ? { brand: true } : {}),
+            ...(typeof job.input.project === "string" ? { project: job.input.project } : {}),
+          },
+          toolCtx,
+        );
+        if (hdOut.ok) {
+          const hObj = (hdOut.output ?? {}) as { video_id?: string };
+          if (hObj.video_id) finalVideoId = hObj.video_id;
+        } else {
+          hdFailed = (hdOut.summary || "video_hd failed").slice(0, 200);
+        }
+      }
+      msg.push(JSON.stringify({ video_id: finalVideoId, voice_synthesized: voiceSynthesized, ...(hdFailed ? { hd_failed: hdFailed } : {}) }));
     } else {
       const out = await runTool(def, job.input.plan, toolCtx);
       if (!out.ok) throw new Error(out.summary);

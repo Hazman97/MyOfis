@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import { LoaderCircle, MessageCircle, RefreshCw, Unlink } from "lucide-vue-next";
+import { LoaderCircle, MessageCircle, QrCode, RefreshCw, Unlink } from "lucide-vue-next";
+import { renderSVG } from "uqr";
 import { api, type WhatsAppView } from "../api/http.ts";
 import type { HdTarget } from "@agent-office/shared";
 
@@ -11,6 +12,9 @@ const busy = ref(false);
 const error = ref("");
 const msg = ref("");
 let timer: ReturnType<typeof setInterval> | null = null;
+// The page reloads every 2 s for the QR/code; the form is filled from the server only on the first load and
+// right after saving, otherwise the reload wipes numbers while they are being typed.
+let fillForm = true;
 
 const TARGETS: { id: HdTarget; label: string }[] = [
   { id: "whatsapp_status", label: "WhatsApp Status" },
@@ -20,11 +24,16 @@ const TARGETS: { id: HdTarget; label: string }[] = [
 ];
 
 const state = computed(() => view.value?.status.state ?? "unlinked");
+// WhatsApp's login QR, drawn here from its text (rotates about every 20 s; the page reloads every 2 s while it shows)
+const qrSvg = computed(() => {
+  const q = view.value?.status.qr;
+  return q ? renderSVG(q, { border: 2, ecc: "L", pixelSize: 6 }) : "";
+});
 const stateText = computed(() => {
   const s = view.value?.status;
   if (!s) return "…";
   if (s.state === "linked") return `Disambung${s.me ? ` sebagai ${s.me}` : ""}`;
-  if (s.state === "pairing") return "Menunggu kod dimasukkan di phone bot";
+  if (s.state === "pairing") return s.qr ? "Imbas QR dengan phone bot" : "Menunggu kod dimasukkan di phone bot";
   if (s.state === "connecting") return "Menyambung…";
   if (s.state === "logged_out") return "Telah dilog keluar: sambung semula";
   return "Belum disambung";
@@ -34,7 +43,8 @@ async function load() {
   try {
     const v = await api.whatsapp();
     view.value = v;
-    if (!busy.value) {
+    if (fillForm) {
+      fillForm = false;
       form.numbers = [...v.settings.numbers, "", "", ""].slice(0, 3);
       form.auto = v.settings.auto.enabled;
       form.targets = [...v.settings.auto.targets];
@@ -60,8 +70,16 @@ async function run(fn: () => Promise<unknown>, ok: string) {
 }
 
 const save = () =>
-  run(() => api.saveWhatsApp({ numbers: form.numbers.filter((n) => n.trim()), auto: { enabled: form.auto, targets: form.targets } }), "Disimpan.");
+  run(
+    () =>
+      api.saveWhatsApp({ numbers: form.numbers.filter((n) => n.trim()), auto: { enabled: form.auto, targets: form.targets } }).then((r) => {
+        fillForm = true; // show the saved (normalised) numbers on the next load
+        return r;
+      }),
+    "Disimpan.",
+  );
 const link = () => run(() => api.linkWhatsApp(form.botPhone), "Kod pairing sedang diminta… tunggu sekejap.");
+const linkQr = () => run(() => api.linkWhatsAppQr(), "QR sedang diminta… tunggu sekejap.");
 const check = () => run(() => api.checkWhatsApp(), "Sedang semak sambungan…");
 const unlink = () => {
   if (!confirm("Putuskan nombor bot dari MyOfis?")) return;
@@ -73,8 +91,8 @@ const toggleTarget = (t: HdTarget) => {
 
 onMounted(() => {
   void load();
-  // the pairing code and the link state change while the owner types the code on the phone
-  timer = setInterval(() => void load(), 4000);
+  // the pairing code, the QR and the link state change while the owner uses the bot phone
+  timer = setInterval(() => void load(), 2000);
 });
 onBeforeUnmount(() => timer && clearInterval(timer));
 </script>
@@ -102,11 +120,22 @@ onBeforeUnmount(() => timer && clearInterval(timer));
         <div class="font-mono text-2xl font-bold tracking-[0.3em] text-accent">{{ view.status.code.slice(0, 4) }}-{{ view.status.code.slice(4) }}</div>
         <p class="mt-1 text-xs text-muted">Di phone bot: WhatsApp → ⋮ → Linked devices → Link a device → <strong>Link with phone number instead</strong> → masukkan kod ini (3 minit).</p>
       </div>
-      <div v-if="state !== 'linked'" class="flex flex-wrap gap-2">
-        <input v-model="form.botPhone" class="input min-h-9 flex-1" inputmode="tel" placeholder="Nombor bot, cth 011-1234 5678" />
-        <button type="button" class="btn btn-primary btn-sm min-h-9" :disabled="busy || !form.botPhone.trim()" @click="link">
-          <LoaderCircle v-if="busy" :size="14" class="animate-spin" /> Dapatkan kod
-        </button>
+      <div v-if="qrSvg && state !== 'linked'" class="flex flex-col items-center gap-2 rounded-lg bg-white p-3">
+        <!-- generated locally from WhatsApp's QR text by uqr: an SVG of squares, no outside content -->
+        <div class="size-56 [&>svg]:size-full" aria-label="WhatsApp login QR" v-html="qrSvg" />
+        <p class="text-center text-xs text-neutral-600">Di phone bot: WhatsApp → ⋮ → Linked devices → <strong>Link a device</strong> → imbas QR ini. QR bertukar setiap ~20 saat, halaman ini ikut sendiri.</p>
+      </div>
+      <div v-if="state !== 'linked'" class="space-y-2">
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn btn-primary btn-sm min-h-9 gap-1" :disabled="busy" @click="linkQr">
+            <LoaderCircle v-if="busy" :size="14" class="animate-spin" /><QrCode v-else :size="14" /> Imbas QR
+          </button>
+          <span class="self-center text-xs text-muted">atau guna kod:</span>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <input v-model="form.botPhone" class="input min-h-9 flex-1" inputmode="tel" placeholder="Nombor bot, cth 011-1234 5678" />
+          <button type="button" class="btn btn-sm min-h-9" :disabled="busy || !form.botPhone.trim()" @click="link">Dapatkan kod</button>
+        </div>
       </div>
       <div v-else class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-sm min-h-9 gap-1" :disabled="busy" @click="check"><RefreshCw :size="13" /> Semak</button>

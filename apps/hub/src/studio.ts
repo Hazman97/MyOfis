@@ -55,6 +55,7 @@ export const VIDEO_RENDER_JOB = "video_render";
 export const VIDEO_TRANSCRIBE_JOB = "video_transcribe";
 export const TIKTOK_HD_JOB = "tiktok_hd";
 export const VIDEO_HD_JOB = "video_hd";
+export const EXPLAINER_VIDEO_JOB = "explainer_video";
 
 export const BulkQuickPostInput = z.object({
   upload_ids: z.array(z.string().min(1)).min(1).max(20),
@@ -120,6 +121,9 @@ export class Studio {
   onTelegramCaptionDone: ((job: { id: string; workspace_id: string; input: Record<string, unknown> }, caption: string, error: string | null) => void) | null = null;
   /** Optional hook registered by TelegramBot to send a set approval card when bulk AI captions finish. */
   onBulkSetReady: ((setId: string, ws: string) => void) | null = null;
+  /** Optional hooks registered by TelegramBot for Task 074 two-step explainer_video completion/failure. */
+  onExplainerVideoDraftCreated: ((draft: ContentDraft, ws: string) => void) | null = null;
+  onExplainerVideoFailed: ((scriptDraft: ContentDraft, reason: string, ws: string) => void) | null = null;
 
   constructor(private readonly hub: Hub) {}
 
@@ -569,15 +573,20 @@ export class Studio {
     return first.id;
   }
 
-  #pickQuickPostAgent(ws: string): string {
+  #pickQuickPostAgent(ws: string, strict = false): string {
     const all = visibleAgents(this.hub.db, ws);
     const pick =
       all.find((a) => a.slug === "tiktok-poster" && a.enabled) ??
-      all.find((a) => a.slug === "social-manager" && a.enabled);
-    if (!pick) {
+      all.find((a) => a.slug === "pengurus-sosial" && a.enabled);
+    if (pick) return pick.id;
+    if (strict) {
       throw new HttpError(409, "tiada ejen TikTok Poster atau Pengurus Sosial yang aktif dalam ruang ini");
     }
-    return pick.id;
+    const fallback = all.find((a) => a.enabled) ?? all[0];
+    if (!fallback) {
+      throw new HttpError(409, "tiada ejen aktif dalam ruang ini");
+    }
+    return fallback.id;
   }
 
   #validateScheduleTime(publishAt: string): string {
@@ -876,7 +885,7 @@ export class Studio {
     if (!up || up.workspace_id !== ws || !up.content_type.startsWith("video/")) {
       throw new HttpError(404, "video not found");
     }
-    const agentId = this.#pickQuickPostAgent(ws);
+    const agentId = this.#pickQuickPostAgent(ws, true);
     return this.hub.createJob(
       {
         agent_id: agentId,
@@ -928,7 +937,7 @@ export class Studio {
 
   /** Estimate remaining AI token budget for `caption_only` in `ws`. Returns <= 0 when exhausted. */
   #captionBudgetLeft(ws: string): number {
-    const agentId = this.#pickQuickPostAgent(ws);
+    const agentId = this.#pickQuickPostAgent(ws, true);
     const agent = visibleAgents(this.hub.db, ws).find((a) => a.id === agentId);
     const since = new Date(`${dayKey(new Date().toISOString())}T00:00:00+08:00`).toISOString();
     let agentLeft = Number.MAX_SAFE_INTEGER;
@@ -964,6 +973,27 @@ export class Studio {
     }
     this.#pickQuickPostProject(ws, data.accounts[0]!, data.project_id);
     this.#pickQuickPostAgent(ws);
+
+    // Task 073 L3: refuse a second batch with the same file set & accounts made in the last 10 minutes (guards against Cloudflare 100s retries).
+    if (!data.post_anyway) {
+      const sig = `${[...data.upload_ids].sort().join(",")}|${[...data.accounts].sort().join(",")}`;
+      const cutoff = Date.now() - 10 * 60_000;
+      const recentRows = this.hub.db
+        .select({ key: settings.key, value: settings.value })
+        .from(settings)
+        .all()
+        .filter((r) => r.key.startsWith("bulk.batch."));
+      for (const r of recentRows) {
+        const b = r.value as BulkBatchRecord | undefined;
+        if (!b || b.workspace_id !== ws) continue;
+        const ts = Date.parse(b.created_at);
+        if (!Number.isFinite(ts) || ts < cutoff) continue;
+        const bSig = `${b.items.map((i) => i.upload_id).sort().join(",")}|${[...b.accounts].sort().join(",")}`;
+        if (bSig === sig) {
+          throw new HttpError(409, "batch dengan senarai fail sama baru sahaja dimulakan dalam 10 minit lepas (aktifkan 'Post anyway' jika mahu ulang)");
+        }
+      }
+    }
 
     const uploadRows = data.upload_ids.map((uid) => {
       const up = this.hub.publisher.upload(uid);
@@ -1179,6 +1209,7 @@ export class Studio {
     // Owner-typed caption (non-empty) can proceed to queue/daily; empty caption stays pending.
     const forcePending = !item.caption.trim();
     this.#finalizeBulkDrafts(batch, item, videoId, item.caption.trim(), runId, forcePending, "Bulk Quick Post (owner)");
+    this.#maybeNotifyBulkSet(batch);
   }
 
   #onBulkCaptionDone(batchId: string, index: number, caption: string, error: string | null, runId: string): void {
@@ -1228,11 +1259,17 @@ export class Studio {
       const targetAccounts = item.target_accounts ?? batch.accounts;
       const draftByAcc: Record<string, string> = { ...(item.draft_by_account ?? {}) };
 
+      const dailyIso =
+        batch.when === "daily" && batch.start_date && batch.daily_time
+          ? new Date(Date.parse(`${batch.start_date}T${batch.daily_time}:00+08:00`) + item.index * 86_400_000).toISOString()
+          : undefined;
+
       for (const accId of targetAccounts) {
         if (draftByAcc[accId]) continue;
         const projectId = this.#pickQuickPostProject(batch.workspace_id, accId, batch.project_id);
-        const row = this.hub.store.transact((tx, emit) =>
-          this.hub.content.insertDraft(tx, emit, {
+        // Task 073 M4: insert + queue/schedule in ONE transaction so a queue failure rolls back both DB row and events (no orphan, no ghost pending count).
+        const row = this.hub.store.transact((tx, emit) => {
+          const inserted = this.hub.content.insertDraft(tx, emit, {
             project_id: projectId,
             agent_id: agentId,
             run_id: runId ?? "",
@@ -1256,24 +1293,24 @@ export class Studio {
               placement: "tiktok",
               set_id: batch.set_id,
               source: "owner",
+              ...(batch.when === "queue" || batch.when === "daily" ? { bulk_when: batch.when } : {}),
+              ...(dailyIso ? { proposed_publish_at: dailyIso } : {}),
             }),
-          }),
-        );
-        try {
+          });
           if (!pendingOnly) {
             if (batch.when === "queue") {
-              this.hub.queueDraft(row.id, batch.workspace_id);
-            } else if (batch.when === "daily" && batch.start_date && batch.daily_time) {
-              const baseMs = Date.parse(`${batch.start_date}T${batch.daily_time}:00+08:00`);
-              const targetIso = new Date(baseMs + item.index * 86_400_000).toISOString();
-              this.hub.content.decideDraft(row.id, { decision: "approve", publish_at: targetIso });
+              this.hub.social.queueDraftInTx(tx, emit, inserted.id, batch.workspace_id, (d) => this.hub.canPublish(d));
+            } else if (dailyIso) {
+              const at = new Date().toISOString();
+              tx.update(contentDrafts)
+                .set({ status: "approved", decided_at: at, publish_at: dailyIso })
+                .where(eq(contentDrafts.id, inserted.id))
+                .run();
+              emit({ type: "draft.decided", payload: { draft_id: inserted.id, status: "approved" } }, { agent_id: inserted.agent_id });
             }
           }
-        } catch (queueErr) {
-          // Roll back the unqueued draft so a later retry never leaves an orphan or double-posts.
-          this.hub.db.delete(contentDrafts).where(eq(contentDrafts.id, row.id)).run();
-          throw queueErr;
-        }
+          return inserted;
+        });
         draftByAcc[accId] = row.id;
         item.draft_by_account = draftByAcc;
         item.draft_ids = Object.values(draftByAcc);
@@ -1302,27 +1339,34 @@ export class Studio {
 
   /** Retry a single failed or skipped_duplicate item in a bulk batch. */
   async retryBulkItem(batchId: string, index: number, ws = "owner") {
+    const initial = this.#readBulk(batchId);
+    if (!initial || initial.workspace_id !== ws) throw new HttpError(404, "batch not found");
+    const initItem = initial.items[index];
+    if (!initItem) throw new HttpError(404, "item not found");
+    if (initItem.status !== "failed" && initItem.status !== "skipped_duplicate") {
+      throw new HttpError(409, `item is already ${initItem.status}`);
+    }
+    const wasSkippedDup = initItem.status === "skipped_duplicate";
+    let fitErr: string | null = null;
+    if (!initial.compress && !initItem.hd_upload_id) {
+      const up = this.hub.publisher.upload(initItem.upload_id);
+      if (!up) throw new HttpError(404, "video not found");
+      fitErr = await this.#checkOriginalFit(up);
+    }
+    // Task 073 M2: re-read batch after await so concurrent caption/HD updates to other items are never overwritten.
     const batch = this.#readBulk(batchId);
     if (!batch || batch.workspace_id !== ws) throw new HttpError(404, "batch not found");
     const item = batch.items[index];
     if (!item) throw new HttpError(404, "item not found");
-    if (item.status !== "failed" && item.status !== "skipped_duplicate") {
-      throw new HttpError(409, `item is already ${item.status}`);
-    }
-    if (item.status === "skipped_duplicate") {
+    if (wasSkippedDup) {
       item.target_accounts = [...batch.accounts];
       item.skipped_accounts = [];
     }
-    if (!batch.compress && !item.hd_upload_id) {
-      const up = this.hub.publisher.upload(item.upload_id);
-      if (!up) throw new HttpError(404, "video not found");
-      const fitErr = await this.#checkOriginalFit(up);
-      if (fitErr) {
-        item.status = "failed";
-        item.error = fitErr;
-        this.#saveBulk(batch);
-        return this.bulkStatus(batchId, ws);
-      }
+    if (fitErr) {
+      item.status = "failed";
+      item.error = fitErr;
+      this.#saveBulk(batch);
+      return this.bulkStatus(batchId, ws);
     }
     item.status = "queued";
     item.error = null;
@@ -1356,6 +1400,200 @@ export class Studio {
       .map((e) => String((e.payload as { error?: string }).error ?? ""))
       .pop() ?? null;
     return { job_id: job.id, status: job.status, caption, error: job.status === "failed" ? err : null };
+  }
+
+  // ---------------------------------------------------------------- Task 074: two-step video_script -> explainer_video -> video draft
+
+  /** Start ONE direct `explainer_video` job (0 LLM tokens) for an approved `video_script` draft. Idempotent unless `retry: true`. */
+  startExplainerVideo(scriptDraftId: string, ws = "owner", opts: { retry?: boolean } = {}): { job: Job; already_started?: boolean } {
+    const row = this.hub.db.select().from(contentDrafts).where(eq(contentDrafts.id, scriptDraftId)).get();
+    if (!row || row.workspace_id !== ws) throw new HttpError(404, "draft not found");
+    if (row.kind !== "video_script") throw new HttpError(400, "draft is not a video_script");
+    if (row.status !== "approved" && row.status !== "edited") {
+      throw new HttpError(409, "script must be approved before rendering");
+    }
+    const meta = row.meta;
+    if (!meta?.script) throw new HttpError(400, "video_script draft is missing meta.script");
+
+    if (meta.render_job_id) {
+      const existing = this.hub.db.select().from(jobs).where(eq(jobs.id, meta.render_job_id)).get();
+      if (existing) {
+        if (!opts.retry) {
+          return { job: existing as unknown as Job, already_started: true };
+        }
+        if (existing.status === "queued" || existing.status === "running" || existing.status === "waiting_approval") {
+          throw new HttpError(409, "a render job for this script is already queued or running");
+        }
+      }
+    }
+
+    const pr = this.hub.content.project(row.project_id);
+    let useBrand = false;
+    try {
+      const v = this.hub.content.readBrief(pr)?.brand?.video;
+      useBrand = Boolean(v?.watermark?.enabled || v?.intro?.enabled || v?.outro?.enabled);
+    } catch {
+      useBrand = false;
+    }
+
+    const agent = this.#editor(row.run_id || null, ws, "explainer_render");
+    const scriptToRender = meta.owner_override ? { ...meta.script, pasted: true } : meta.script;
+    const job = this.hub.createJob(
+      {
+        agent_id: agent.id,
+        project_id: row.project_id,
+        type: EXPLAINER_VIDEO_JOB,
+        title: `Render infografik: ${row.title}`.slice(0, 200),
+        input: {
+          text: `Render approved explainer script "${row.title}"`,
+          script: scriptToRender,
+          script_draft_id: row.id,
+          brand: useBrand,
+          project: pr.slug,
+        },
+        trigger: "manual",
+      },
+      ws,
+    );
+
+    const nextMeta = WebPost.parse({ ...meta, render_job_id: job.id });
+    this.hub.db
+      .update(contentDrafts)
+      .set({ meta: nextMeta, publish_error: null })
+      .where(eq(contentDrafts.id, row.id))
+      .run();
+
+    return { job };
+  }
+
+  /** Called by Hub.#afterRun when a direct `explainer_video` job finishes: creates the pending `video` draft for owner approval. */
+  afterExplainerVideo(runId: string, job: { id: string; workspace_id: string; input: Record<string, unknown> }): ContentDraft | null {
+    const scriptDraftId = typeof job.input.script_draft_id === "string" ? job.input.script_draft_id : null;
+    if (!scriptDraftId) return null;
+    const scriptRow = this.hub.db.select().from(contentDrafts).where(eq(contentDrafts.id, scriptDraftId)).get();
+    if (!scriptRow || !scriptRow.meta) return null;
+
+    let parsedOut: { video_id?: string; voice_synthesized?: boolean; hd_failed?: string } = {};
+    const rawOut = this.hub.store.state.runs[runId]?.output?.trim();
+    if (rawOut) {
+      try {
+        parsedOut = JSON.parse(rawOut) as { video_id?: string; voice_synthesized?: boolean; hd_failed?: string };
+      } catch {
+        /* ignore non-json output */
+      }
+    }
+
+    const latestUpload = this.hub.db.select().from(uploads).where(eq(uploads.run_id, runId)).orderBy(desc(uploads.created_at)).get();
+    const finalUploadId = parsedOut.video_id || latestUpload?.id || null;
+    if (!finalUploadId) {
+      this.afterExplainerVideoFailed(job, "failed", "Render selesai tetapi tiada fail video dimuat naik");
+      return null;
+    }
+
+    const acc = scriptRow.meta.tiktok_account ?? scriptRow.meta.social_account ?? null;
+    const caption = (scriptRow.meta.caption ?? "").trim() || scriptRow.title;
+    const noteParts: string[] = [];
+    if (parsedOut.voice_synthesized === false) {
+      noteParts.push("TTS tidak tersedia — video dirender tanpa suara (teks atas skrin sahaja).");
+    }
+    if (parsedOut.hd_failed) {
+      noteParts.push(`Video HD gagal (${parsedOut.hd_failed}) — menggunakan video render asal.`);
+    }
+    if (scriptRow.meta.owner_override) {
+      noteParts.push(`Amaran suntingan pemilik: ${scriptRow.meta.owner_override}`);
+    }
+
+    const created = this.hub.store.transact((tx, emit) =>
+      this.hub.content.insertDraft(tx, emit, {
+        project_id: scriptRow.project_id,
+        agent_id: scriptRow.agent_id,
+        run_id: runId,
+        platform: "tiktok",
+        kind: "video",
+        title: scriptRow.title,
+        body: caption,
+        self_check: {
+          facts_match_brief: true,
+          only_released_features: true,
+          no_overclaims: true,
+          tone_and_language_match: true,
+          notes: noteParts.join(" ") || "Dirender daripada skrip yang diluluskan pemilik.",
+        },
+        feature_id: null,
+        meta: WebPost.parse({
+          post_type: "social",
+          video_upload_id: finalUploadId,
+          social_account: acc,
+          tiktok_account: acc,
+          placement: "tiktok",
+          fact_sheet: scriptRow.meta?.fact_sheet,
+          pillar: scriptRow.meta?.pillar,
+          script_draft_id: scriptRow.id,
+          bulk_when: "queue",
+        }),
+      }),
+    );
+
+    const draft = toDraft(created);
+    try {
+      this.onExplainerVideoDraftCreated?.(draft, scriptRow.workspace_id);
+    } catch (err) {
+      console.error(`[studio] onExplainerVideoDraftCreated failed: ${(err as Error).message}`);
+    }
+    return draft;
+  }
+
+  /** Called by Hub.#afterRun when a direct `explainer_video` job fails or is cancelled. */
+  afterExplainerVideoFailed(job: { id: string; workspace_id: string; input: Record<string, unknown> }, status: string, error?: string): void {
+    const scriptDraftId = typeof job.input.script_draft_id === "string" ? job.input.script_draft_id : null;
+    if (!scriptDraftId) return;
+    const reason = error?.trim() || (status === "cancelled" ? "Render video dibatalkan" : `Render video ${status}`);
+    const updated = this.hub.db
+      .update(contentDrafts)
+      .set({ publish_error: reason.slice(0, 400) })
+      .where(eq(contentDrafts.id, scriptDraftId))
+      .returning()
+      .get();
+    if (updated) {
+      try {
+        this.onExplainerVideoFailed?.(toDraft(updated), reason, updated.workspace_id);
+      } catch (err) {
+        console.error(`[studio] onExplainerVideoFailed failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /**
+   * Reject-with-feedback on a `video_script` draft: starts a new `explainer_daily` revision run
+   * with `input.feedback` + `input.previous_script`. Refused after 3 rounds per topic.
+   */
+  reviseExplainerScript(scriptDraft: ContentDraft, feedback: string, ws = "owner"): { job?: Job; refused?: string } {
+    if (scriptDraft.kind !== "video_script") return {};
+    const round = scriptDraft.meta?.script_round ?? 1;
+    if (round >= 3) {
+      return { refused: "Had maksimum 3 pusingan semakan skrip untuk topik ini telah dicapai — topik dihentikan." };
+    }
+    const nextRound = round + 1;
+    const acc = scriptDraft.meta?.tiktok_account ?? scriptDraft.meta?.social_account ?? "";
+    const rowWs = this.hub.db.select({ ws: contentDrafts.workspace_id }).from(contentDrafts).where(eq(contentDrafts.id, scriptDraft.id)).get()?.ws ?? ws;
+    const job = this.hub.createJob(
+      {
+        agent_id: scriptDraft.agent_id,
+        project_id: scriptDraft.project_id,
+        type: "explainer_daily",
+        title: `Semakan skrip (${nextRound}/3): ${scriptDraft.title}`.slice(0, 200),
+        input: {
+          text: `Baiki skrip untuk topik "${scriptDraft.title}" mengikut komen pemilik dan simpan semula melalui save_script_draft:\n\nKomen pemilik: ${feedback}`,
+          feedback,
+          previous_script: scriptDraft.meta?.script ?? null,
+          script_round: nextRound,
+          tiktok_account: acc,
+        },
+        trigger: "manual",
+      },
+      rowWs,
+    );
+    return { job };
   }
 
   /** The agent that runs it: the one that made the video, else any enabled agent with the tool (Editor first). */

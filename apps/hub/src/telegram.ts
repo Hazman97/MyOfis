@@ -18,6 +18,7 @@ const ALBUM_WAIT_MS = 1500;
 /** At most this many draft cards per run; the rest are summarised. */
 const DRAFT_CARDS_PER_RUN = 5;
 const CHAT_KEY = "telegram.chat";
+const SCRIPT_CARDS_KEY = "telegram.script_cards";
 
 interface TgPhoto {
   file_id: string;
@@ -94,6 +95,8 @@ export class TelegramBot {
   readonly #approvalMessages = new Map<string, { chat: string; message_id: number }>();
   /** run id -> drafts saved, sent as cards once the run ends. */
   readonly #draftsByRun = new Map<string, string[]>();
+  /** Telegram message_id -> `video_script` draft id (so text replies become revision feedback; Task 074). */
+  readonly #scriptCardMessages = new Map<number, string>();
   /** media_group_id -> photos and caption collected so far. */
   readonly #albums = new Map<string, { files: InFile[]; caption: string; timer: ReturnType<typeof setTimeout> }>();
 
@@ -122,6 +125,18 @@ export class TelegramBot {
             console.error("[telegram] bulk set card failed:", redactString(String(err))),
           );
         }
+      };
+      this.hub.studio.onExplainerVideoDraftCreated = (draft, ws) => {
+        if (ws !== OWNER_WORKSPACE) return;
+        void this.#sendDraftCard(draft.id, "Cikgu Info").catch((err) =>
+          console.error("[telegram] explainer video card failed:", redactString(String(err))),
+        );
+      };
+      this.hub.studio.onExplainerVideoFailed = (scriptDraft, reason, ws) => {
+        if (ws !== OWNER_WORKSPACE) return;
+        void this.notify(`⚠️ Render video gagal untuk 「${scriptDraft.title}」:\n${reason}\n\nBuka Agent Office → Drafts untuk tekan "Cuba render semula".`).catch((err) =>
+          console.error("[telegram] explainer video failed notice error:", redactString(String(err))),
+        );
       };
     }
     this.integrations.onTelegramChange(() => this.#restartPolling());
@@ -412,37 +427,170 @@ export class TelegramBot {
     });
   }
 
-  /** One draft with Approve / Reject. Approving a website post publishes it. */
+  /** Register a sent Telegram message_id for a `video_script` card (persisted in settings, cap 200, so replies survive hub restarts). */
+  registerScriptCardMessage(messageId: number, draftId: string): void {
+    this.#scriptCardMessages.set(messageId, draftId);
+    if (this.#scriptCardMessages.size > 200) {
+      const first = this.#scriptCardMessages.keys().next().value;
+      if (first !== undefined) this.#scriptCardMessages.delete(first);
+    }
+    const row = this.hub.db.select().from(settings).where(eq(settings.key, SCRIPT_CARDS_KEY)).get();
+    const prev = Array.isArray(row?.value) ? (row.value as [number, string][]) : [];
+    const next = [...prev.filter(([mid]) => mid !== messageId), [messageId, draftId] as [number, string]].slice(-200);
+    this.hub.db
+      .insert(settings)
+      .values({ key: SCRIPT_CARDS_KEY, value: next })
+      .onConflictDoUpdate({ target: settings.key, set: { value: next } })
+      .run();
+  }
+
+  /** Look up a `video_script` draft id by Telegram message_id (memory first, then persisted settings). */
+  #lookupScriptCardMessage(messageId: number): string | null {
+    const cached = this.#scriptCardMessages.get(messageId);
+    if (cached) return cached;
+    const row = this.hub.db.select().from(settings).where(eq(settings.key, SCRIPT_CARDS_KEY)).get();
+    if (!Array.isArray(row?.value)) return null;
+    for (const [mid, did] of row.value as [number, string][]) {
+      if (typeof mid === "number" && typeof did === "string") {
+        this.#scriptCardMessages.set(mid, did);
+      }
+    }
+    return this.#scriptCardMessages.get(messageId) ?? null;
+  }
+
+  /** Format a draft's Telegram approval card text (including topic, pillar, and sources / fact sheet). */
+  formatDraftCard(
+    d: { id?: string; title: string; body: string; platform: string; kind: string; project_id: string; meta: typeof contentDrafts.$inferSelect.meta },
+    agentName: string,
+    projectName: string,
+  ): string {
+    const meta = d.meta;
+    const pillarLabels: Record<string, string> = {
+      tech: "Teknologi & Gajet",
+      general: "Pengetahuan Am & Fakta",
+      money: "Kewangan & Tip Harian",
+      trend: "Berita & Trend Minggu Ini",
+    };
+    const pillarLine = meta?.pillar ? `📌 Tonggak: ${pillarLabels[meta.pillar] ?? meta.pillar}` : "";
+
+    // Task 074 Step 1: `video_script` card -> topic, pillar, hook, short scene narrations, and fact sheet (claim -> value -> domain, max 8)
+    if (d.kind === "video_script") {
+      const sc = meta?.script;
+      const lines: string[] = [
+        `📜 ${agentName} menyediakan skrip video untuk ${projectName}`,
+        "",
+        `「${d.title}」`,
+        ...(pillarLine ? [pillarLine] : []),
+      ];
+      if (sc?.hook) lines.push("", `🎯 Hook: ${sc.hook}`);
+      if (sc?.scenes?.length) {
+        lines.push("", "🎬 Babak:");
+        for (let i = 0; i < sc.scenes.length; i++) {
+          const s = sc.scenes[i]!;
+          const narr = s.narration.length > 90 ? `${s.narration.slice(0, 89)}…` : s.narration;
+          lines.push(`${i + 1}. ${narr}`);
+        }
+      }
+      const sheet = meta?.fact_sheet ?? sc?.fact_sheet ?? [];
+      if (sheet.length) {
+        lines.push("", "🔎 Lembaran Fakta:");
+        const shown = sheet.slice(0, 8);
+        for (const f of shown) {
+          let dom = "";
+          if (f.source_url) {
+            try {
+              dom = new URL(f.source_url).hostname.replace(/^www\./, "");
+            } catch {
+              dom = f.source_url;
+            }
+          }
+          lines.push(`• ${f.claim} → ${f.value}${dom ? ` → ${dom}` : ""}`);
+        }
+        if (sheet.length > 8) {
+          const base = (this.hub.config.publicBaseUrl ?? "").trim().replace(/\/+$/, "");
+          const link = base ? `${base}/drafts` : "Agent Office → Drafts";
+          lines.push(`+${sheet.length - 8} lagi (${link})`);
+        }
+      }
+      lines.push("", "💬 Balas mesej ini dengan teks untuk beri komen semakan semula.");
+      return lines.join("\n");
+    }
+
+    const web = d.kind === "web_post";
+    const head = web
+      ? `🌐 ${agentName} drafted a website post for ${projectName}`
+      : `📝 ${agentName} drafted a ${d.platform} ${d.kind.replace(/_/g, " ")} for ${projectName}`;
+    const details = web && meta ? [meta.post_type, meta.event_date, meta.event_time, meta.location].filter(Boolean).join(" · ") : "";
+    const sourcesBlock = (() => {
+      const sheet = meta?.fact_sheet ?? [];
+      if (!sheet.length) return "";
+      const seen = new Set<string>();
+      const lines: string[] = [];
+      for (const item of sheet) {
+        if (!item.source_url) continue;
+        let domain = item.source_url;
+        try {
+          domain = new URL(item.source_url).hostname.replace(/^www\./, "");
+        } catch {
+          /* keep raw */
+        }
+        const label = (item.title?.trim() || item.claim.trim()).slice(0, 80);
+        const key = `${domain}|${label}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        lines.push(`• ${domain} — ${label}`);
+        if (lines.length >= 5) break;
+      }
+      return lines.length ? `\n\n🔎 Sumber:\n${lines.join("\n")}` : "";
+    })();
+    return [
+      head,
+      "",
+      `「${d.title}」${pillarLine ? `\n${pillarLine}` : ""}${details ? `\n${details}` : ""}${web && meta?.cover_upload_id ? "\n📷 with cover photo" : ""}`,
+      "",
+      d.body.length > 1500 ? `${d.body.slice(0, 1500)}…\n(full text in Agent Office → Drafts)` : d.body,
+    ].join("\n") + sourcesBlock;
+  }
+
+  /** One draft with Approve / Reject. Approving a website post publishes it; queue-intent drafts go to queue; video_script starts render. */
   async #sendDraftCard(draftId: string, agentName: string): Promise<void> {
     const d = this.hub.db.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
     if (!d || d.status !== "draft") return;
     const project = this.hub.db.select({ name: projects.name }).from(projects).where(eq(projects.id, d.project_id)).get();
+    const isScript = d.kind === "video_script";
     const web = d.kind === "web_post";
-    const social = !web && this.hub.social.configured(d.platform, d.project_id) ? d.platform : null;
-    const head = web ? `🌐 ${agentName} drafted a website post for ${project?.name ?? "a project"}` : `📝 ${agentName} drafted a ${d.platform} ${d.kind.replace(/_/g, " ")} for ${project?.name ?? "a project"}`;
+    const social = !web && !isScript && this.hub.social.configured(d.platform, d.project_id) ? d.platform : null;
     const meta = d.meta;
-    const details = web && meta ? [meta.post_type, meta.event_date, meta.event_time, meta.location].filter(Boolean).join(" · ") : "";
-    const text = [
-      head,
-      "",
-      `「${d.title}」${details ? `\n${details}` : ""}${web && meta?.cover_upload_id ? "\n📷 with cover photo" : ""}`,
-      "",
-      d.body.length > 1500 ? `${d.body.slice(0, 1500)}…\n(full text in Agent Office → Drafts)` : d.body,
-    ].join("\n");
+    const queueOnApprove = !isScript && meta?.bulk_when === "queue";
+    const text = this.formatDraftCard(d, agentName, project?.name ?? "a project");
     const video = meta?.video_upload_id ? this.hub.publisher.uploadFile(meta.video_upload_id) : null;
     if (video && video.row.size <= TG_SEND_MAX) await this.#sendVideo(video.file, video.row.name, `🎬 ${d.title}`).catch((err) => console.error("[telegram] video failed:", redactString(String(err))));
     else if (video) await this.notify(`🎬 The video is ${Math.round(video.row.size / 1024 ** 2)} MB, too big for Telegram (50 MB): watch it in Agent Office → Drafts.`);
-    await this.notify(text, {
+    const sent = await this.notify(text, {
       reply_markup: {
         inline_keyboard: [
           [
-            { text: web ? "✅ Approve & publish" : social ? `✅ Approve & post to ${social[0]!.toUpperCase()}${social.slice(1)}` : "✅ Approve", callback_data: this.draftCallbackData(draftId, "y") },
-            ...(web || social ? [{ text: "📅 Queue", callback_data: this.draftCallbackData(draftId, "q") }] : []),
-            { text: "❌ Reject", callback_data: this.draftCallbackData(draftId, "n") },
+            {
+              text: isScript
+                ? "✅ Lulus → buat video"
+                : queueOnApprove
+                  ? "✅ Lulus (→ queue)"
+                  : web
+                    ? "✅ Approve & publish"
+                    : social
+                      ? `✅ Approve & post to ${social[0]!.toUpperCase()}${social.slice(1)}`
+                      : "✅ Approve",
+              callback_data: this.draftCallbackData(draftId, "y"),
+            },
+            ...(!isScript && !queueOnApprove && (web || social) ? [{ text: "📅 Queue", callback_data: this.draftCallbackData(draftId, "q") }] : []),
+            { text: isScript || queueOnApprove ? "❌ Tolak" : "❌ Reject", callback_data: this.draftCallbackData(draftId, "n") },
           ],
         ],
       },
     });
+    if (isScript && sent?.message_id) {
+      this.registerScriptCardMessage(sent.message_id, draftId);
+    }
   }
 
   // ---------------------------------------------------------------- incoming (long polling)
@@ -501,6 +649,25 @@ export class TelegramBot {
         return;
       }
       if (chat !== owner) return;
+      // Task 074: replying with text to a `video_script` card is taken as revision feedback (max 3 rounds).
+      const replyToId = msg.reply_to_message?.message_id;
+      const scriptDraftId = replyToId && text && !cmd ? this.#lookupScriptCardMessage(replyToId) : null;
+      if (scriptDraftId) {
+        const scriptDraft = this.hub.content.draft(scriptDraftId);
+        if (scriptDraft && scriptDraft.kind === "video_script" && scriptDraft.status === "draft") {
+          const rejected = this.hub.content.decideDraft(scriptDraftId, { decision: "reject", feedback: text });
+          await this.hub.afterReject(rejected);
+          const rev = this.hub.studio?.reviseExplainerScript(rejected, text);
+          if (rev?.refused) {
+            await this.notify(`⚠️ ${rev.refused}`, { reply_to_message_id: msg.message_id });
+          } else if (rev?.job) {
+            await this.notify(`🔄 Komen diterima — Cikgu Info sedang baiki skrip untuk 「${rejected.title}」 (pusingan ${(rejected.meta?.script_round ?? 1) + 1}/3).`, {
+              reply_to_message_id: msg.message_id,
+            });
+          }
+          return;
+        }
+      }
       if (cmd === "/post") return this.#handlePostCommand(token, msg, text.slice(cmd.length).trim());
       // Never await a potentially hung pm2 call inside the Telegram poll loop
       if (cmd === "/services" || cmd === "/svcstart" || cmd === "/svcstop" || cmd === "/svcrestart") {
@@ -568,6 +735,9 @@ export class TelegramBot {
         if (res.past_time_count > 0) {
           reply += `\n⚠️ ${res.past_time_count} draf lepas masa — tekan Publish now / jadual semula`;
         }
+        if (res.empty_body_count > 0) {
+          reply += `\n⚠️ ${res.empty_body_count} draf tanpa kapsyen dilangkau — tulis kapsyen dahulu di Drafts`;
+        }
       }
     } catch (err) {
       reply = `Not changed: ${(err as Error).message}`;
@@ -583,18 +753,39 @@ export class TelegramBot {
     let reply: string;
     try {
       ownDraft(this.hub.db, draftId, OWNER_WORKSPACE);
-      if (queue) {
-        const queued = this.hub.queueDraft(draftId, OWNER_WORKSPACE);
-        reply = `📅 Masuk queue (${queued.publish_at ?? "dijadualkan"}).`;
+      const existing = this.hub.content.draft(draftId);
+      if (existing?.kind === "video_script") {
+        const decided = this.hub.content.decideDraft(draftId, yes ? { decision: "approve" } : { decision: "reject" });
+        if (!yes) {
+          await this.hub.afterReject(decided);
+          reply = "❌ Skrip ditolak";
+        } else {
+          this.hub.studio!.startExplainerVideo(decided.id, OWNER_WORKSPACE);
+          reply = "🎬 Skrip diluluskan — sedang render video infografik (0 token AI)...";
+        }
       } else {
-        const draft = this.hub.content.decideDraft(draftId, yes ? { decision: "approve" } : { decision: "reject" });
-        if (!yes) reply = "❌ Rejected";
-        else {
-          // website posts are published, Facebook captions posted (when a Page is connected)
-          const after = await this.hub.afterApprove(draft);
-          if (after.published_url?.startsWith("http")) reply = `✅ Published: ${after.published_url}`;
-          else if (after.publish_error) reply = `⚠️ Approved, but not published: ${after.publish_error}. Use "Publish again" in Agent Office → Drafts.`;
-          else reply = "✅ Approved (copy it from Agent Office → Drafts)";
+        const shouldQueue = queue || (yes && existing?.meta?.bulk_when === "queue" && this.hub.canPublish(existing));
+        if (shouldQueue) {
+          const queued = this.hub.queueDraft(draftId, OWNER_WORKSPACE);
+          reply = `📅 Masuk queue (${queued.publish_at ?? "dijadualkan"}).`;
+        } else {
+          let publishAt: string | undefined;
+          if (yes && existing?.meta?.bulk_when === "daily" && existing.meta.proposed_publish_at && this.hub.canPublish(existing)) {
+            const candMs = Date.parse(existing.meta.proposed_publish_at);
+            if (Number.isFinite(candMs) && candMs >= Date.now() + 60_000 && candMs <= Date.now() + 60 * 86_400_000) {
+              publishAt = new Date(candMs).toISOString();
+            }
+          }
+          const draft = this.hub.content.decideDraft(draftId, yes ? { decision: "approve", ...(publishAt ? { publish_at: publishAt } : {}) } : { decision: "reject" });
+          if (!yes) reply = "❌ Rejected";
+          else if (publishAt) reply = `🕗 Dijadualkan (${publishAt}).`;
+          else {
+            // website posts are published, Facebook captions posted (when a Page is connected)
+            const after = await this.hub.afterApprove(draft);
+            if (after.published_url?.startsWith("http")) reply = `✅ Published: ${after.published_url}`;
+            else if (after.publish_error) reply = `⚠️ Approved, but not published: ${after.publish_error}. Use "Publish again" in Agent Office → Drafts.`;
+            else reply = "✅ Approved (copy it from Agent Office → Drafts)";
+          }
         }
       }
     } catch (err) {

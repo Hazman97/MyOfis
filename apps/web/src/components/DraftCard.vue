@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
 import { CalendarClock, Check, Copy, ExternalLink, Hash, LoaderCircle, ShieldCheck, TriangleAlert, X } from "lucide-vue-next";
-import { applyHashtags, placementCheck, supportsFirstComment, type ContentDraft, type HashtagSet, type WebPost } from "@agent-office/shared";
+import { applyHashtags, formatScriptDraftBody, placementCheck, supportsFirstComment, validateNumbersInFactSheet, type ContentDraft, type ExplainerScript, type HashtagSet, type WebPost } from "@agent-office/shared";
 import AgentAvatar from "./AgentAvatar.vue";
 import ConfirmButton from "./ConfirmButton.vue";
 import PostPreview from "./PostPreview.vue";
@@ -28,6 +28,24 @@ const showOriginal = ref(false);
 
 const agent = computed(() => office.agentById[props.draft.agent_id]);
 const pending = computed(() => props.draft.status === "draft");
+const isVideoScript = computed(() => props.draft.kind === "video_script");
+// Task 074: editable scenes & caption for `video_script` drafts before approving
+const scriptDraft = ref<ExplainerScript | null>(
+  props.draft.meta?.script ? JSON.parse(JSON.stringify(props.draft.meta.script)) : null,
+);
+const scriptCaption = ref(props.draft.meta?.caption ?? "");
+const scriptUnverifiedWarning = computed(() => {
+  if (!isVideoScript.value || !scriptDraft.value) return "";
+  const check = validateNumbersInFactSheet(scriptDraft.value);
+  return check.ok ? "" : `Amaran: nombor belum ada dalam lembaran fakta (${check.unverifiedNumbers.join(", ")}). Awak masih boleh luluskan.`;
+});
+const scriptEdited = computed(() => {
+  if (!isVideoScript.value || !scriptDraft.value) return false;
+  return (
+    JSON.stringify(scriptDraft.value) !== JSON.stringify(props.draft.meta?.script) ||
+    scriptCaption.value.trim() !== (props.draft.meta?.caption ?? "").trim()
+  );
+});
 // the owner may edit the title and (website posts) every post field before approving
 const title = ref(props.draft.title);
 
@@ -81,6 +99,14 @@ const coverBusy = ref(false);
 const postEdits = computed<Partial<WebPost> | undefined>(() => {
   const m = props.draft.meta;
   if (!m) return undefined;
+  if (isVideoScript.value && scriptDraft.value) {
+    if (!scriptEdited.value) return undefined;
+    return {
+      script: scriptDraft.value,
+      caption: scriptCaption.value.trim(),
+      ...(scriptUnverifiedWarning.value ? { owner_override: scriptUnverifiedWarning.value.slice(0, 500) } : { owner_override: null }),
+    };
+  }
   const next: Partial<WebPost> = {
     post_type: post.post_type.trim(),
     excerpt: post.excerpt.trim(),
@@ -183,7 +209,11 @@ async function publishAgain() {
   busy.value = true;
   error.value = "";
   try {
-    emit("decided", (await api.publishDraft(props.draft.id)).draft);
+    if (isVideoScript.value) {
+      emit("decided", (await api.retryRenderDraft(props.draft.id)).draft);
+    } else {
+      emit("decided", (await api.publishDraft(props.draft.id)).draft);
+    }
   } catch (e) {
     error.value = (e as Error).message;
   } finally {
@@ -247,20 +277,27 @@ async function decide(decision: "approve" | "reject") {
   error.value = "";
   try {
     const fb = feedback.value.trim() || undefined;
-    const { draft } = await api.decideDraft(
+    const approveBody =
+      isVideoScript.value && scriptDraft.value && scriptEdited.value
+        ? formatScriptDraftBody(scriptDraft.value, scriptCaption.value)
+        : body.value.trim() !== props.draft.original_body.trim()
+          ? body.value
+          : undefined;
+    const res = (await api.decideDraft(
       props.draft.id,
       decision === "approve"
         ? {
             decision,
-            body: body.value.trim() !== props.draft.original_body.trim() ? body.value : undefined,
+            body: approveBody,
             title: titleEdited.value ? title.value.trim() : undefined,
             meta: postEdits.value,
             feedback: fb,
             publish_at: publishAt(),
           }
         : { decision, feedback: fb },
-    );
-    emit("decided", draft);
+    )) as { draft: ContentDraft; revision_refused?: string | null };
+    if (res.revision_refused) error.value = res.revision_refused;
+    emit("decided", res.draft);
   } catch (e) {
     error.value = (e as Error).message;
   } finally {
@@ -382,6 +419,39 @@ async function decide(decision: "approve" | "reject") {
     </div>
     <div v-else-if="!isWebPost && (draft.meta?.images?.[0] || draft.meta?.cover_upload_id)" class="px-4 pt-2.5">
       <img :src="api.uploadUrl((draft.meta?.images?.[0] || draft.meta?.cover_upload_id)!)" alt="Photo for this caption" class="max-h-52 w-auto max-w-full rounded-lg border border-line object-cover shadow-sm" />
+    </div>
+    <!-- Task 074: Video Script Scenes & Caption Editor (edit narration/on-screen/caption before rendering) -->
+    <div v-if="isVideoScript && scriptDraft" class="mx-4 mt-3 space-y-2.5 rounded-lg border border-accent/30 bg-surface-2/30 p-3 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold text-fg">Skrip Babak Infografik ({{ scriptDraft.scenes.length }} babak)</span>
+        <span v-if="draft.meta?.pillar" class="chip text-[10px] font-mono">{{ draft.meta.pillar }}</span>
+      </div>
+      <div class="space-y-2">
+        <div v-for="(sc, idx) in scriptDraft.scenes" :key="sc.id" class="rounded-md border border-line bg-surface p-2.5 space-y-1.5">
+          <div class="flex items-center justify-between text-[11px] text-muted">
+            <span class="font-semibold text-fg">Babak {{ idx + 1 }}</span>
+            <span class="font-mono">{{ sc.visual.template }}</span>
+          </div>
+          <template v-if="pending">
+            <label class="block text-[10px] text-muted">Teks / nombor atas skrin</label>
+            <input v-model="sc.on_screen" class="input py-1 text-xs" maxlength="120" />
+            <label class="block text-[10px] text-muted">Narasi suara</label>
+            <textarea v-model="sc.narration" rows="2" class="input py-1 text-xs" maxlength="600" />
+          </template>
+          <template v-else>
+            <p class="font-medium text-fg">Skrin: {{ sc.on_screen }}</p>
+            <p class="text-muted">{{ sc.narration }}</p>
+          </template>
+        </div>
+      </div>
+      <div v-if="pending" class="space-y-1">
+        <label class="block text-[10px] font-medium text-muted">Kapsyen TikTok</label>
+        <textarea v-model="scriptCaption" rows="3" class="input py-1.5 text-xs" maxlength="2200" />
+      </div>
+      <p v-if="scriptUnverifiedWarning" class="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-500">
+        <TriangleAlert :size="13" class="mt-0.5 shrink-0" />
+        <span>{{ scriptUnverifiedWarning }}</span>
+      </p>
     </div>
     <!-- Fact Sheet (Task 029: Lembaran Fakta) -->
     <div v-if="factSheet.length || draft.meta?.unverified" class="mx-4 mt-3 rounded-lg border border-line bg-surface-2/40 p-3 text-xs">
@@ -568,10 +638,10 @@ async function decide(decision: "approve" | "reject") {
         <ExternalLink :size="12" />
       </a>
       <div v-else-if="draft.publish_error" class="flex flex-wrap items-center gap-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-danger">
-        <span class="min-w-0 flex-1">Not published: {{ draft.publish_error }}</span>
+        <span class="min-w-0 flex-1">{{ isVideoScript ? "Render gagal" : "Not published" }}: {{ draft.publish_error }}</span>
         <button class="btn btn-sm" :disabled="busy" @click="publishAgain">
           <LoaderCircle v-if="busy" :size="13" class="motion-safe:animate-spin" />
-          Publish again
+          {{ isVideoScript ? "Cuba render semula" : "Publish again" }}
         </button>
       </div>
       <div v-else-if="draft.publish_at" class="flex flex-wrap items-center gap-2 rounded-md border border-info/30 bg-info-soft px-3 py-2 text-info">
@@ -609,12 +679,12 @@ async function decide(decision: "approve" | "reject") {
             <button class="btn btn-sm btn-danger" :disabled="busy" @click="mode = 'reject'"><X :size="13" /> Reject…</button>
             <label v-if="scheduling" class="sr-only" :for="`when-${draft.id}`">Post at</label>
             <input v-if="scheduling" :id="`when-${draft.id}`" v-model="when" type="datetime-local" :min="minWhen" class="input py-1 text-xs w-auto" />
-            <button v-if="canSchedule" class="btn btn-sm" :class="scheduling && 'btn-ghost'" :disabled="busy" :aria-pressed="scheduling" @click="scheduling = !scheduling">
+            <button v-if="canSchedule && !isVideoScript" class="btn btn-sm" :class="scheduling && 'btn-ghost'" :disabled="busy" :aria-pressed="scheduling" @click="scheduling = !scheduling">
               <CalendarClock :size="13" /> {{ scheduling ? "Post now instead" : "Schedule…" }}
             </button>
             <button class="btn btn-sm btn-primary shadow-sm" :disabled="busy || !body.trim() || (scheduling && !when)" @click="decide('approve')">
               <LoaderCircle v-if="busy" :size="13" class="motion-safe:animate-spin" />
-              <Check v-else :size="13" /> {{ scheduling ? "Approve & schedule" : edited ? "Approve my edit" : "Approve" }}
+              <Check v-else :size="13" /> {{ isVideoScript ? "Lulus → buat video" : scheduling ? "Approve & schedule" : edited ? "Approve my edit" : "Approve" }}
             </button>
           </template>
         </div>

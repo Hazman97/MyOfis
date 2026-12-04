@@ -554,7 +554,7 @@ describe("Task 047 Part D: Telegram /post shortcut (signed callbacks, Batal post
 });
 
 describe("047-048 review fixes (items 4, 9, 10, 11)", () => {
-  test("Item 4: caption_only gets ONLY skills_list/skill_view; refuses when neither tiktok-poster nor social-manager is enabled", async () => {
+  test("Item 4: caption_only gets ONLY skills_list/skill_view; refuses when neither tiktok-poster nor pengurus-sosial is enabled", async () => {
     env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1`, publicBaseUrl: "https://office.example.com" });
     const filesDir = join(env.dir, "files");
     mkdirSync(filesDir, { recursive: true });
@@ -564,14 +564,14 @@ describe("047-048 review fixes (items 4, 9, 10, 11)", () => {
       .values({ id: "up_cap_tool", workspace_id: "owner", name: "cap.mp4", content_type: "video/mp4", size: 64, path: "cap.mp4" })
       .run();
 
-    // Verify caption_only job uses tiktok-poster/social-manager and refuses when both are disabled
+    // Verify caption_only job uses tiktok-poster/pengurus-sosial and refuses when both are disabled
     const okRes = await env.api("/api/quick-post/caption", { body: { upload_id: "up_cap_tool", notes: "test" } });
     expect(okRes.status).toBe(201);
 
-    // Disable tiktok-poster and social-manager -> must refuse with 409 (never fall back to Coder/Editor)
+    // Disable tiktok-poster and pengurus-sosial -> must refuse with 409 (never fall back to Coder/Editor)
     const allAgents = env.hub.hub.db.select().from(agents).all();
     for (const a of allAgents) {
-      if (a.slug === "tiktok-poster" || a.slug === "social-manager") {
+      if (a.slug === "tiktok-poster" || a.slug === "pengurus-sosial") {
         env.hub.hub.db.update(agents).set({ enabled: false }).where(eq(agents.id, a.id)).run();
       }
     }

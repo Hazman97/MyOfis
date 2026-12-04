@@ -247,6 +247,8 @@ export class ComfyManager {
    */
   async cleanupStalePid(): Promise<void> {
     if (!this.#pidFile || !existsSync(this.#pidFile)) return;
+    let checkedPid = 0;
+    let corrupt = false;
     try {
       const raw = readFileSync(this.#pidFile, "utf8").trim();
       let stalePid = 0;
@@ -261,6 +263,7 @@ export class ComfyManager {
         const n = Number(raw);
         if (Number.isInteger(n) && n > 0) stalePid = n;
       }
+      checkedPid = stalePid;
       if (stalePid > 0 && stalePid !== process.pid) {
         let alive = false;
         try {
@@ -279,9 +282,20 @@ export class ComfyManager {
         }
       }
     } catch {
-      /* ignore corrupt pid file */
+      corrupt = true;
     } finally {
-      this.#removePidFile();
+      // Task 073 L2: only remove the pid file if it still holds the pid we checked (never delete a newly started ComfyUI's pid file).
+      if (corrupt || checkedPid === 0) {
+        this.#removePidFile();
+      } else if (this.#pidFile && existsSync(this.#pidFile)) {
+        try {
+          const curRaw = readFileSync(this.#pidFile, "utf8").trim();
+          const curPid = curRaw.startsWith("{") ? (JSON.parse(curRaw) as { pid?: unknown }).pid : Number(curRaw);
+          if (curPid === checkedPid) this.#removePidFile();
+        } catch {
+          /* ignore */
+        }
+      }
     }
   }
 

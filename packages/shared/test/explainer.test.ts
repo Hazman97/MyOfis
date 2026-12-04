@@ -12,6 +12,7 @@ import {
   validateExplainerScript,
   extractVisualNumbers,
   validateNumbersInFactSheet,
+  validateExplainerFacts,
   buildComposition,
 } from "../src/index.ts";
 
@@ -299,6 +300,201 @@ describe("Task 029 Pure Logic: ExplainerScript, FactSheet, Layout & HTML Composi
     expect(compDiagram.html).toContain("diagram-container");
     expect(compDiagram.html).toContain("Router WiFi 7");
     expect(compDiagram.html).toContain("<svg");
+  });
+});
+
+describe("Task 074: validateExplainerFacts (pillars, trend 2-domain/7-day, money, health, blocked topics)", () => {
+  const now = new Date("2026-12-04T12:00:00Z");
+
+  const makeScript = (overrides: Partial<ExplainerScript>): ExplainerScript => ({
+    topic: "Tip Jimat Bil Elektrik",
+    pillar: "general",
+    language: "ms",
+    hook: "Ramai tak perasan cara mudah ni!",
+    scenes: [
+      {
+        id: "s1",
+        narration: "Tutup suis utama boleh jimat 10% bil bulanan.",
+        on_screen: "Jimat 10%",
+        visual: { template: "big_stat", number: "10%", label: "Penjimatan" },
+      },
+    ],
+    outro: "Korang dah cuba cara ni? Komen di bawah!",
+    sources: ["https://tnb.com.my/tips"],
+    fact_sheet: [
+      {
+        claim: "Tutup standby power jimat 10%",
+        value: "10%",
+        source_url: "https://tnb.com.my/tips",
+        title: "Panduan Jimat Tenaga TNB",
+        published_at: "2026-12-02",
+        verified: true,
+      },
+    ],
+    pasted: false,
+    ...overrides,
+  });
+
+  test("trend pillar requires >= 2 independent domains each dated within 7 days", () => {
+    // 1 domain only -> rejected
+    const oneDom = validateExplainerFacts(makeScript({ pillar: "trend" }), { now });
+    expect(oneDom.ok).toBe(false);
+    expect(oneDom.errors.some((e) => e.includes(">= 2 independent source domains"))).toBe(true);
+
+    // 2 domains, one older than 7 days -> rejected
+    const stale = validateExplainerFacts(
+      makeScript({
+        pillar: "trend",
+        fact_sheet: [
+          { claim: "Fakta 10%", value: "10%", source_url: "https://reuters.com/tech/a", published_at: "2026-12-03", verified: true },
+          { claim: "Fakta lama", value: "10%", source_url: "https://theverge.com/tech/b", published_at: "2026-11-20", verified: true },
+        ],
+      }),
+      { now },
+    );
+    expect(stale.ok).toBe(false);
+    expect(stale.errors.some((e) => e.includes("older than 7 days"))).toBe(true);
+
+    // 2 independent domains within 7 days -> passes!
+    const goodTrend = validateExplainerFacts(
+      makeScript({
+        pillar: "trend",
+        fact_sheet: [
+          { claim: "Fakta 10%", value: "10%", source_url: "https://www.reuters.com/tech/a", published_at: "2026-12-03", verified: true },
+          { claim: "Pengesahan", value: "10%", source_url: "https://theverge.com/tech/b", published_at: "2026-12-01", verified: true },
+        ],
+      }),
+      { now },
+    );
+    expect(goodTrend.ok).toBe(true);
+  });
+
+  test("money pillar forbids guaranteed returns and named investment products, allows general tips", () => {
+    const guaranteed = validateExplainerFacts(
+      makeScript({
+        pillar: "money",
+        hook: "Simpan cara ni dijamin untung setiap bulan!",
+      }),
+      { now },
+    );
+    expect(guaranteed.ok).toBe(false);
+    expect(guaranteed.errors.some((e) => e.includes("guaranteed"))).toBe(true);
+
+    const namedProd = validateExplainerFacts(
+      makeScript({
+        pillar: "money",
+        outro: "Jom mula beli Bitcoin atau guna StashAway hari ini!",
+      }),
+      { now },
+    );
+    expect(namedProd.ok).toBe(false);
+    expect(namedProd.errors.some((e) => e.includes("named investment products"))).toBe(true);
+
+    const generalTip = validateExplainerFacts(
+      makeScript({
+        pillar: "money",
+        topic: "Peraturan Bajet 10% Simpanan",
+        hook: "Asingkan 10% gaji sebaik sahaja masuk akaun.",
+      }),
+      { now },
+    );
+    expect(generalTip.ok).toBe(true);
+  });
+
+  test("health topics require 'rujuk doktor' and forbid medical advice", () => {
+    const missingDisclaimer = validateExplainerFacts(
+      makeScript({
+        pillar: "general",
+        topic: "Fakta Kesihatan: Minum Air Kosong",
+        hook: "Dehidrasi ringan boleh kurangkan fokus 10%.",
+      }),
+      { now },
+    );
+    expect(missingDisclaimer.ok).toBe(false);
+    expect(missingDisclaimer.errors.some((e) => e.includes("rujuk doktor"))).toBe(true);
+
+    const medicalAdvice = validateExplainerFacts(
+      makeScript({
+        pillar: "general",
+        topic: "Fakta Kesihatan: Diabetes",
+        outro: "Boleh berhenti makan ubat jika ikut tip ini, atau rujuk doktor.",
+      }),
+      { now },
+    );
+    expect(medicalAdvice.ok).toBe(false);
+    expect(medicalAdvice.errors.some((e) => e.includes("medical advice"))).toBe(true);
+
+    const safeHealth = validateExplainerFacts(
+      makeScript({
+        pillar: "general",
+        topic: "Fakta Kesihatan: Tidur Cukup",
+        outro: "Untuk nasihat peribadi, sentiasa rujuk doktor.",
+      }),
+      { now },
+    );
+    expect(safeHealth.ok).toBe(true);
+  });
+
+  test("disallowed topics (politics, religion, race) and unverified numbers are rejected", () => {
+    const pol = validateExplainerFacts(makeScript({ topic: "Analisis Parti Politik Pilihan Raya" }), { now });
+    expect(pol.ok).toBe(false);
+    expect(pol.errors.some((e) => e.includes("politics"))).toBe(true);
+
+    const badNum = validateExplainerFacts(
+      makeScript({
+        scenes: [
+          {
+            id: "s_bad",
+            narration: "Boleh jimat sehingga 88% sebulan.",
+            on_screen: "88%",
+            visual: { template: "big_stat", number: "88%", label: "Rekaan" },
+          },
+        ],
+      }),
+      { now },
+    );
+    expect(badNum.ok).toBe(false);
+    expect(badNum.errors.some((e) => e.includes("Unverified numbers"))).toBe(true);
+  });
+
+  test("L3: caption (extraText) is checked for money, health, blocked topics, and trailing Sumber: line", () => {
+    const base = makeScript({ pillar: "money", topic: "Tip Simpanan Harian" });
+
+    // Missing Sumber: line -> rejected
+    const noSources = validateExplainerFacts(base, { now, extraText: "Simpan 10% gaji setiap bulan!" });
+    expect(noSources.ok).toBe(false);
+    expect(noSources.errors.some((e) => e.includes("Sumber:"))).toBe(true);
+
+    // Money guarantee in caption -> rejected
+    const badMoneyCap = validateExplainerFacts(base, {
+      now,
+      extraText: "Cara ni dijamin untung setiap bulan!\nSumber: TNB",
+    });
+    expect(badMoneyCap.ok).toBe(false);
+    expect(badMoneyCap.errors.some((e) => e.includes("guaranteed"))).toBe(true);
+
+    // Blocked topic in caption -> rejected
+    const badPolCap = validateExplainerFacts(makeScript({}), {
+      now,
+      extraText: "Ini berkaitan parti politik tempatan.\nSumber: TNB",
+    });
+    expect(badPolCap.ok).toBe(false);
+    expect(badPolCap.errors.some((e) => e.includes("politics"))).toBe(true);
+
+    // Health mention in caption without "rujuk doktor" -> rejected
+    const badHealthCap = validateExplainerFacts(makeScript({}), {
+      now,
+      extraText: "Bagus untuk pesakit diabetes dan darah tinggi.\nSumber: TNB",
+    });
+    expect(badHealthCap.ok).toBe(false);
+    expect(badHealthCap.errors.some((e) => e.includes("rujuk doktor"))).toBe(true);
+
+    // Clean caption ending with Sumber: -> passes
+    const goodCap = validateExplainerFacts(base, {
+      now,
+      extraText: "Tip jimat elektrik harian untuk keluarga.\n\nSumber: TNB",
+    });
+    expect(goodCap.ok).toBe(true);
   });
 });
 

@@ -1,5 +1,18 @@
 import { z } from "zod";
-import { DraftKind, DraftPlacement, FeatureNoteInput, Platform, SelfCheck, WebPost, placementCheck, type ProjectContext } from "@agent-office/shared";
+import {
+  DraftKind,
+  DraftPlacement,
+  ExplainerScript,
+  FeatureNoteInput,
+  Platform,
+  SelfCheck,
+  WebPost,
+  formatScriptDraftBody,
+  placementCheck,
+  validateExplainerFacts,
+  validateExplainerScript,
+  type ProjectContext,
+} from "@agent-office/shared";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
 
 /**
@@ -155,15 +168,19 @@ export const saveDraftTool = defineTool({
       cover = a.id;
     }
     let video: string | null = null;
-    let factSheet: { claim: string; value: string; source_url?: string; verified: boolean }[] | undefined;
+    let factSheet: { claim: string; value: string; source_url?: string; title?: string; published_at?: string; verified: boolean }[] | undefined;
+    let pillar: "tech" | "general" | "money" | "trend" | undefined;
     let unverified: boolean | undefined;
     if (i.video) {
       const v = i.video === "last" ? ctx.renders.at(-1) : [...ctx.renders, ...ctx.attachments].find((f) => f.id === i.video && f.content_type.startsWith("video/"));
       if (!v) throw new ToolDenied(`unknown video "${i.video}": use the video_id that video_edit returned`);
       video = v.id;
       const rv = ctx.renders.find((r) => r.id === v.id);
+      const fallbackRender = [...ctx.renders].reverse().find((r) => r.fact_sheet?.length || r.pillar);
       if (rv?.fact_sheet?.length) factSheet = rv.fact_sheet;
-      if (rv?.unverified) unverified = true;
+      else if (fallbackRender?.fact_sheet?.length) factSheet = fallbackRender.fact_sheet;
+      pillar = rv?.pillar ?? fallbackRender?.pillar;
+      if (rv?.unverified ?? fallbackRender?.unverified) unverified = true;
     }
     const images = i.images?.length ? i.images : [];
     if (cover || video || images.length || i.placement || i.set_id || i.proposed_publish_at || i.first_comment) {
@@ -177,6 +194,7 @@ export const saveDraftTool = defineTool({
         ...(i.proposed_publish_at ? { proposed_publish_at: i.proposed_publish_at } : {}),
         ...(i.first_comment ? { first_comment: i.first_comment } : {}),
         ...(factSheet ? { fact_sheet: factSheet } : {}),
+        ...(pillar ? { pillar } : {}),
         ...(unverified ? { unverified } : {}),
       });
     }
@@ -365,4 +383,60 @@ export const bioLinksListTool = defineTool({
   },
 });
 
-export const CONTENT_TOOLS = [readBriefTool, readFeatureLogTool, readPastDraftsTool, saveDraftTool, draftWebPostTool, readBookingsTool, bioLinksListTool, updateWebPostTool, takeDownWebPostTool];
+export const saveScriptDraftTool = defineTool({
+  name: "save_script_draft",
+  description:
+    "Save a `video_script` draft (facts + scenes + caption) for the owner to review BEFORE any video is rendered. " +
+    "Refused unless every number in narration and scenes is in fact_sheet with a source_url and all pillar rules pass.",
+  category: "write",
+  input: z.object({
+    project: projectArg,
+    script: ExplainerScript,
+    caption: z.string().trim().min(1).max(2200).describe("Final TikTok caption ending with 'Sumber: <sources>' (<= 2,200 chars)"),
+    tiktok_account: z.string().max(100).optional().describe("Optional target TikTok account id"),
+    self_check: SelfCheck,
+  }),
+  risk: () => "safe",
+  describe: (i) => `save video_script draft: "${i.script.topic}"`,
+  async execute(i, ctx) {
+    const p = pickProject(ctx, i.project);
+    // Task 074 M3: model may never bypass fact rules with pasted: true; only owner override at approve time sets it.
+    const script = { ...i.script, pasted: false };
+    const scriptRes = validateExplainerScript(script);
+    if (!scriptRes.valid) {
+      throw new ToolDenied(`Script validation failed: ${scriptRes.errors.join("; ")}`);
+    }
+    const factRes = validateExplainerFacts(script, { extraText: i.caption });
+    if (!factRes.ok) {
+      throw new ToolDenied(`Fact/policy check failed: ${factRes.errors.join("; ")}`);
+    }
+    const body = formatScriptDraftBody(script, i.caption);
+    const meta = WebPost.parse({
+      post_type: "social",
+      script,
+      fact_sheet: script.fact_sheet,
+      caption: i.caption,
+      pillar: script.pillar ?? "tech",
+      tiktok_account: i.tiktok_account ?? null,
+      social_account: i.tiktok_account ?? null,
+      placement: "tiktok",
+    });
+    const ack = await ctx.saveDraft({
+      project_id: p.id,
+      platform: "tiktok",
+      kind: "video_script",
+      title: i.script.topic.slice(0, 200),
+      body,
+      self_check: i.self_check,
+      meta,
+    });
+    if (ack && !ack.ok) throw new ToolDenied(`hub refused script draft: ${ack.error || "unknown error"}`);
+    return {
+      ok: true,
+      summary: `video_script draft saved: "${i.script.topic}" (waiting for owner review before rendering)`,
+      output: { saved: true, kind: "video_script", project: p.slug, topic: i.script.topic, pillar: i.script.pillar ?? "tech" },
+    };
+  },
+});
+
+export const CONTENT_TOOLS = [readBriefTool, readFeatureLogTool, readPastDraftsTool, saveDraftTool, saveScriptDraftTool, draftWebPostTool, readBookingsTool, bioLinksListTool, updateWebPostTool, takeDownWebPostTool];

@@ -1,5 +1,12 @@
 # 057: WhatsApp collection bot ("Kutipan") — monthly shared payments, AI reads receipts, ✅ list in the group
 
+## Leftovers from the 073/074 review (do these first, each with a test)
+- `decideDraftSet`: `queueDraft` can throw (queue paused, no slots, no free slot in 60 days) and stops "Lulus semua"
+  partway. Catch it per draft, leave that draft pending, and return `queue_failed_count` + the first reason;
+  Telegram and DraftsView mention it (like `empty_body_count`).
+- An `explainer_video` job cancelled before it started (core.ts cancel path, like 073 M5) must call
+  `studio.afterExplainerVideoFailed`, so the script draft gets the error and the Telegram notice.
+
 Owner (2026-11-27): help his wife collect the shared Netflix money every month from ~5 people in an existing
 WhatsApp group. The bot reminds, reads the receipt screenshot/PDF each person sends, and keeps one up-to-date list
 `✅ Ali ✅ Abu ⏳ Siti ⏳ Mira` in the group. BijokPay is not used yet (later, task 059).
@@ -127,3 +134,69 @@ linking, the runner manager (`packages/tools/src/whatsapp.ts`, idle stop), progr
 Settings card. **Reuse them; do not make a second worker or session.** Still to do for 057: receiving messages
 from enabled groups/DMs only, group send/edit/react commands (a separate allow-listed command; keep `send`
 user-JID-only), and everything in Parts B–E. Encrypting the auth folder (Part A) is not done yet either.
+
+## Update 2026-12-05 (Claude): how the bot knows who sent a receipt
+The owner asked how the bot knows a receipt in the group is from Mira. Rules (add tests for each):
+- **Identity = the sender's WhatsApp account, never the name.** Every group message carries the sender's id
+  (`key.participant`). The display name (`pushName`) can be changed by anyone, so it is shown to admins only and
+  never used to match a member on its own.
+- **LIDs:** newer groups hide phone numbers behind `@lid` ids. With Baileys 7.0.1, map LID ↔ phone number from the
+  group metadata / the message's alternate participant field (check the exact field names in the pinned version and
+  write them in the report; do not guess). Store both on `collection_members` (`phone`, `lid`), so a member is
+  matched by either.
+- **Adding members without typing numbers:** on `/kutipan`, after picking the group, "Import from group" lists the
+  group's participants (name as WhatsApp shows it + masked number). The admin ticks who pays and gives each a short
+  name ("Mira"). The admin's phone contacts are never needed or read. Admin DM "tambah Mira 0123…" still works.
+- **Receipt from someone not in the list** → ❓ react + admin DM ("0123***789 (nama WA: Mira K) hantar resit
+  RM14.14. Balas 1 = tambah sebagai ahli + sah, 2 = abaikan"). Never ✅ automatically.
+- **Paying for someone else** (e.g. a husband pays for his wife, or one receipt for two people): when the caption
+  names member(s) ("untuk Mira", "Ali + Abu") or the amount is a multiple of the share, match the named members;
+  if it is not clear → review DM to the admin. The sender is recorded as `paid_by_member_id`.
+- **The receipt itself is a second check, not the identity:** the AI reads the amount, date, recipient and ref no.
+  The sender name on the receipt may differ from the member's name (a spouse's bank account), so a name mismatch
+  alone does not reject; it only adds a note for the admin.
+- Flow summary for the docs (BM): member sends a screenshot → ⏳ → AI checks amount, date, payee, ref no. not used
+  before, sender is a member who has not paid → ✅ and the list is updated; anything unsure → ❓ + DM to the admin,
+  whose reply 1/2/3 decides.
+
+## Update 2026-12-05 (Claude): many collections, one bot number
+Owner: one bot for many shared subscriptions (Netflix, YouTube Premium, Apple Music, Spotify, …). Rules (test each):
+- **One linked bot number serves all collections.** Each collection has its own group, name, amount, due day,
+  payee line, admins, members, reminders and template. `/kutipan` lists every collection as a card
+  (name, group, "3/5 dah bayar", next due date) with **+ Kutipan baru** (presets: Netflix, YouTube Premium,
+  Spotify, Apple Music, Disney+ Hotstar, Custom; a preset only fills the name and emoji, never prices).
+- **Normally one collection per group.** If an admin links a second collection to the same group, allow it, but a
+  receipt in that group must be matched to a collection: by amount (exactly one collection's share fits), else by a
+  word in the caption ("netflix", "youtube"), else ❓ + admin DM asking which one. The status list shows each
+  collection in its own message.
+- **A person can be in many collections** (same phone/LID, separate `collection_members` rows). Paying Netflix
+  never ticks YouTube.
+- **Admin DMs name the collection** when the admin has more than one: "netflix: siapa belum bayar?", "youtube tambah
+  Mira 0123…". Without a name and more than one collection → ask back with a numbered list. "semua: siapa belum
+  bayar?" answers for every collection.
+- **Reminders to someone in several collections are merged** into one DM per day ("Netflix RM14.14 dan YouTube
+  RM5.00 belum dibayar…"), so the shared limits are not used up.
+- **Rate limits are per bot number, shared by all collections** (≤ 20 outgoing/hour). When reminders would go over,
+  spread them over the next hours (never in quiet hours) instead of dropping them; the page shows "x mesej
+  menunggu".
+- A collection can be paused (holiday month, subscription cancelled) without deleting its history.
+
+## Update 2026-12-05 (Claude): every bot message is a tick-box option
+Owner: each thing the bot sends by DM (and in the group) must be a switch the admin can tick on/off per collection.
+Store them in `collections.options` (JSON, zod with defaults); `/kutipan` shows them as a "Tetapan bot" checklist
+on each collection card, each with a one-line BM explanation. The bot checks the switch right before sending, so a
+change applies at once. Defaults in brackets:
+- **DM reminders to unpaid members** [on], with sub-options: days before due (3, 1, 0) [ticked: 3, 1, 0], after due
+  every N days [2], quiet hours [22:00–08:00].
+- **Merge reminders across collections into one DM** [on].
+- **"Terima kasih" DM to the member after ✅** [off].
+- **Review DM to admins** (receipt unsure / unknown sender / "dah bayar" without receipt) [on]. If off, unsure
+  receipts wait on `/kutipan` and Telegram only.
+- **Telegram copy to the owner** of reviews and the monthly summary [on].
+- **Monthly summary DM to admins** after the due date ("4/5 dah bayar, Siti belum") [on].
+- **Members may DM "dah bayar"** [on]. **Admins may DM commands** [on].
+- **Group: react ⏳/✅/❓ on receipts** [on]. **Group: status list** [on]. **Group: pin the list** [on, if supported].
+  **Group: one nudge on the due day** [off].
+- **Auto ✅ when the AI is sure** [on]. If off, every receipt goes to admin review (manual mode).
+Tests: each switch off → the matching message is not sent (fake worker records nothing), others still work;
+changing a switch mid-month takes effect for the next send.

@@ -7,10 +7,15 @@ import { z } from "zod";
 
 // ---------------------------------------------------------------- Fact sheet & claim verification
 
+export const ExplainerPillar = z.enum(["tech", "general", "money", "trend"]);
+export type ExplainerPillar = z.infer<typeof ExplainerPillar>;
+
 export const FactSheetItem = z.object({
   claim: z.string().min(1).max(300).describe("Fakta/spesifikasi teknikal"),
   value: z.string().min(1).max(100).describe("Nilai atau angka (e.g. '46 Gbps', '320 MHz', '2024')"),
   source_url: z.string().url().max(500).describe("URL sumber rasmi / vendor"),
+  title: z.string().max(150).optional().describe("Tajuk ringkas sumber untuk kad semakan"),
+  published_at: z.string().max(40).optional().describe("Tarikh terbit sumber (YYYY-MM-DD atau ISO; wajib untuk pillar trend <= 7 hari)"),
   verified: z.boolean().default(true).describe("Sama ada fakta telah disahkan dengan web_fetch"),
 });
 export type FactSheetItem = z.infer<typeof FactSheetItem>;
@@ -159,6 +164,8 @@ export type ExplainerScene = z.infer<typeof ExplainerScene>;
 
 export const ExplainerScript = z.object({
   topic: z.string().min(2).max(150),
+  pillar: ExplainerPillar.optional(),
+  is_health_topic: z.boolean().optional(),
   language: z.enum(["ms", "en"]).optional().default("ms"),
   hook: z.string().min(5).max(150),
   scenes: z.array(ExplainerScene).min(1).max(8),
@@ -358,6 +365,161 @@ export function validateNumbersInFactSheet(script: ExplainerScript): {
     unverifiedNumbers: unverified,
     unverified: false,
   };
+}
+
+// ---------------------------------------------------------------- Task 074: Pillar & Fact Policy Validator
+
+const BLOCKED_TOPIC_PATTERNS: { label: string; re: RegExp }[] = [
+  { label: "politics", re: /\b(parti politik|pilihan raya|pru\d*|kempen politik|undi parti|kerajaan vs pembangkang|ahli politik)\b/i },
+  { label: "religion", re: /\b(hukum agama|fatwa rasmi|kafirkan|sesatkan|perdebatan agama|mazhab mana betul)\b/i },
+  { label: "race", re: /\b(isu perkauman|kaum paling|bangsa paling|sentimen kaum|racist)\b/i },
+];
+
+const MONEY_GUARANTEE_RE = /\b(dijamin untung|pulangan dijamin|confirm untung|pasti untung|guaranteed returns?|risk[- ]?free returns?|tanpa risiko|100%\s*untung|untung tetap\s+\d+%)\b/i;
+const MONEY_NAMED_PRODUCT_RE = /\b(beli\s+(saham|bitcoin|btc|eth|crypto|kripto|forex|unit trust)|stashaway|wahed invest|public mutual|asb financing|maybank\s+stock|tesla\s+stock|nvidia\s+stock)\b/i;
+
+const HEALTH_TOPIC_RE = /\b(kesihatan|penyakit|simptom|ubat|rawatan|kanser|diabetes|kencing manis|darah tinggi|sakit jantung|suplemen|vitamin|demam|migrain)\b/i;
+const HEALTH_MEDICAL_ADVICE_RE = /\b(berhenti makan ubat|ganti ubat doktor|sembuh sepenuhnya|dos harian\s+\d+|makan\s+.{1,25}\s+untuk sembuhkan|diagnos(is|e) sendiri)\b/i;
+const HEALTH_DISCLAIMER_RE = /\brujuk\s+doktor\b/i;
+
+function domainOfUrl(url: string): string | null {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure policy & fact validator for Cikgu Info daily infographic scripts (Task 074):
+ * - Every number in narration, on_screen, and visuals must appear in `fact_sheet` with `source_url` (unless `pasted: true`).
+ * - `trend` pillar: >= 2 independent domains in `fact_sheet`, each with `published_at` within the last 7 days.
+ * - `money` pillar: general tips only — no guaranteed returns and no named investment products.
+ * - Health topics: general facts only — no medical advice and must include "rujuk doktor".
+ * - Disallows politics, religion, and race topics.
+ */
+export function validateExplainerFacts(
+  script: ExplainerScript,
+  opts: { now?: Date; extraText?: string } = {},
+): { ok: boolean; errors: string[]; unverified: boolean } {
+  const errors: string[] = [];
+  const fullText = [
+    script.topic,
+    script.hook,
+    ...script.scenes.map((s) => `${s.narration} ${s.on_screen}`),
+    script.outro,
+  ].join("\n");
+  const policyText = opts.extraText ? `${fullText}\n${opts.extraText}` : fullText;
+
+  // 1. Disallowed topics (politics, religion, race) — check script + caption
+  for (const { label, re } of BLOCKED_TOPIC_PATTERNS) {
+    if (re.test(policyText)) {
+      errors.push(`Disallowed topic (${label}): skip politics, religion, and race topics`);
+    }
+  }
+
+  // 2. Numbers <-> fact_sheet (existing rule)
+  const numCheck = validateNumbersInFactSheet(script);
+  if (!numCheck.ok) {
+    errors.push(`Unverified numbers: ${numCheck.unverifiedNumbers.join(", ")}`);
+  }
+
+  const pillar = script.pillar ?? "tech";
+  const nowMs = (opts.now ?? new Date()).getTime();
+
+  // 3. Trend/news pillar: >= 2 independent domains, each dated within last 7 days
+  if (pillar === "trend" && !script.pasted) {
+    const validRecentDomains = new Set<string>();
+    const sevenDaysMs = 7 * 86_400_000;
+    const oneDayMs = 86_400_000;
+    for (const item of script.fact_sheet ?? []) {
+      const dom = domainOfUrl(item.source_url);
+      if (!dom) continue;
+      if (!item.published_at) {
+        errors.push(`Trend source ${dom} is missing published_at date`);
+        continue;
+      }
+      const ts = Date.parse(item.published_at);
+      if (Number.isNaN(ts)) {
+        errors.push(`Trend source ${dom} has invalid published_at "${item.published_at}"`);
+        continue;
+      }
+      if (nowMs - ts > sevenDaysMs || ts - nowMs > oneDayMs) {
+        errors.push(`Trend source ${dom} (${item.published_at}) is older than 7 days`);
+        continue;
+      }
+      validRecentDomains.add(dom);
+    }
+    if (validRecentDomains.size < 2) {
+      errors.push(`Trend pillar requires >= 2 independent source domains dated within 7 days (got ${validRecentDomains.size})`);
+    }
+  }
+
+  // 4. Money pillar: general tips only, no named investment products, no guaranteed returns (check script + caption)
+  if (pillar === "money") {
+    if (MONEY_GUARANTEE_RE.test(policyText)) {
+      errors.push('Money pillar forbids "guaranteed" / "dijamin" return claims');
+    }
+    if (MONEY_NAMED_PRODUCT_RE.test(policyText)) {
+      errors.push("Money pillar forbids named investment products (keep to general daily tips)");
+    }
+  }
+
+  // 5. Health topics: general facts only, no medical advice, always include "rujuk doktor" (check script + caption)
+  const isHealth = Boolean(script.is_health_topic) || HEALTH_TOPIC_RE.test(policyText);
+  if (isHealth) {
+    if (HEALTH_MEDICAL_ADVICE_RE.test(policyText)) {
+      errors.push("Health topic forbids medical advice or cure claims");
+    }
+    if (!HEALTH_DISCLAIMER_RE.test(policyText)) {
+      errors.push('Health topic must include "rujuk doktor"');
+    }
+  }
+
+  // 6. Caption (when provided) must end with a "Sumber: ..." line (Task 074 §2 / L3)
+  if (opts.extraText !== undefined) {
+    const lines = opts.extraText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const lastLine = lines.at(-1) ?? "";
+    if (!/^sumber\s*:\s*\S+/i.test(lastLine)) {
+      errors.push('Caption must end with a "Sumber: <sources>" line');
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    unverified: numCheck.unverified,
+  };
+}
+
+export const PILLAR_LABELS_BM: Record<ExplainerPillar, string> = {
+  tech: "Teknologi & Gajet",
+  general: "Pengetahuan Am & Fakta Menarik",
+  money: "Kewangan & Tip Harian",
+  trend: "Berita & Trend Minggu Ini",
+};
+
+/** Format an ExplainerScript + caption into a human-readable body for `video_script` drafts (Task 074). Pure. */
+export function formatScriptDraftBody(script: ExplainerScript, caption: string): string {
+  const pillar = script.pillar ?? "tech";
+  const lines: string[] = [
+    `Topik: ${script.topic}`,
+    `Tonggak: ${PILLAR_LABELS_BM[pillar] ?? pillar}`,
+    "",
+    `Hook: ${script.hook}`,
+    "",
+    "Babak:",
+  ];
+  for (let i = 0; i < script.scenes.length; i++) {
+    const s = script.scenes[i]!;
+    lines.push(`${i + 1}. [${s.visual.template}] Skrin: "${s.on_screen}"`);
+    lines.push(`   Suara: ${s.narration}`);
+  }
+  lines.push("", `Outro: ${script.outro}`, "", "Kapsyen:", caption.trim());
+  return lines.join("\n");
 }
 
 // ---------------------------------------------------------------- Pure 1080×1920 Layout & Safe Areas

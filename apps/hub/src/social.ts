@@ -817,7 +817,8 @@ export class Social {
   }
 
   /** Whether approving this social draft posts it somewhere (Zernio or legacy direct Meta). */
-  canPost(draft: { project_id: string; platform: string; meta?: Partial<WebPost> | null }): boolean {
+  canPost(draft: { project_id: string; platform: string; kind?: string; meta?: Partial<WebPost> | null }): boolean {
+    if (draft.kind === "video_script") return false;
     if (!isZernioPlatform(draft.platform)) return false;
     const ws = this.#wsOf(draft.project_id);
     const target = this.#socialTarget(ws, draft.platform, draft.meta?.social_account ?? null, draft.project_id);
@@ -906,38 +907,48 @@ export class Social {
    * Runs inside a SQLite transaction so concurrent calls never double-book a slot.
    */
   queueDraft(draftId: string, ws: string, canPublish: (d: ContentDraft) => boolean, now = new Date()): ContentDraft {
-    const updated = this.store.transact((tx, emit) => {
-      const row = tx.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
-      if (!row || row.workspace_id !== ws) throw new HttpError(404, "draft not found");
-      if (row.status !== "draft") throw new HttpError(409, `draft is already ${row.status}`);
-      if (!row.body.trim()) throw new HttpError(400, "caption cannot be empty");
-      const draft = toDraft(row);
-      if (!canPublish(draft)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
-      const accountId = this.queueAccountIdFor(draft, ws);
-      if (!accountId) throw new HttpError(400, "select a social account for this draft first");
-
-      const qRow = tx.select().from(settings).where(eq(settings.key, this.#queueKey(ws, accountId))).get();
-      const parsed = QueueConfig.safeParse(qRow?.value);
-      const queue = parsed.success ? parsed.data : EMPTY_QUEUE;
-      if (!queue.slots.length) throw new HttpError(400, "set posting times first");
-      if (queue.paused) throw new HttpError(400, "posting queue is paused for this account");
-
-      const taken = this.#scheduledForAccount(tx, ws, accountId).map((r) => r.publish_at!);
-      const slot = nextSlots(queue, taken, now, 1)[0];
-      if (!slot) throw new HttpError(400, "no free posting slots in the next 60 days");
-
-      const publishAtUtc = new Date(slot).toISOString();
-      const nextMeta = WebPost.parse({ ...(row.meta ?? { post_type: "social" }), queued: true });
-      const r = tx
-        .update(contentDrafts)
-        .set({ status: "approved", decided_at: now.toISOString(), publish_at: publishAtUtc, meta: nextMeta })
-        .where(eq(contentDrafts.id, draftId))
-        .returning()
-        .get()!;
-      emit({ type: "draft.decided", payload: { draft_id: draftId, status: "approved" } }, { agent_id: row.agent_id });
-      return r;
-    });
+    const updated = this.store.transact((tx, emit) => this.queueDraftInTx(tx, emit, draftId, ws, canPublish, now));
     return toDraft(updated);
+  }
+
+  /** Same as `queueDraft`, inside a caller-owned `store.transact` so insert + queue roll back together (Task 073 M4). */
+  queueDraftInTx(
+    tx: Db,
+    emit: Parameters<Parameters<EventStore["transact"]>[0]>[1],
+    draftId: string,
+    ws: string,
+    canPublish: (d: ContentDraft) => boolean,
+    now = new Date(),
+  ) {
+    const row = tx.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
+    if (!row || row.workspace_id !== ws) throw new HttpError(404, "draft not found");
+    if (row.status !== "draft") throw new HttpError(409, `draft is already ${row.status}`);
+    if (!row.body.trim()) throw new HttpError(400, "caption cannot be empty");
+    const draft = toDraft(row);
+    if (!canPublish(draft)) throw new HttpError(400, "this draft has nowhere to be posted: connect its website or social account first");
+    const accountId = this.queueAccountIdFor(draft, ws);
+    if (!accountId) throw new HttpError(400, "select a social account for this draft first");
+
+    const qRow = tx.select().from(settings).where(eq(settings.key, this.#queueKey(ws, accountId))).get();
+    const parsed = QueueConfig.safeParse(qRow?.value);
+    const queue = parsed.success ? parsed.data : EMPTY_QUEUE;
+    if (!queue.slots.length) throw new HttpError(400, "set posting times first");
+    if (queue.paused) throw new HttpError(400, "posting queue is paused for this account");
+
+    const taken = this.#scheduledForAccount(tx, ws, accountId).map((r) => r.publish_at!);
+    const slot = nextSlots(queue, taken, now, 1)[0];
+    if (!slot) throw new HttpError(400, "no free posting slots in the next 60 days");
+
+    const publishAtUtc = new Date(slot).toISOString();
+    const nextMeta = WebPost.parse({ ...(row.meta ?? { post_type: "social" }), queued: true });
+    const r = tx
+      .update(contentDrafts)
+      .set({ status: "approved", decided_at: now.toISOString(), publish_at: publishAtUtc, meta: nextMeta })
+      .where(eq(contentDrafts.id, draftId))
+      .returning()
+      .get()!;
+    emit({ type: "draft.decided", payload: { draft_id: draftId, status: "approved" } }, { agent_id: row.agent_id });
+    return r;
   }
 
   /**
@@ -1162,6 +1173,7 @@ export class Social {
   async post(draftId: string) {
     const row = this.db.select().from(contentDrafts).where(eq(contentDrafts.id, draftId)).get();
     if (!row) throw new HttpError(404, "draft not found");
+    if (row.kind === "video_script") throw new HttpError(400, "video_script drafts cannot be posted directly; approve to render the video first");
     if (!isZernioPlatform(row.platform)) throw new HttpError(400, `${row.platform} is not connected for posting`);
     if (row.platform === "tiktok" || row.platform === "youtube") return this.postViaZernio(draftId);
 

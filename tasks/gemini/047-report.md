@@ -160,3 +160,27 @@ $ bun run typecheck -> exit 0
 $ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
 $ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
 ```
+
+
+---
+
+## Fixes after re-review (073)
+
+- **M3 (`#pickQuickPostAgent` fallback + real slug `pengurus-sosial` + no MCP on `caption_only`):**
+  - `apps/hub/src/studio.ts`: `#pickQuickPostAgent(ws, strict)` uses `"pengurus-sosial"` (real slug) instead of `"social-manager"`; `strict = true` applies only to `caption_only` jobs (`captionOnly` / `#captionBudgetLeft`), while owner-typed Quick Post / Bulk drafts fall back to any enabled/available agent in the room so non-HQ rooms still work.
+  - `apps/hub/src/core.ts`: `caption_only` `RunAssignment` sets `mcp_servers: []` and keeps tools restricted to `skills_list` + `skill_view`.
+  - Updated `apps/hub/test/quick-post.test.ts` Item 4 to disable `"pengurus-sosial"`.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `M3: Quick Post falls back in rooms without tiktok-poster/pengurus-sosial; caption_only uses pengurus-sosial, no MCP servers, only skills tools`.
+- **L2 (`cleanupStalePid` PID guard):**
+  - `packages/tools/src/comfy.ts`: `cleanupStalePid` only deletes the pid file if it still holds the checked PID (never removes a newly started ComfyUI's pid file).
+  - Test: `packages/tools/test/comfy.test.ts` — `073 L2: cleanupStalePid does NOT remove pid file if overwritten with a newer ComfyUI pid during async check`.
+- **L6 (remove `node:crypto` from browser-bundled `triggers.ts`):**
+  - Moved `signWebhookHmac` / `verifyWebhookHmac` to `packages/shared/src/node/triggers.ts` (`exports["./node/triggers"]`), updated `apps/hub/src/triggers.ts` and `apps/hub/test/triggers-mcp.test.ts`. Vite web build now produces 0 `node:crypto` externalization warnings.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `L5 & L6: Public HD output reserve uses target max_mbps (30/25/2.5); shared triggers.ts has no node:crypto and node/triggers HMAC works`.
+
+### Verification (Raw Totals)
+- Targeted 073 tests (`apps/hub/test/rereview-073.test.ts`, `apps/hub/test/queue-bulk.test.ts`, `apps/hub/test/triggers-mcp.test.ts`, `packages/tools/test/comfy.test.ts`): `30 pass, 0 fail, 256 expect() calls` (`16.80s`, exit `0`).
+- `bun test apps/hub/test/quick-post.test.ts`: `8 pass, 0 fail, 79 expect() calls` (`4.27s`, exit `0`).
+- `bun run typecheck`: exit `0` (`tsc` across all packages/apps + `vue-tsc --noEmit`).
+- `bun run --cwd apps/web build`: `✓ 4142 modules transformed. ✓ built in 5.46s` (exit `0`, zero `node:crypto` warnings).
+- Full `bun test`: `609 pass, 1 skip, 1 fail` across `112` files (`7007 expect() calls`, `509.54s`). The single failure was transient (`apps/hub/test/content.test.ts > feature log`), which passed immediately on re-run (`6 pass, 0 fail, 5.43s`).

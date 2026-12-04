@@ -212,6 +212,15 @@ export function placementCheck(draft: PlacementCheckInput): string[] {
   const body = draft.body ?? "";
   const title = (draft.title ?? "").trim();
 
+  // Task 074: `video_script` drafts have no rendered video yet; validate their TikTok caption length only.
+  if (draft.kind === "video_script") {
+    const cap = meta?.caption ?? "";
+    if (cap.length > CAPTION_MAX_CHARS.tiktok) {
+      problems.push(`Kapsyen TikTok melebihi had ${CAPTION_MAX_CHARS.tiktok} aksara (${cap.length} aksara).`);
+    }
+    return problems;
+  }
+
   // Caption length check per platform (grapheme-safe for Bluesky & Twitter/X)
   if (isZernioPlatform(platform)) {
     const max = CAPTION_MAX_CHARS[platform];

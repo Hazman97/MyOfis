@@ -32,6 +32,8 @@ const STATUS_KEY = "wa.status";
 const SENT_KEY = "wa.sent_log";
 /** A pairing code is only good for a few minutes. */
 const CODE_TTL_MS = 3 * 60_000;
+/** WhatsApp rotates its login QR about every 20 s; an older one is useless. */
+const QR_TTL_MS = 60_000;
 
 export interface WaStatus {
   state: WaLinkState;
@@ -39,9 +41,14 @@ export interface WaStatus {
   me: string | null;
   code: string | null;
   code_at: string | null;
+  /** The login QR to scan (the raw text; the page draws it). */
+  qr: string | null;
+  qr_at: string | null;
   error: string | null;
   updated_at: string | null;
   runner_id: string | null;
+  /** The newest link request: reports and endings of older (cancelled) ones are ignored. */
+  link_job_id?: string | null;
 }
 
 export type TelegramFile = (path: string, name: string, caption: string) => Promise<void>;
@@ -87,14 +94,18 @@ export class WhatsAppService {
   status(): WaStatus {
     const s = this.#get<Partial<WaStatus>>(STATUS_KEY) ?? {};
     const codeFresh = s.code && s.code_at && Date.now() - Date.parse(s.code_at) < CODE_TTL_MS;
+    const qrFresh = s.qr && s.qr_at && Date.now() - Date.parse(s.qr_at) < QR_TTL_MS;
     return {
       state: WaLinkState.safeParse(s.state).success ? (s.state as WaLinkState) : "unlinked",
       me: s.me ?? null,
       code: codeFresh ? (s.code ?? null) : null,
       code_at: codeFresh ? (s.code_at ?? null) : null,
+      qr: qrFresh ? (s.qr ?? null) : null,
+      qr_at: qrFresh ? (s.qr_at ?? null) : null,
       error: s.error ?? null,
       updated_at: s.updated_at ?? null,
       runner_id: s.runner_id ?? null,
+      link_job_id: s.link_job_id ?? null,
     };
   }
 
@@ -111,7 +122,7 @@ export class WhatsAppService {
   }
 
   /** The runner reports how the link is doing (only from a running wa_link / wa_send job on that runner). */
-  report(runnerId: string, runId: string, update: { state: string; me?: string | null; code?: string | null; error?: string | null }): void {
+  report(runnerId: string, runId: string, update: { state: string; me?: string | null; code?: string | null; qr?: string | null; error?: string | null }): void {
     const run = this.hub.db.select().from(runs).where(eq(runs.id, runId)).get();
     if (!run || run.runner_id !== runnerId || run.status !== "running") throw new HttpError(404, "run not found");
     const job = this.hub.db.select().from(jobs).where(eq(jobs.id, run.job_id)).get();
@@ -119,15 +130,23 @@ export class WhatsAppService {
     const state = WaLinkState.safeParse(update.state);
     if (!state.success) throw new HttpError(400, "bad state");
     const prev = this.status();
+    // an older link request that was replaced must not overwrite the new one's code or QR
+    const action = (job.input as { params?: { action?: string } }).params?.action;
+    const isLinkRequest = job.type === WA_LINK_JOB && (action === "link" || action === "qr");
+    if (isLinkRequest && prev.link_job_id && job.id !== prev.link_job_id && state.data !== "linked") return;
     const code = update.code ? String(update.code).slice(0, 16) : null;
+    const qr = update.qr ? String(update.qr).slice(0, 1000) : null;
     this.#set(STATUS_KEY, {
       state: state.data,
       me: state.data === "logged_out" ? null : (update.me ?? prev.me),
       code: state.data === "pairing" ? code : null,
       code_at: state.data === "pairing" && code ? new Date().toISOString() : null,
+      qr: state.data === "pairing" ? qr : null,
+      qr_at: state.data === "pairing" && qr ? new Date().toISOString() : null,
       error: update.error ? String(update.error).slice(0, 300) : null,
       updated_at: new Date().toISOString(),
       runner_id: runnerId,
+      link_job_id: prev.link_job_id,
     });
   }
 
@@ -147,13 +166,42 @@ export class WhatsAppService {
     );
   }
 
-  /** Start linking: the runner asks WhatsApp for a pairing code for the bot's number. */
-  link(phone: string, ws: string): Job {
-    const n = normalizeMsisdn(phone);
-    if (!n) throw new HttpError(400, "enter the bot's phone number (the spare SIM)");
-    if (this.settings().numbers.includes(n)) throw new HttpError(400, "the bot needs its own number (a spare SIM), not one of your numbers");
-    this.#set(STATUS_KEY, { ...this.status(), state: "connecting", code: null, code_at: null, error: null, updated_at: new Date().toISOString() });
-    return this.#linkJob(ws, { action: "link", phone: n }, "WhatsApp: link the bot number");
+  /**
+   * Start linking: the runner asks WhatsApp for a pairing code for the bot's number (`code`), or shows
+   * WhatsApp's login QR to scan with the bot phone (`qr`). An older link request still open is cancelled
+   * first: two at once make WhatsApp drop the code or QR already on screen ("Couldn't link device").
+   */
+  link(phone: string | undefined, ws: string, method: "code" | "qr" = "code"): Job {
+    let params: Record<string, unknown> = { action: "qr" };
+    if (method === "code") {
+      const n = normalizeMsisdn(phone ?? "");
+      if (!n) throw new HttpError(400, "enter the bot's phone number (the spare SIM)");
+      if (this.settings().numbers.includes(n)) throw new HttpError(400, "the bot needs its own number (a spare SIM), not one of your numbers");
+      params = { action: "link", phone: n };
+    }
+    const open = this.hub.db
+      .select({ id: jobs.id, input: jobs.input })
+      .from(jobs)
+      .where(and(eq(jobs.type, WA_LINK_JOB), inArray(jobs.status, ["queued", "running"])))
+      .all()
+      .filter((j) => {
+        const a = (j.input as { params?: { action?: string } }).params?.action;
+        return a === "link" || a === "qr";
+      });
+    for (const j of open) this.hub.cancelJob(j.id, "replaced by a new link request");
+    const job = this.#linkJob(ws, params, method === "qr" ? "WhatsApp: link the bot by QR" : "WhatsApp: link the bot number");
+    this.#set(STATUS_KEY, {
+      ...this.status(),
+      state: "connecting",
+      code: null,
+      code_at: null,
+      qr: null,
+      qr_at: null,
+      error: null,
+      updated_at: new Date().toISOString(),
+      link_job_id: job.id,
+    });
+    return job;
   }
 
   check(ws: string): Job {
@@ -244,6 +292,29 @@ export class WhatsAppService {
     } catch (err) {
       console.error(`[whatsapp] auto-send for ${job.id} skipped: ${(err as Error).message}`);
     }
+  }
+
+  /**
+   * A wa_link run ended. When it did not finish, the page must not keep saying "connecting": show why.
+   * A linked session stays linked (a failed "check" does not unlink it).
+   */
+  afterLink(job: { id: string; input: Record<string, unknown> }, status: string, error: string | undefined): void {
+    if (status === "done") return;
+    const prev = this.status();
+    const action = (job.input as { params?: { action?: string } }).params?.action;
+    // a newer link request is in charge: an older, replaced one must not touch the status
+    if ((action === "link" || action === "qr") && prev.link_job_id && prev.link_job_id !== job.id) return;
+    const stuck = prev.state === "connecting" || prev.state === "pairing";
+    this.#set(STATUS_KEY, {
+      ...prev,
+      state: stuck ? (prev.me ? "linked" : "unlinked") : prev.state,
+      code: null,
+      code_at: null,
+      qr: null,
+      qr_at: null,
+      error: String(error ?? (status === "cancelled" ? "cancelled" : "failed")).slice(0, 300),
+      updated_at: new Date().toISOString(),
+    });
   }
 
   /** A wa_send run ended. Failed: send the files through Telegram instead and say why. */

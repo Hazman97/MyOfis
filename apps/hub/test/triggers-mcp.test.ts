@@ -2,8 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import {
   WEBHOOK_MAX_BYTES,
   freshFetch,
-  signWebhookHmac,
 } from "@agent-office/shared";
+import { signWebhookHmac } from "@agent-office/shared/node/triggers";
 import { buildMcpTools, runTool, type ToolContext } from "@agent-office/tools";
 import { agents, jobs, workspaces } from "../src/db/schema.ts";
 import { createTestEnv, type TestEnv } from "./helpers.ts";

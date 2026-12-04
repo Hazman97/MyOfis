@@ -334,7 +334,7 @@ export class RunnerClient {
   }
 
   /** Task 071: the WhatsApp link's state (and a pairing code) for the owner's Settings page. */
-  async #whatsappReport(runId: string, update: { state: string; me?: string | null; code?: string | null; error?: string | null }): Promise<void> {
+  async #whatsappReport(runId: string, update: { state: string; me?: string | null; code?: string | null; qr?: string | null; error?: string | null }): Promise<void> {
     const res = await freshFetch(new URL("/api/runner/whatsapp", this.#opts.hubUrl), {
       method: "POST",
       timeoutMs: 15_000,

@@ -7,10 +7,10 @@ import {
   dayKey,
   freshFetch,
   parseRssFeed,
-  verifyWebhookHmac,
   wrapUntrustedPayload,
   type TriggerPublic,
 } from "@agent-office/shared";
+import { verifyWebhookHmac } from "@agent-office/shared/node/triggers";
 import { isPrivateAddress } from "@agent-office/tools";
 import type { Hub } from "./core.ts";
 import { hashToken } from "./crypto.ts";

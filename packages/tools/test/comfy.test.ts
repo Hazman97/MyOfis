@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComfyManager, withGpuLock } from "../src/index.ts";
@@ -381,6 +381,39 @@ describe("Task 041 Step 2: ComfyManager lifecycle, game guard & GPU lock", () =>
       await mgr.stop();
     } finally {
       srv.stop(true);
+    }
+  });
+
+  test("073 L2: cleanupStalePid does NOT remove pid file if overwritten with a newer ComfyUI pid during async check", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "comfy-l2-"));
+    const pidFile = join(dir, "comfyui.pid");
+    // Spawn a tiny living process so process.kill(stalePid, 0) sees it alive
+    const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 5000)"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      writeFileSync(pidFile, JSON.stringify({ pid: child.pid, port: 8188 }), "utf8");
+      const newPid = child.pid + 99999;
+      const mgr = new ComfyManager({
+        pidFile,
+        port: 8188,
+        checkSystemStats: async () => {
+          // Simulate a fresh ComfyUI starting during the 1.5 s check window and overwriting the pid file
+          writeFileSync(pidFile, JSON.stringify({ pid: newPid, port: 8188 }), "utf8");
+          return false;
+        },
+        killProcess: () => {},
+      });
+      await mgr.cleanupStalePid();
+      // The newer pid file MUST still exist and hold newPid!
+      expect(existsSync(pidFile)).toBe(true);
+      const kept = JSON.parse(readFileSync(pidFile, "utf8")) as { pid: number };
+      expect(kept.pid).toBe(newPid);
+    } finally {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -541,7 +541,9 @@ export const api = {
     }>(`/links/stats?${q}`);
   },
   decideDraftSet: (setId: string, body: { decision: "approve" | "reject"; publish_at?: string | null; feedback?: string }) =>
-    request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
+    request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number; empty_body_count?: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
+  retryRenderDraft: (draftId: string) =>
+    request<{ job_id: string; draft: ContentDraft }>(`/drafts/${encodeURIComponent(draftId)}/retry-render`, { method: "POST" }),
   scheduleDraftSet: (setId: string, publish_at: string | null) =>
     request<{ drafts: ContentDraft[] }>(`/drafts/sets/${encodeURIComponent(setId)}/schedule`, { body: { publish_at } }),
   addZernio: (label: string, api_key: string) => request<{ connection: ZernioConnection }>("/social-accounts/zernio", { body: { label, api_key } }),
@@ -688,7 +690,8 @@ export const api = {
   whatsapp: () => request<WhatsAppView>("/whatsapp"),
   saveWhatsApp: (body: { numbers?: string[]; auto?: { enabled?: boolean; targets?: HdTarget[] } }) =>
     request<{ settings: WhatsAppView["settings"] }>("/whatsapp/settings", { method: "PUT", body }),
-  linkWhatsApp: (phone: string) => request<{ job: { id: string } }>("/whatsapp/link", { method: "POST", body: { phone } }),
+  linkWhatsApp: (phone: string) => request<{ job: { id: string } }>("/whatsapp/link", { method: "POST", body: { phone, method: "code" } }),
+  linkWhatsAppQr: () => request<{ job: { id: string } }>("/whatsapp/link", { method: "POST", body: { method: "qr" } }),
   checkWhatsApp: () => request<{ job: { id: string } }>("/whatsapp/check", { method: "POST" }),
   unlinkWhatsApp: () => request<{ job: { id: string } }>("/whatsapp/unlink", { method: "POST" }),
   sendToWhatsApp: (body: { job_id?: string; upload_ids?: string[]; label?: string }) => request<{ job: { id: string } }>("/whatsapp/send", { method: "POST", body }),
@@ -915,7 +918,7 @@ function guessType(name: string): string {
 
 /** GET /api/whatsapp (task 071): the bot link, the owner's numbers and recent sends. */
 export interface WhatsAppView {
-  status: { state: "unlinked" | "pairing" | "connecting" | "linked" | "logged_out"; me: string | null; code: string | null; code_at: string | null; error: string | null; updated_at: string | null };
+  status: { state: "unlinked" | "pairing" | "connecting" | "linked" | "logged_out"; me: string | null; code: string | null; code_at: string | null; qr: string | null; qr_at: string | null; error: string | null; updated_at: string | null };
   settings: { numbers: string[]; auto: { enabled: boolean; targets: HdTarget[] } };
   numbers: { number: string; masked: string }[];
   sent_last_24h: number;

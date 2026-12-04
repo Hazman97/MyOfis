@@ -81,9 +81,14 @@ async function decideSet(setId: string, decision: "approve" | "reject") {
     const rawTime = setSchedule[setId];
     const publish_at = decision === "approve" && rawTime ? new Date(rawTime).toISOString() : undefined;
     const res = await api.decideDraftSet(setId, { decision, ...(publish_at ? { publish_at } : {}) });
+    const notices: string[] = [];
     if (decision === "approve" && (res.past_time_count ?? 0) > 0) {
-      setNotice.value = `${res.past_time_count} draf lepas masa — tekan Publish now / jadual semula.`;
+      notices.push(`${res.past_time_count} draf lepas masa — tekan Publish now / jadual semula.`);
     }
+    if (decision === "approve" && (res.empty_body_count ?? 0) > 0) {
+      notices.push(`${res.empty_body_count} draf tanpa kapsyen dilangkau — tulis kapsyen dahulu.`);
+    }
+    if (notices.length) setNotice.value = notices.join(" ");
     await load();
   } catch (e) {
     error.value = (e as Error).message;

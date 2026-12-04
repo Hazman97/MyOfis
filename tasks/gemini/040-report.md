@@ -191,3 +191,18 @@ $ bun run typecheck -> exit 0
 $ bun run --cwd apps/web build -> ✓ built in 3.45s (exit 0)
 $ bun test (full suite) -> 582 pass, 1 skip, 0 fail across 110 files. [497.10s]
 ```
+
+
+---
+
+## Fixes after re-review (073)
+
+- **L5 (040 #4 — Public HD output reserve uses target `max_mbps`):**
+  - `apps/hub/src/publicHd.ts`: replaced fixed `10_000` kbps reserve map with `HD_TARGETS[target].max_mbps` (`30` Mbit/s for TikTok/vertical, `25` Mbit/s for Story/feed_4x5/square, `2.5` Mbit/s for WhatsApp/Status) in `estimateOutputBytes`.
+  - Test: `apps/hub/test/rereview-073.test.ts` — `L5 & L6: Public HD output reserve uses target max_mbps (30/25/2.5); shared triggers.ts has no node:crypto and node/triggers HMAC works`.
+
+### Verification (Raw Totals)
+- Targeted 073 tests: `30 pass, 0 fail, 256 expect() calls` (`16.80s`, exit `0`).
+- `bun run typecheck`: exit `0`.
+- `bun run --cwd apps/web build`: `✓ built in 5.46s` (exit `0`).
+- Full `bun test`: `609 pass, 1 skip, 1 fail` across `112` files (`7007 expect() calls`, `509.54s`; single transient failure in `content.test.ts > feature log` passed on re-run: `6 pass, 0 fail, 5.43s`).

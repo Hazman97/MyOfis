@@ -13,7 +13,7 @@ import { projectAssistantAgent, projectAssistantSchedule } from "./projectAssist
 import { keraniAgent, keraniSchedule } from "./kerani.ts";
 import { notulisAgent } from "./notulis.ts";
 import { CLIP_FACTORY_PLAYBOOK_SKILL, CLIP_FACTORY_PROMPT, clipFactoryAgent } from "./clipFactory.ts";
-import { cikguTechAgent, techExplainerBmSkill } from "./explainer.ts";
+import { cikguTechAgent, cikguTechSchedule, cikguTechUpgrade, techExplainerBmSkill } from "./explainer.ts";
 import { marketingAgent, marketingSchedule } from "./marketing.ts";
 import { pakGuardAgent, pakGuardSchedule } from "./pakGuard.ts";
 import { testerAgent, testerSchedule } from "./tester.ts";
@@ -42,7 +42,14 @@ export { tiktokAgent, tiktokSchedule, TIKTOK_PROMPT, TIKTOK_CAPTIONS_SKILL } fro
 export { tiktokPosterAgent, TIKTOK_POSTER_PROMPT } from "./tiktokPoster.ts";
 export { notulisAgent, NOTULIS_PROMPT } from "./notulis.ts";
 export { clipFactoryAgent, CLIP_FACTORY_PROMPT, CLIP_FACTORY_PLAYBOOK_SKILL } from "./clipFactory.ts";
-export { cikguTechAgent, techExplainerBmSkill } from "./explainer.ts";
+export {
+  CIKGU_TECH_PROMPT_V1,
+  CIKGU_TECH_PROMPT_V2,
+  cikguTechAgent,
+  cikguTechSchedule,
+  cikguTechUpgrade,
+  techExplainerBmSkill,
+} from "./explainer.ts";
 export {
   socialManagerAgent,
   socialManagerSchedule,
@@ -113,7 +120,7 @@ export const BUILTIN_AGENTS: BuiltinAgent[] = [
   { agent: tiktokAgent, needsLlm: true, schedules: (id) => [tiktokSchedule(id)], upgrade: tiktokUpgrade },
   { agent: tiktokPosterAgent, needsLlm: true, upgrade: tiktokPosterUpgrade },
   clipFactoryAgent,
-  { agent: cikguTechAgent, needsLlm: true },
+  { agent: cikguTechAgent, needsLlm: true, schedules: (id) => [cikguTechSchedule(id)], upgrade: cikguTechUpgrade },
   { agent: notulisAgent, needsLlm: true },
   { agent: socialManagerAgent, needsLlm: true, schedules: (id) => [socialManagerSchedule(id)] },
   { agent: setiausahaAgent("mock", "mock-default"), needsLlm: true, schedules: (id) => [setiausahaSchedule(id)] },

@@ -2114,6 +2114,9 @@
     <li><b>Had (boleh ubah):</b> 500 MB, 10 minit, 4 fail setiap muat naik, 3 video sejam / 6 sehari setiap IP, 30 sehari semua orang, giliran 5, storan 20 GB. Video dipadam selepas 24 jam.</li>
     <li><b>Cloudflare:</b> buat app Access <b>baru</b> jenis Bypass untuk dua laluan sahaja: <code>video-hd/public</code> dan <code>api/public/hd</code>. Jangan tambah dalam app MyOfis yang sedia ada. Langkah penuh: <code>docs/public-video-hd.md</code>.</li>
   </ul>
+
+  <h3>Suara latar percuma (Edge TTS tempatan untuk Cikgu Info)</h3>
+  <p>Untuk video infografik harian oleh <b>Cikgu Info</b> (<code>cikgu-tech</code>), awak boleh pasang pelayan <b>Edge TTS</b> tempatan tanpa Docker di <code>127.0.0.1:5050</code> (suara Bahasa Melayu <code>ms-MY-YasminNeural</code> atau <code>ms-MY-OsmanNeural</code>), jalankan di bawah PM2 sebagai <code>edge-tts</code>, dan masukkan tetapan dalam <b>Settings → Integrations → TTS</b>. <b>Amaran:</b> Edge TTS ialah perkhidmatan tidak rasmi Microsoft; jika disekat atau tergendala, video tetap dirender dengan teks atas skrin secara automatik (tanpa suara) berserta nota pada draf. Panduan penuh: <code>docs/edge-tts.md</code>.</p>
 </section>
 
 <section id="brand-kit-planner">

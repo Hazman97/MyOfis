@@ -22,19 +22,30 @@ class FakeWorker implements WaWorker {
   me: string | null = null;
   sent: Record<string, unknown>[] = [];
   failSends = false;
-  #listeners = new Set<(s: { event: "state"; state: string; me?: string | null }) => void>();
+  failPair = false;
+  #listeners = new Set<(s: { event: "state"; state: string; me?: string | null; qr?: string }) => void>();
+  scanAfterMs = 900;
+  pairCalls = 0;
   constructor(private readonly linked: boolean) {}
-  #set(state: string, me: string | null = this.me) {
+  #set(state: string, me: string | null = this.me, qr?: string) {
     this.state = state;
     this.me = me;
-    for (const fn of this.#listeners) fn({ event: "state", state, me });
+    for (const fn of this.#listeners) fn({ event: "state", state, me, ...(qr ? { qr } : {}) });
   }
   async call(cmd: string, args: Record<string, unknown> = {}) {
     if (cmd === "start") {
       setTimeout(() => (this.linked ? this.#set("open", "6011•••999") : this.#set("need_pairing")), 20);
       return { id: 1, ok: true };
     }
+    if (cmd === "qr") {
+      // WhatsApp rotates the QR, then the owner scans it
+      setTimeout(() => this.#set("need_pairing", null, "2@second-qr"), 300);
+      setTimeout(() => this.#set("open", "6011•••999"), this.scanAfterMs);
+      return { id: 6, ok: true, qr: "2@first-qr" };
+    }
     if (cmd === "pair") {
+      this.pairCalls++;
+      if (this.failPair) return { id: 2, ok: false, error: "Connection Closed" };
       // the owner types the code on the bot phone a moment later
       setTimeout(() => this.#set("open", "6011•••999"), 300);
       return { id: 2, ok: true, code: "ABCD1234" };
@@ -49,7 +60,7 @@ class FakeWorker implements WaWorker {
     }
     return { id: 5, ok: true };
   }
-  onState(fn: (s: { event: "state"; state: string; me?: string | null }) => void) {
+  onState(fn: (s: { event: "state"; state: string; me?: string | null; qr?: string }) => void) {
     this.#listeners.add(fn);
     return () => this.#listeners.delete(fn);
   }
@@ -179,6 +190,71 @@ describe("WhatsApp to me (task 071)", () => {
     wa.autoAfterHd("run_hd2", { id: "job_hd2", workspace_id: "owner", input: { target: "tiktok" } });
     expect(count()).toBe(1);
   });
+
+  test("link by QR: each new QR reaches the page, then linked; no phone number needed", async () => {
+    const fake = new FakeWorker(false);
+    fake.scanAfterMs = 2500;
+    setWaWorkerFactory(() => fake);
+    env = await createTestEnv();
+    await env.pairRunner("main-pc", { programs: ["whatsapp", "ffmpeg", "node"] });
+    const r = await env.api("/api/whatsapp/link", { body: { method: "qr" } });
+    expect(r.status).toBe(201);
+    const second = await poll(async () => {
+      const v = await env!.api("/api/whatsapp");
+      return v.body.status.qr === "2@second-qr" ? v.body.status : null;
+    }, 8000, "rotated QR");
+    expect(second.state).toBe("pairing");
+    const linked = await poll(async () => {
+      const v = await env!.api("/api/whatsapp");
+      return v.body.status.state === "linked" ? v.body.status : null;
+    }, 8000, "linked");
+    expect(linked.qr).toBeNull();
+    expect(linked.me).toBe("6011•••999");
+  }, 20_000);
+
+  test("a second link request cancels the first, and the first cannot overwrite the new status", async () => {
+    const fake = new FakeWorker(false);
+    fake.scanAfterMs = 60_000;
+    setWaWorkerFactory(() => fake);
+    env = await createTestEnv();
+    await env.pairRunner("main-pc", { programs: ["whatsapp", "ffmpeg", "node"] });
+    const first = await env.api("/api/whatsapp/link", { body: { method: "qr" } });
+    await poll(async () => ((await env!.api("/api/whatsapp")).body.status.qr ? true : null), 8000, "first QR");
+    const second = await env.api("/api/whatsapp/link", { body: { phone: "011-1222 3999" } });
+    expect(second.status).toBe(201);
+    const j1 = await poll(async () => {
+      const s = await env!.api(`/api/whatsapp/jobs/${first.body.job.id}`);
+      return s.body.status === "cancelled" ? s.body : null;
+    }, 8000, "first job cancelled");
+    expect(j1.status).toBe("cancelled");
+    const st = await poll(async () => {
+      const v = await env!.api("/api/whatsapp");
+      return v.body.status.code === "ABCD1234" || v.body.status.state === "linked" ? v.body.status : null;
+    }, 8000, "second request's code");
+    expect(st.error).toBeNull();
+    // the replaced QR request ended, but it must not have reset the new request's status
+    await Bun.sleep(500);
+    const now = (await env.api("/api/whatsapp")).body.status;
+    expect(["pairing", "linked"]).toContain(now.state);
+  }, 25_000);
+
+  test("pairing fails: the page stops saying 'connecting' and shows why", async () => {
+    const fake = new FakeWorker(false);
+    fake.failPair = true;
+    setWaWorkerFactory(() => fake);
+    env = await createTestEnv();
+    await env.pairRunner("main-pc", { programs: ["whatsapp", "ffmpeg", "node"] });
+    const r = await env.api("/api/whatsapp/link", { body: { phone: "011-1222 3999" } });
+    expect(r.status).toBe(201);
+    expect((await env.api("/api/whatsapp")).body.status.state).toBe("connecting");
+    const st = await poll(async () => {
+      const v = await env!.api("/api/whatsapp");
+      return v.body.status.state !== "connecting" ? v.body.status : null;
+    }, 10_000, "status after failed pairing");
+    expect(st.state).toBe("unlinked");
+    expect(String(st.error)).toContain("Connection Closed");
+    expect(st.code).toBeNull();
+  }, 20_000);
 
   test("WhatsApp fails: the files go to Telegram instead, with the reason", async () => {
     tg = startFakeTelegram();
