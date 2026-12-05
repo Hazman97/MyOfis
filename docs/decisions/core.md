@@ -46,3 +46,4 @@
 
 ## Decisions taken beyond the spec (later tasks)
 - **Node-only shared code** lives in `packages/shared/src/node/` and is imported by subpath (`@agent-office/shared/node/pm2`, `…/node/offsiteCrypto`); `index.ts` never re-exports it, because the web bundles shared.
+- **Migrations are hand-written** (2026-12-05): drizzle snapshots stop at 0013, so `bun run db:generate` regenerates every table since then and would break the live DB. Write `drizzle/NNNN_name.sql` by hand (use `IF NOT EXISTS` when a table may already exist), add the `_journal.json` entry with a `when` above the last one, and test it on a copy of the live DB and on a fresh DB. Never create tables in `db/client.ts`.

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { redact } from "@agent-office/shared";
+import { keyLines, redact } from "@agent-office/shared";
 import { needsApproval } from "./safety.ts";
 import { ToolDenied, type ToolContext, type ToolDef, type ToolOutput } from "./types.ts";
 
@@ -7,6 +7,15 @@ const MAX_ARG_CHARS = 400;
 export const MAX_FAILED_RETRIES = 2;
 
 const failedCalls = new WeakMap<ToolContext, Map<string, { count: number; lastSummary: string }>>();
+
+/**
+ * Read-only web tools whose same call is not run twice in one run (found 2026-12-05: Cikgu Tech fetched the same news
+ * pages 4–5 times after old results were shortened, until its 400k-token run limit). The repeat gets the key lines of
+ * the first answer instead.
+ */
+export const NO_REPEAT_TOOLS = new Set(["web_fetch", "web_search"]);
+const doneReads = new WeakMap<ToolContext, Map<string, { count: number; text: string }>>();
+const outputText = (o: unknown) => (typeof o === "string" ? o : JSON.stringify(o ?? ""));
 
 function stableJson(v: unknown): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -55,6 +64,11 @@ export async function runTool(def: ToolDef, rawInput: unknown, ctx: ToolContext)
       map.set(sig, { count: (prev?.count ?? 0) + 1, lastSummary: out.summary });
     } else {
       map.delete(sig);
+      if (NO_REPEAT_TOOLS.has(def.name) && !reads?.has(sig)) {
+        let r = doneReads.get(ctx);
+        if (!r) doneReads.set(ctx, (r = new Map()));
+        r.set(sig, { count: 0, text: outputText(out.output) });
+      }
     }
     ctx.emit({
       type: "agent.tool_result",
@@ -62,6 +76,17 @@ export async function runTool(def: ToolDef, rawInput: unknown, ctx: ToolContext)
     });
     return out;
   };
+
+  const reads = doneReads.get(ctx);
+  const done = NO_REPEAT_TOOLS.has(def.name) ? reads?.get(sig) : undefined;
+  if (done) {
+    done.count++;
+    const note =
+      `You already ran ${def.name} with exactly this input earlier in this run. It was not run again. ` +
+      `Key lines from that answer: ${keyLines(done.text, 1500)} ` +
+      `Work from what you have; if a fact is missing, try a different source or write without it.`;
+    return finish({ ok: true, summary: `not repeated: ${def.name} already ran with this input`, output: note });
+  }
 
   const prior = failedCalls.get(ctx)?.get(sig);
   if (prior && prior.count >= MAX_FAILED_RETRIES) {

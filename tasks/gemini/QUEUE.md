@@ -37,6 +37,9 @@ the selling/customer items move to the end. Do the items **in this order**, one 
      `bun run verify` (use it to finish every later task) → **`075`** watchdog low-memory alert → **`078`** split
      CLAUDE.md (a move, checked by a script) → **stop**.
   3c. **`079`** photo picker: AI picks + copies to a new folder + caption.txt, no posting (owner request 2026-12-05) → **stop**.
+  3c2. **`057-review-2.md`** fixes (Claude re-review 2026-12-05: N1 summary, N2 receipt reader room, forged runner incoming, N5–N12) → **stop**.
+  3c3. **`081`** "Video Infografik" page (owner request 2026-12-05: a form instead of a chat prompt) → **stop**.
+  3c4. **`082`** "Pilih Gambar" page for the 079 photo picker → **stop**.
   3d. **`080`** 3D low-poly scenes for explainer videos, Phase A (owner request 2026-12-05) → **stop**. Big task:
      build it in the order of its sections (schema → director → props → renderer → assembly → quality gate) and
      write progress into `080-report.md` after each section, so a review can start part-way if needed.

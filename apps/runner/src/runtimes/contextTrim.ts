@@ -4,13 +4,13 @@
  * Found 2026-12-05: Cikgu Tech made 6 web_search + 8 web_fetch calls; every result stayed in the prompt, so a later
  * step asked for 24.8k input + 8k output > 32k and the run failed. Before each step, once the tool results add up to
  * more than `startChars`, older large results are shortened to a short head. The newest `keepRecent` results are
- * always sent in full. The model can call the tool again when it needs an old result in full.
+ * always sent in full. A shortened result keeps its opening and its fact lines (keyLines) and is never shortened twice.
  */
+import { keyLines } from "@agent-office/shared";
 
 export const TRIM_START_CHARS = 36_000;
 export const KEEP_RECENT_RESULTS = 3;
 export const TRIM_MIN_PART_CHARS = 800;
-const HEAD_CHARS = 500;
 
 interface PartLike {
   type: string;
@@ -24,10 +24,9 @@ interface MessageLike {
 
 const partSize = (p: PartLike) => JSON.stringify(p.output ?? "").length;
 
-function headOf(output: unknown): string {
+function rawText(output: unknown): string {
   const o = output as { type?: string; value?: unknown } | null;
-  const raw = o && typeof o.value === "string" ? o.value : JSON.stringify(o?.value ?? output ?? "");
-  return raw.replace(/\s+/g, " ").slice(0, HEAD_CHARS);
+  return o && typeof o.value === "string" ? o.value : JSON.stringify(o?.value ?? output ?? "");
 }
 
 /** Returns shortened copies of the messages, or null when nothing needs to change. Never mutates the input. */
@@ -43,7 +42,7 @@ export function trimOldToolResults<M extends MessageLike>(
   messages.forEach((msg, m) => {
     if (msg.role !== "tool" || !Array.isArray(msg.content)) return;
     (msg.content as PartLike[]).forEach((part, p) => {
-      if (part?.type === "tool-result") where.push({ m, p, size: partSize(part) });
+      if (part?.type === "tool-result" && !rawText(part.output).startsWith("[Older ")) where.push({ m, p, size: partSize(part) });
     });
   });
   const total = where.reduce((n, w) => n + w.size, 0);
@@ -62,8 +61,8 @@ export function trimOldToolResults<M extends MessageLike>(
       output: {
         type: "text",
         value:
-          `[Older ${part.toolName ?? "tool"} result shortened to save space (${w.size} chars). ` +
-          `Start: ${headOf(part.output)} … Call the tool again if you need the full text.]`,
+          `[Older ${part.toolName ?? "tool"} result shortened to save space (${w.size} chars). You already read it: ` +
+          `work from these key lines and do not fetch it again. Key lines: ${keyLines(rawText(part.output))}]`,
       },
     };
     out[w.m] = { ...msg, content } as M;
