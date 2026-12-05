@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
 import { RouterLink } from "vue-router";
-import { api, type KutipanCollectionItem, type WhatsAppView } from "../api/http.ts";
+import { statusText, type PayAccount } from "@agent-office/shared";
+import { api, type KutipanCollectionItem, type KutipanMemberItem, type WhatsAppView } from "../api/http.ts";
 
 const loading = ref(true);
 const error = ref("");
@@ -27,6 +28,14 @@ const expandedId = ref<string | null>(null);
 const memberForm = reactive<Record<string, { name: string; phone: string }>>({});
 const importOpenId = ref<string | null>(null);
 const importSelections = reactive<Record<string, { checked: boolean; name: string; phone: string | null; lid: string | null }>>({});
+
+// Task 083: payment accounts draft state, legacy payee_line draft, QR upload state, and inline member edit
+const payAccountsDraft = reactive<Record<string, PayAccount[]>>({});
+const legacyPayeeDraft = reactive<Record<string, string>>({});
+const savingAccountsId = ref<string | null>(null);
+const uploadingQrKey = ref<string | null>(null);
+const editingMemberKey = ref<string | null>(null);
+const editMemberForm = reactive({ name: "", phone: "" });
 
 const BOT_OPTION_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "dm_reminders", label: "Peringatan DM ahli belum bayar", desc: "Hantar DM peringatan sebelum & selepas tarikh akhir (luar waktu senyap)." },
@@ -55,6 +64,16 @@ async function load() {
     waStatus.value = res.whatsapp;
     for (const c of res.collections) {
       if (!memberForm[c.id]) memberForm[c.id] = { name: "", phone: "" };
+      const rawAccs = Array.isArray(c.options?.pay_accounts) ? (c.options.pay_accounts as PayAccount[]) : [];
+      payAccountsDraft[c.id] = rawAccs.map((a) => ({
+        id: a.id,
+        label: a.label ?? "",
+        bank: a.bank ?? "",
+        account_no: a.account_no ?? "",
+        holder: a.holder ?? "",
+        ...(a.qr_upload_id ? { qr_upload_id: a.qr_upload_id } : {}),
+      }));
+      legacyPayeeDraft[c.id] = c.payee_line ?? "";
     }
   } catch (e) {
     error.value = (e as Error).message;
@@ -107,6 +126,120 @@ async function toggleOption(c: KutipanCollectionItem, key: string, checked: bool
   try {
     await api.updateKutipan(c.id, { options: { ...c.options, [key]: checked } });
     c.options[key] = checked;
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+}
+
+function addPayAccountRow(colId: string) {
+  const list = payAccountsDraft[colId] ?? (payAccountsDraft[colId] = []);
+  if (list.length >= 3) return;
+  list.push({
+    id: `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    label: "",
+    bank: "",
+    account_no: "",
+    holder: "",
+  });
+}
+
+async function savePayAccounts(c: KutipanCollectionItem) {
+  error.value = "";
+  const list = (payAccountsDraft[c.id] ?? []).map((a) => ({
+    id: a.id || `acc_${Date.now().toString(36)}`,
+    label: a.label.trim() || [a.bank.trim(), a.holder.trim()].filter(Boolean).join(" ") || "Akaun",
+    bank: a.bank.trim(),
+    account_no: a.account_no.trim(),
+    holder: a.holder.trim(),
+    ...(a.qr_upload_id ? { qr_upload_id: a.qr_upload_id } : {}),
+  }));
+  savingAccountsId.value = c.id;
+  try {
+    await api.updateKutipan(c.id, {
+      options: { ...c.options, pay_accounts: list },
+      ...(list.length === 0 ? { payee_line: (legacyPayeeDraft[c.id] ?? "").trim() } : {}),
+    });
+    notice.value = "Akaun bayaran disimpan.";
+    await load();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    savingAccountsId.value = null;
+  }
+}
+
+async function removePayAccount(c: KutipanCollectionItem, idx: number) {
+  const list = payAccountsDraft[c.id];
+  if (!list) return;
+  list.splice(idx, 1);
+  await savePayAccounts(c);
+}
+
+async function onQrFileSelected(c: KutipanCollectionItem, acc: PayAccount, ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  error.value = "";
+  uploadingQrKey.value = `${c.id}:${acc.id}`;
+  try {
+    const { upload_id } = await api.uploadKutipanQr(c.id, file);
+    acc.qr_upload_id = upload_id;
+    notice.value = "Gambar QR dimuat naik — tekan Simpan untuk sahkan.";
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    uploadingQrKey.value = null;
+  }
+}
+
+function removeQr(acc: PayAccount) {
+  delete acc.qr_upload_id;
+}
+
+function livePreviewText(c: KutipanCollectionItem): string {
+  const accs = (payAccountsDraft[c.id] ?? []).filter(
+    (a) => a.label.trim() || a.bank.trim() || a.account_no.trim() || a.holder.trim() || a.qr_upload_id,
+  );
+  return statusText(
+    {
+      name: c.name,
+      amount_sen: c.amount_sen,
+      currency: c.currency,
+      due_day: c.due_day,
+      payee_line: legacyPayeeDraft[c.id] ?? c.payee_line,
+      template: c.template,
+      options: {
+        pay_accounts: accs,
+        send_qr: c.options?.send_qr !== false,
+      },
+    },
+    c.current_period,
+    c.members,
+    c.payments,
+  );
+}
+
+function startEditMember(colId: string, m: KutipanMemberItem) {
+  editingMemberKey.value = `${colId}:${m.id}`;
+  editMemberForm.name = m.name;
+  editMemberForm.phone = m.phone || "";
+}
+
+async function saveEditMember(colId: string, memberId: string) {
+  error.value = "";
+  if (!editMemberForm.name.trim()) {
+    error.value = "Nama ahli tidak boleh kosong.";
+    return;
+  }
+  try {
+    await api.updateKutipanMember(colId, memberId, {
+      name: editMemberForm.name.trim(),
+      ...(editMemberForm.phone.trim() ? { phone: editMemberForm.phone.trim() } : {}),
+    });
+    editingMemberKey.value = null;
+    notice.value = "Maklumat ahli dikemas kini.";
+    await load();
   } catch (e) {
     error.value = (e as Error).message;
   }
@@ -357,20 +490,61 @@ onMounted(load);
               Import dari group
             </button>
           </div>
-          <div class="space-y-1">
+          <div class="space-y-1.5">
             <div
               v-for="m in c.members"
               :key="m.id"
-              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-xs"
+              class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-xs"
             >
-              <div>
-                <span class="font-medium">{{ m.name }}</span>
-                <span class="ml-2 text-[var(--muted)]">{{ m.masked_phone || m.lid || "-" }}</span>
-                <span v-if="m.paid_until" class="ml-2 rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
-                  Valid till {{ m.paid_until }}
-                </span>
+              <div v-if="editingMemberKey === `${c.id}:${m.id}`" class="flex flex-col sm:flex-row gap-2">
+                <input
+                  v-model="editMemberForm.name"
+                  placeholder="Nama ahli"
+                  class="min-h-[40px] flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg"
+                />
+                <input
+                  v-model="editMemberForm.phone"
+                  placeholder="No. telefon (cth: 0123456789)"
+                  class="min-h-[40px] flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg"
+                />
+                <div class="flex gap-1.5">
+                  <button
+                    type="button"
+                    class="min-h-[40px] rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink"
+                    @click="saveEditMember(c.id, m.id)"
+                  >
+                    Simpan
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-[40px] rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-fg"
+                    @click="editingMemberKey = null"
+                  >
+                    Batal
+                  </button>
+                </div>
               </div>
-              <button class="text-red-500 hover:underline" @click="api.removeKutipanMember(c.id, m.id).then(load)">Buang</button>
+              <div v-else class="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  class="min-h-[40px] flex flex-wrap items-center gap-x-2 gap-y-0.5 text-left hover:opacity-80"
+                  title="Ketik untuk sunting nama atau nombor"
+                  @click="startEditMember(c.id, m)"
+                >
+                  <span class="font-medium text-fg underline decoration-dotted underline-offset-2">{{ m.name }}</span>
+                  <span class="text-muted">{{ m.masked_phone || (m.lid ? "ID WhatsApp dipautkan" : "-") }}</span>
+                  <span v-if="m.paid_until" class="rounded bg-accent-soft px-1.5 py-0.5 text-accent">
+                    Valid till {{ m.paid_until }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="min-h-[40px] px-2 text-danger hover:underline"
+                  @click="api.removeKutipanMember(c.id, m.id).then(load)"
+                >
+                  Buang
+                </button>
+              </div>
             </div>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -433,10 +607,161 @@ onMounted(load);
           </div>
         </div>
 
-        <!-- Status list preview -->
+        <!-- Status list preview (live from Akaun bayaran form) -->
         <div class="space-y-1">
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Pratonton senarai group</h3>
-          <pre class="whitespace-pre-wrap rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 text-xs">{{ c.preview_text }}</pre>
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Pratonton senarai group</h3>
+          <pre class="whitespace-pre-wrap break-words rounded-lg border border-line bg-surface-2 p-3 text-xs text-fg">{{ livePreviewText(c) }}</pre>
+        </div>
+
+        <!-- Akaun bayaran (Task 083, above Tetapan bot) -->
+        <div class="space-y-3 rounded-xl border border-line bg-surface-2 p-3 sm:p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-xs font-semibold uppercase tracking-wide text-fg">Akaun bayaran</h3>
+              <p class="text-[11px] text-muted">Sehingga 3 akaun bank / QR DuitNow. Nama pemegang &amp; 4 digit terakhir disemak automatik pada resit.</p>
+            </div>
+            <button
+              v-if="(payAccountsDraft[c.id]?.length ?? 0) < 3"
+              type="button"
+              class="min-h-[40px] rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:border-accent"
+              @click="addPayAccountRow(c.id)"
+            >
+              + Akaun
+            </button>
+          </div>
+
+          <!-- Account rows (up to 3) -->
+          <div v-if="payAccountsDraft[c.id]?.length" class="space-y-3">
+            <div
+              v-for="(acc, aIdx) in payAccountsDraft[c.id]"
+              :key="acc.id"
+              class="space-y-2.5 rounded-lg border border-line bg-surface p-3"
+            >
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label class="block text-[11px] text-muted">
+                  Label (cth: Maybank Siti)
+                  <input
+                    v-model="acc.label"
+                    maxlength="40"
+                    placeholder="Maybank Siti"
+                    class="mt-1 min-h-[40px] w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-fg"
+                  />
+                </label>
+                <label class="block text-[11px] text-muted">
+                  Bank
+                  <input
+                    v-model="acc.bank"
+                    maxlength="40"
+                    placeholder="Maybank / CIMB / DuitNow"
+                    class="mt-1 min-h-[40px] w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-fg"
+                  />
+                </label>
+                <label class="block text-[11px] text-muted">
+                  No. akaun
+                  <input
+                    v-model="acc.account_no"
+                    maxlength="40"
+                    placeholder="1234567890"
+                    class="mt-1 min-h-[40px] w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-fg"
+                  />
+                </label>
+                <label class="block text-[11px] text-muted">
+                  Nama pemegang akaun
+                  <input
+                    v-model="acc.holder"
+                    maxlength="80"
+                    placeholder="Siti Ahmad"
+                    class="mt-1 min-h-[40px] w-full rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-fg"
+                  />
+                </label>
+              </div>
+
+              <!-- QR thumbnail + upload/remove + Save/Remove account -->
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    v-if="acc.qr_upload_id"
+                    :href="api.uploadUrl(acc.qr_upload_id)"
+                    target="_blank"
+                    class="shrink-0"
+                  >
+                    <img
+                      :src="api.uploadUrl(acc.qr_upload_id)"
+                      :alt="`QR ${acc.label || 'bayaran'}`"
+                      class="h-14 w-14 rounded-lg border border-line object-cover bg-surface-2"
+                    />
+                  </a>
+                  <label class="inline-flex min-h-[40px] cursor-pointer items-center rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-xs font-medium text-fg hover:border-accent">
+                    <span>{{ uploadingQrKey === `${c.id}:${acc.id}` ? "Memuat naik..." : acc.qr_upload_id ? "Tukar QR" : "Muat naik QR" }}</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      class="sr-only"
+                      @change="onQrFileSelected(c, acc, $event)"
+                    />
+                  </label>
+                  <button
+                    v-if="acc.qr_upload_id"
+                    type="button"
+                    class="min-h-[40px] rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger"
+                    @click="removeQr(acc)"
+                  >
+                    Buang QR
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    class="min-h-[40px] rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink disabled:opacity-50"
+                    :disabled="savingAccountsId === c.id"
+                    @click="savePayAccounts(c)"
+                  >
+                    Simpan
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-[40px] rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger"
+                    @click="removePayAccount(c, aIdx)"
+                  >
+                    Buang
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Legacy payee_line shown ONLY when there are no accounts -->
+          <div v-else class="space-y-2">
+            <label class="block text-xs text-muted">
+              Teks bayaran (lama)
+              <input
+                v-model="legacyPayeeDraft[c.id]"
+                maxlength="300"
+                placeholder="Maybank 1234567890 (Siti Ahmad)"
+                class="mt-1 min-h-[42px] w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs text-fg"
+              />
+            </label>
+            <button
+              type="button"
+              class="min-h-[40px] rounded-lg bg-accent px-3.5 py-1.5 text-xs font-semibold text-accent-ink disabled:opacity-50"
+              :disabled="savingAccountsId === c.id"
+              @click="savePayAccounts(c)"
+            >
+              Simpan
+            </button>
+          </div>
+
+          <!-- Switch: Hantar gambar QR dalam group -->
+          <label class="flex min-h-[40px] items-center gap-2.5 text-xs text-fg cursor-pointer select-none">
+            <input
+              type="checkbox"
+              class="h-4 w-4"
+              :checked="c.options.send_qr !== false"
+              @change="toggleOption(c, 'send_qr', ($event.target as HTMLInputElement).checked)"
+            />
+            <span>Hantar gambar QR dalam group</span>
+          </label>
         </div>
 
         <!-- Tetapan bot checklist (Update 2026-12-05) -->

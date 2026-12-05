@@ -119,6 +119,7 @@ export class Hub {
   readonly #offlineSince = new Map<string, number>();
   readonly #lastExternalCall = new Map<string, { callId: string; tool: string }>();
   readonly #kutipanWaiters = new Map<string, (res: { ok: boolean; data?: unknown; error?: string }) => void>();
+  readonly #waRunnerStates = new Map<string, string>();
   #dispatching = false;
   /** Set by the server after construction. */
   integrations: Integrations | null = null;
@@ -869,19 +870,46 @@ Error: ${r.error}` : ""}` });
     }
   }
 
+  /** Record a runner's last reported WhatsApp worker state (e.g. `open`, `logged_out`). */
+  reportWaRunnerState(runnerId: string, state: string): void {
+    this.#waRunnerStates.set(runnerId, state);
+  }
+
+  /**
+   * N6: Pick the online runner that holds the WhatsApp session.
+   * Never falls back to a runner without `"whatsapp"` in `capabilities.programs`.
+   * With multiple `"whatsapp"` runners, prefers one whose last reported state is `"open"` (or `wa.status.runner_id`).
+   */
+  pickKutipanRunner(): RunnerConn | null {
+    const online = [...this.conns.values()];
+    if (!online.length) return null;
+    const rows = this.db.select({ id: runners.id, capabilities: runners.capabilities }).from(runners).all();
+    const capMap = new Map(rows.map((r) => [r.id, r.capabilities as RunnerCapabilities | null]));
+    const waRunners = online.filter((c) => capMap.get(c.runnerId)?.programs?.includes("whatsapp"));
+    if (!waRunners.length) return null;
+    if (waRunners.length === 1) return waRunners[0]!;
+
+    const openRunner = waRunners.find((c) => this.#waRunnerStates.get(c.runnerId) === "open");
+    if (openRunner) return openRunner;
+    const statusRunnerId = this.whatsapp?.status().runner_id ?? null;
+    const linkedRunner = statusRunnerId ? waRunners.find((c) => c.runnerId === statusRunnerId) : null;
+    return linkedRunner ?? waRunners[0]!;
+  }
+
+  /** True only for the runner that holds the WhatsApp session (`pickKutipanRunner`). */
+  isKutipanRunner(runnerId: string): boolean {
+    const chosen = this.pickKutipanRunner();
+    return chosen !== null && chosen.runnerId === runnerId;
+  }
+
   /** Send a WhatsApp Kutipan transport command to an online runner with the `whatsapp` program. */
   async sendKutipanCmd(
     cmd: "set_allowlist" | "groups" | "send_text" | "edit_text" | "react" | "pin" | "keep_alive",
     args: Record<string, unknown> = {},
     timeoutMs = 25_000,
   ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
-    const online = [...this.conns.values()];
-    if (!online.length) return { ok: false, error: "no runner online" };
-    const rows = this.db.select({ id: runners.id, capabilities: runners.capabilities }).from(runners).all();
-    const capMap = new Map(rows.map((r) => [r.id, r.capabilities as RunnerCapabilities | null]));
-    const conn =
-      online.find((c) => capMap.get(c.runnerId)?.programs?.includes("whatsapp")) ??
-      online[0]!;
+    const conn = this.pickKutipanRunner();
+    if (!conn) return { ok: false, error: "no runner with WhatsApp" };
 
     const reqId = newId("kcmd");
     return new Promise((resolve) => {
@@ -1067,6 +1095,7 @@ Error: ${r.error}` : ""}` });
         return {
           ...base,
           script_round: scriptRound,
+          explainer_job_id: job?.id ?? null,
           ...(account ? { tiktok_account: account, social_account: account } : {}),
         };
       }

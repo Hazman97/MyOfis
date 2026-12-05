@@ -30,7 +30,7 @@ export function whatsappAvailable(): boolean {
 }
 
 type Answer = { id: number; ok: boolean; error?: string; [k: string]: unknown };
-type StateEvent = { event: "state"; state: string; me?: string | null; qr?: string };
+type StateEvent = { event: "state"; state: string; me?: string | null; qr?: string; deliberate?: boolean };
 export interface WaMessageEvent {
   event: "message";
   chat_jid: string;
@@ -281,13 +281,14 @@ function idleLater() {
 
 /** Persistent per-number/per-target rate limiter (survives worker/runner restarts). */
 export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20) {
-  const load = (): { global: number[]; byTarget: Record<string, number[]> } => {
+  const load = (): { global: number[]; selfSend: number[]; byTarget: Record<string, number[]> } => {
     try {
       if (existsSync(filePath)) {
         const raw = JSON.parse(readFileSync(filePath, "utf8"));
         if (raw && typeof raw === "object") {
           return {
             global: Array.isArray(raw.global) ? raw.global.filter((n: unknown) => typeof n === "number") : [],
+            selfSend: Array.isArray(raw.selfSend) ? raw.selfSend.filter((n: unknown) => typeof n === "number") : [],
             byTarget: raw.byTarget && typeof raw.byTarget === "object" ? raw.byTarget : {},
           };
         }
@@ -295,12 +296,13 @@ export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20)
     } catch {
       /* ignore */
     }
-    return { global: [], byTarget: {} };
+    return { global: [], selfSend: [], byTarget: {} };
   };
 
-  const prune = (st: { global: number[]; byTarget: Record<string, number[]> }, nowMs: number) => {
+  const prune = (st: { global: number[]; selfSend: number[]; byTarget: Record<string, number[]> }, nowMs: number) => {
     const cutoff = nowMs - 3_600_000;
     st.global = st.global.filter((t) => t > cutoff);
+    st.selfSend = st.selfSend.filter((t) => t > cutoff);
     for (const k of Object.keys(st.byTarget)) {
       const kept = (st.byTarget[k] ?? []).filter((t) => t > cutoff);
       if (kept.length) st.byTarget[k] = kept;
@@ -309,9 +311,23 @@ export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20)
   };
 
   return {
-    checkAndRecord(target: string, nowMs = Date.now()): { ok: boolean; error?: string } {
+    checkAndRecord(
+      target: string,
+      nowMs = Date.now(),
+      kind: "kutipan" | "self_send" | "react" = "kutipan",
+    ): { ok: boolean; error?: string } {
+      if (kind === "react") return { ok: true };
       const st = load();
       prune(st, nowMs);
+      if (kind === "self_send") {
+        if (st.selfSend.length >= maxPerHour) {
+          return { ok: false, error: `self-send rate limit reached (${maxPerHour}/hour)` };
+        }
+        st.selfSend.push(nowMs);
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, JSON.stringify(st), "utf8");
+        return { ok: true };
+      }
       if (st.global.length >= maxPerHour) {
         return { ok: false, error: `rate limit reached (${maxPerHour}/hour)` };
       }

@@ -522,6 +522,60 @@ export function formatScriptDraftBody(script: ExplainerScript, caption: string):
   return lines.join("\n");
 }
 
+export const KNOWN_MY_NEWS_AND_OFFICIAL_SOURCES = [
+  "met.gov.my",
+  "publicinfobanjir.water.gov.my",
+  "nadma.gov.my",
+  "bernama.com",
+  "thestar.com.my",
+  "malaymail.com",
+  "bharian.com.my",
+  "astroawani.com",
+] as const;
+
+export interface ExplainerBriefOptions {
+  topic?: string;
+  trending?: boolean;
+  length_s?: 30 | 60 | 90;
+  style?: "2d";
+  voice?: string;
+  notes?: string;
+}
+
+/**
+ * Pure brief builder for `POST /api/explainer/start` (Task 081 Part A.1).
+ * Encodes all fact-checking, sourcing, Malaysian fallback domains, and script rules.
+ */
+export function explainerBrief(opts: ExplainerBriefOptions): string {
+  const lengthS = opts.length_s ?? 60;
+  const topicLine = opts.trending
+    ? "MOD TRENDING: Cari 1 topik hangat dari 7 hari lepas di Malaysia yang disahkan oleh sekurang-kurangnya 2 sumber berita berbeza."
+    : `TOPIK: ${(opts.topic ?? "").trim()}`;
+
+  const lines = [
+    `Buat 1 skrip video infografik (${lengthS} saat, gaya ${opts.style ?? "2d"}, Bahasa Melayu santai).`,
+    topicLine,
+    ...(opts.voice ? [`SUARA TTS: ${opts.voice}`] : []),
+    ...(opts.notes ? [`NOTA TAMBAHAN: ${opts.notes.trim()}`] : []),
+    "",
+    "PERATURAN FAKTA & SUMBER (WAJIB):",
+    "- Guna sekurang-kurangnya 3 sumber daripada 2 jenis berbeza (rasmi/kerajaan + berita dipercayai).",
+    "- Setiap angka dalam skrip dan kapsyen MESTI datang daripada halaman yang dibaca dalam larian ini.",
+    "- Jika angka rasmi berbeza dengan laporan berita, angka rasmi menang dan sebut 'menurut …'.",
+    "- Jangan reka angka atau anggaran sendiri.",
+    `- Jika web_search gagal atau disekat, guna web_fetch terus pada sumber Malaysia yang diketahui: ${KNOWN_MY_NEWS_AND_OFFICIAL_SOURCES.join(", ")}.`,
+    "",
+    "STRUKTUR SKRIP & KAPSYEN:",
+    "- Bahasa Melayu santai (senang faham untuk penonton Malaysia).",
+    "- Hook kuat dalam 3 saat pertama.",
+    "- 4–5 babak (scenes) yang padat dengan fakta dan nombor yang disahkan.",
+    "- Tutup dengan ajakan follow dan akhiri kapsyen dengan 'Sumber:' diikuti senarai sumber.",
+    "- Simpan skrip menggunakan save_script_draft. Jika semakan fakta menolak, baiki dan simpan semula sehingga lulus.",
+    "- Senaraikan semua sumber yang digunakan di akhir jawapan.",
+  ];
+  return lines.join("\n");
+}
+
 // ---------------------------------------------------------------- Pure 1080×1920 Layout & Safe Areas
 
 

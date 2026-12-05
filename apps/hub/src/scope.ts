@@ -151,13 +151,17 @@ export function restrictedWorkspace(db: Db, ws: string): boolean {
 export function roomBudgetLeft(db: Db, ws: string): number | null {
   const room = roomOf(db, ws);
   if (!room || room.kind !== "room") return null;
-  const since = new Date(`${dayKey(new Date().toISOString())}T00:00:00+08:00`).toISOString();
-  const used =
+  const today = dayKey(new Date().toISOString());
+  const since = new Date(`${today}T00:00:00+08:00`).toISOString();
+  const runUsed =
     db
       .select({ n: sql<number>`coalesce(sum(${runs.tokens_in} + ${runs.tokens_out}), 0)` })
       .from(runs)
       .innerJoin(jobs, eq(jobs.id, runs.job_id))
       .where(and(eq(jobs.workspace_id, ws), sql`${runs.started_at} >= ${since}`))
       .get()?.n ?? 0;
-  return Math.max(0, room.daily_token_budget - used);
+  const kutipanUsed = Number(
+    db.select({ v: settings.value }).from(settings).where(eq(settings.key, `kutipan.tokens.${ws}.${today}`)).get()?.v ?? 0,
+  );
+  return Math.max(0, room.daily_token_budget - (runUsed + (Number.isFinite(kutipanUsed) ? kutipanUsed : 0)));
 }

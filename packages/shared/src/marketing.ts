@@ -312,6 +312,8 @@ export const WebPost = z.object({
   owner_override: z.string().max(500).nullable().optional(),
   /** Direct `explainer_video` job id created when a `video_script` draft is approved (Task 074). */
   render_job_id: z.string().max(64).nullable().optional(),
+  /** Source `explainer_daily` job id that produced this `video_script` draft (Task 081). */
+  explainer_job_id: z.string().max(64).nullable().optional(),
   /** Approve-time posting intent: "queue" puts the draft in the account's next queue slot instead of posting now (Task 073/074). */
   bulk_when: z.enum(["queue", "daily", "draft"]).optional(),
   /** True when the video script was pasted without fact-sheet verification. */

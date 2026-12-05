@@ -302,3 +302,40 @@ Ran 675 tests across 122 files. [471.58s]
 | typecheck | 0 | 35 s | ok |
 | test | 0 | 472 s | 674 pass / 1 skip / 0 fail (Ran 675 tests across 122 files) |
 | build | 0 | 4 s | ok |
+
+
+## Fixes after re-review (2026-12-05)
+
+### High
+1. **N1 — Monthly summary on the 1st (`apps/hub/src/kutipan.ts`):** `runMonthlySummaries(now)` now scans all unsummarized periods for each enabled collection whose `due_date < klToday`, so running at `00:05 KL` on the 1st summarizes the previous month's period instead of skipping the new month.
+2. **N2 — Room-scoped receipt reader, `"auto"` resolution & token budget (`apps/hub/src/kutipanAi.ts`, `apps/hub/src/scope.ts`):**
+   - `resolveWorkspaceLlm` filters providers strictly by `aiWorkspace(hub.db, workspaceId)` and never falls back to another room's provider.
+   - Resolves `"auto"` via `modelCandidates(...)` so a concrete model name is always sent.
+   - Records `usage` tokens to `kutipan.tokens.<ws>.<day>` in `settings`, included in `roomBudgetLeft(db, ws)`, and blocks calls when the room's daily budget is exhausted.
+3. **Forged runner incoming / state (`apps/hub/src/http.ts`, `apps/hub/src/core.ts`):** Added `Hub.isKutipanRunner(runnerId)` and enforced 403 on both `POST /api/runner/kutipan/incoming` and `POST /api/runner/kutipan/state` for any runner that does not hold the active WhatsApp session.
+
+### Medium
+4. **N5 — Separate 071 `send` budget & reacts (`packages/tools/whatsapp/worker.mjs`, `packages/tools/src/whatsapp.ts`):** 071 `send` uses its own `selfSend` bucket and `react` does not consume `global` or `selfSend` budget, so 20 reacts never block a 071 send.
+5. **N6 — `sendKutipanCmd` runner selection (`apps/hub/src/core.ts`):** `pickKutipanRunner()` never falls back to a runner without `"whatsapp"` (returns `{ ok: false, error: "no runner with WhatsApp" }`), and prefers the runner whose last reported state is `"open"`.
+6. **M9 — Purge path check (`apps/hub/src/kutipan.ts`):** `#deleteUploadAndFile` resolves `uploadsRoot = resolve(filesDir, "uploads")` and skips + logs any upload path outside it before calling `unlinkSync`.
+
+### Low
+7. **N7 (`apps/hub/src/kutipan.ts`):** Reuses an existing inactive placeholder member for the same sender (matching normalized `phone` or `lid`) instead of creating duplicates; approving a placeholder activates it and calls `syncAllowlist()`.
+8. **N8 (`apps/hub/src/kutipan.ts`):** Persists `#dirtyCollections` to `settings` (`kutipan.dirty_collections`) and restores them in `KutipanService`'s constructor so restarts inside the batch window still retain dirty flags.
+9. **N9 (`apps/hub/src/kutipan.ts`):** `handleIncoming` checks `kutipan_processed_messages` up front and inserts the `message_id` only after handling succeeds, so a thrown error / unsupported file does not block a retry.
+10. **N10 (`apps/hub/src/kutipan.ts`):** `exportCsv` prefixes `'` on any cell starting with `=`, `+`, `-`, or `@`.
+11. **N11 (`apps/runner/src/client.ts`, `apps/hub/src/http.ts`):** Runner forward timeout bumped to `95_000 ms` (≥ 90 s) and `POST /api/runner/kutipan/incoming` returns `202` immediately while processing in the background.
+12. **N12 (`packages/tools/whatsapp/worker.mjs`, `apps/runner/src/client.ts`, `apps/hub/src/http.ts`):** Deliberate `logout` deletes auth files while preserving `rate-limit.json`, emits `{ state: "logged_out", deliberate: true }`, and sends no Telegram "logged out" alert.
+
+### Tests added
+- `apps/hub/test/kutipan-rereview.test.ts` (4 tests covering N1, N2, forged runner 403, N5, N6, M9 path guard, N7, N8, N9, N10, N11 202, N12 deliberate unlink).
+- All Claude's prior guards (`wa-worker-guard.test.ts`, `OWNER_WORKSPACE`, `onWaWorkerStart`, `0019_kutipan_processed.sql`) preserved untouched.
+
+## Verify (auto, 2026-12-05 09:21 KL, git d6916b3 + 14 changed files)
+| check | exit | time | result |
+| --- | --- | --- | --- |
+| typecheck | 0 | 46 s | ok |
+| test | 0 | 504 s | 683 pass / 1 skip / 0 fail (Ran 684 tests across 125 files) |
+| build | 0 | 4 s | ok |
+
+- Grep check on full `bun test` output: **`[wa-worker]` matches: 0** (real WhatsApp worker never started).

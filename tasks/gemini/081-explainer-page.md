@@ -16,6 +16,61 @@ Read first: `CLAUDE.md`, `docs/FRONTEND.md`, `docs/decisions/video.md` (074 two-
 - Job type `explainer_daily` already carries `input.text`, `feedback`, `previous_script`, `script_round`,
   `tiktok_account`.
 
+## Update 2026-12-05 (owner decision): research outside, pasted in. This is the MAIN way
+The owner does the research in a generative AI with web search (Gemini / ChatGPT / Perplexity), then pastes the
+answer in. Our agent only writes the script from checked facts. "Type a topic" (the agent researches itself) stays as
+the second option.
+
+**Already built by Claude. Use it, do not rewrite it:** `packages/shared/src/researchPrompt.ts`
+(`researchPrompt`, `parseResearchPaste`, `ResearchImport`, `RESEARCH_LENGTHS`, `RESEARCH_KINDS`) and its tests.
+
+Add to Part A:
+- A0. `POST /api/explainer/import` `{ text: string (≤200 KB), length_s, voice?, project_id?, tiktok_account? }`:
+  1. `parseResearchPaste(text)`. On a parse error, return 400 with its Malay message.
+  2. **Source check.** For each fact:
+     - fetch `source_url` on the hub with `freshFetch` (timeout 15 s, ≤ 2 MB, http/https only; refuse private/LAN
+       addresses, the same SSRF rules as `web_fetch`);
+     - strip the HTML to text. **Do not throw away `<script>` contents or `<meta>` descriptions before matching**:
+       Berita Harian serves the article body only inside a JSON blob in a script (HTML-escaped, `\/`, `©`),
+       and `og:description` holds the lead paragraph. Match against (a) the visible text, (b) meta
+       description/og:description, and (c) the raw HTML after decoding entities and JSON escapes. Proven by Claude on
+       2026-12-05: 2 of 7 real BH facts failed with visible-text-only matching and passed with (b)/(c). Add a test
+       with a BH-style page whose quote lives only in a script JSON string;
+     - mark `verified: true` only when the page contains the `quote` (whitespace/case-insensitive) **and** the digits
+       of `value`;
+     - otherwise `verified: false` with a reason (`page not reachable` / `quote not found` / `number not found`).
+     Run at most 4 fetches at a time. Cache by URL inside one import.
+  3. Create the `explainer_daily` job. `input.text` = a pure `explainerFromResearch(import, opts)` brief (in
+     `packages/shared/src/researchPrompt.ts`, tested). It tells the agent to:
+     - write the script ONLY from the verified facts (listed with their source_url);
+     - not use `web_search` / `web_fetch`;
+     - put every used fact in `fact_sheet` with `verified: true`;
+     - use `hook_ideas` / `causes` / `tips_for_public` as material;
+     - save with `save_script_draft`.
+     `input.research` = the import with the check results.
+     If fewer than 2 facts are verified, do not start the job: return 422 with the list of failed facts and reasons,
+     so the owner can fix the research.
+  4. Return `{ job_id, verified: n, failed: [{ index, claim, reason }] }`.
+- Tests:
+  - a fake HTTP server serves pages with and without the quote/number → the verified flags are right;
+  - a private address is refused;
+  - fewer than 2 verified → 422 and no job;
+  - the brief contains only the verified facts.
+
+Add to Part B (top of the page, before the form):
+- **Card "1. Prompt research":**
+  - a topic box, kind chips `RESEARCH_KINDS` (Isu / Teknologi / Umum, default Isu) and length chips
+    (`RESEARCH_LENGTHS`, default 60);
+  - a read-only preview of `researchPrompt({ topic, seconds, kind })`;
+  - a big **Salin prompt** button (clipboard, with "Disalin ✓" feedback);
+  - one line: "Tampal dalam Gemini / ChatGPT / Perplexity (yang ada carian web), kemudian salin jawapan JSON dia".
+- **Card "2. Tampal hasil research":**
+  - a large textarea;
+  - **Semak & Buat**: call `/import` and show the result per fact (✅ verified / ❓ with the reason, plus the link);
+  - on 422, keep the text so the owner can fix it and retry.
+- The existing topic/trending form becomes **"Atau: biar Cikgu cari sendiri"**, collapsed by default.
+- Phone 390 px: the cards stack, the textarea is full width, and Salin sits within thumb reach.
+
 ## Part A: hub (logic + tests)
 1. `POST /api/explainer/start` (signed-in; room = caller's workspace) with zod body:
    `{ topic?: string (≤200), trending?: boolean, length_s: 30|60|90 (default 60), style: "2d" (3D comes with 080),

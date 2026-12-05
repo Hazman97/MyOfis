@@ -11,7 +11,7 @@
 //   stdout <- { id, ok, ... } answers, { event: "state", ... }, and { event: "message", ... } (allow-listed only)
 // Logs go to stderr (never message text, never full phone numbers).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import makeWASocket, {
@@ -173,6 +173,7 @@ function loadRateState() {
       if (parsed && typeof parsed === "object") {
         return {
           global: Array.isArray(parsed.global) ? parsed.global.filter((n) => typeof n === "number") : [],
+          selfSend: Array.isArray(parsed.selfSend) ? parsed.selfSend.filter((n) => typeof n === "number") : [],
           byTarget: parsed.byTarget && typeof parsed.byTarget === "object" ? parsed.byTarget : {},
         };
       }
@@ -180,7 +181,7 @@ function loadRateState() {
   } catch {
     /* ignore corrupt file */
   }
-  return { global: [], byTarget: {} };
+  return { global: [], selfSend: [], byTarget: {} };
 }
 
 let rateState = loadRateState();
@@ -191,6 +192,18 @@ function saveRateState() {
     writeFileSync(RATE_LIMIT_FILE, JSON.stringify(rateState), "utf8");
   } catch {
     /* best effort */
+  }
+}
+
+function clearAuthKeepRateLimit() {
+  if (!existsSync(AUTH_DIR)) return;
+  for (const name of readdirSync(AUTH_DIR)) {
+    if (name === "rate-limit.json") continue;
+    try {
+      rmSync(join(AUTH_DIR, name), { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -207,6 +220,7 @@ function normJid(j) {
 function pruneRate(now) {
   const cutoff = now - 3_600_000;
   rateState.global = rateState.global.filter((t) => t > cutoff);
+  rateState.selfSend = (rateState.selfSend || []).filter((t) => t > cutoff);
   for (const k of Object.keys(rateState.byTarget)) {
     const kept = (rateState.byTarget[k] || []).filter((t) => t > cutoff);
     if (kept.length) rateState.byTarget[k] = kept;
@@ -214,9 +228,19 @@ function pruneRate(now) {
   }
 }
 
-function checkRateLimit(target) {
+// N5: 071 `send` uses its own `selfSend` budget; `react` does not consume `global` or `selfSend` budget.
+function checkRateLimit(target, kind = "kutipan") {
   const now = Date.now();
   pruneRate(now);
+  if (kind === "self_send") {
+    if (rateState.selfSend.length >= RATE_LIMIT_PER_HOUR) {
+      return { ok: false, error: `self-send rate limit reached (${RATE_LIMIT_PER_HOUR}/hour)` };
+    }
+    return { ok: true };
+  }
+  if (kind === "react") {
+    return { ok: true };
+  }
   if (rateState.global.length >= RATE_LIMIT_PER_HOUR) {
     return { ok: false, error: `rate limit reached (${RATE_LIMIT_PER_HOUR}/hour)` };
   }
@@ -228,8 +252,16 @@ function checkRateLimit(target) {
   return { ok: true };
 }
 
-function recordRateHit(target, now = Date.now()) {
+function recordRateHit(target, kind = "kutipan", now = Date.now()) {
   pruneRate(now);
+  if (kind === "self_send") {
+    rateState.selfSend.push(now);
+    saveRateState();
+    return;
+  }
+  if (kind === "react") {
+    return;
+  }
   rateState.global.push(now);
   const key = normJid(target) || "global";
   if (!rateState.byTarget[key]) rateState.byTarget[key] = [];
@@ -242,7 +274,31 @@ async function waitSendGap(target) {
   const wait = Math.max(0, lastSendAt + MIN_GAP_MS + jitter - Date.now());
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastSendAt = Date.now();
-  recordRateHit(target, lastSendAt);
+  recordRateHit(target, "kutipan", lastSendAt);
+}
+
+/** The phone JID (6012…@s.whatsapp.net) for a LID, or "" when WhatsApp has not shared it. */
+async function phoneForLid(lid, groupJid) {
+  try {
+    const pn = normJid(await sock?.signalRepository?.lidMapping?.getPNForLID?.(lid));
+    if (USER_JID.test(pn)) return pn;
+  } catch (e) {
+    log(`lid mapping lookup failed: ${e?.message ?? e}`);
+  }
+  if (!groupJid || !sock) return "";
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    for (const p of meta?.participants || []) {
+      const id = normJid(p.id);
+      const pLid = normJid(p.lid) || (LID_JID.test(id) ? id : "");
+      if (pLid !== lid) continue;
+      const pn = normJid(p.phoneNumber) || (USER_JID.test(id) ? id : "");
+      return USER_JID.test(pn) ? pn : "";
+    }
+  } catch (e) {
+    log(`group metadata lookup failed: ${e?.message ?? e}`);
+  }
+  return "";
 }
 
 async function handleIncoming(m) {
@@ -260,17 +316,20 @@ async function handleIncoming(m) {
   } else {
     senderJid = remote;
     senderAlt = normJid(m.key.remoteJidAlt);
+    // A member added by phone writes from a LID chat: look up the phone before the allow-list check
+    if (!senderAlt && LID_JID.test(senderJid) && !allowedDms.has(senderJid)) senderAlt = await phoneForLid(senderJid, null);
     if (!allowedDms.has(senderJid) && (!senderAlt || !allowedDms.has(senderAlt))) {
       return; // Drop DMs from anyone not registered as admin/member
     }
   }
 
-  const senderPhone = USER_JID.test(senderJid)
-    ? senderJid.slice(0, -"@s.whatsapp.net".length)
-    : USER_JID.test(senderAlt)
-      ? senderAlt.slice(0, -"@s.whatsapp.net".length)
-      : null;
   const senderLid = LID_JID.test(senderJid) ? senderJid : LID_JID.test(senderAlt) ? senderAlt : null;
+  let senderPn = USER_JID.test(senderJid) ? senderJid : USER_JID.test(senderAlt) ? senderAlt : "";
+  // Groups in LID mode often send only the sender's LID (no participantAlt). Without the phone number the
+  // hub cannot match a member the owner added by phone (2026-12-05: the owner's own receipt came in as
+  // "…@lid (nama WA: Hazman)"). Ask Baileys' LID→phone store, then the group's participant list.
+  if (!senderPn && senderLid) senderPn = await phoneForLid(senderLid, isGroup ? remote : null);
+  const senderPhone = senderPn ? senderPn.slice(0, -"@s.whatsapp.net".length) : null;
 
   const content = m.message || {};
   const text =
@@ -357,8 +416,8 @@ async function connect() {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
         me = null;
-        rmSync(AUTH_DIR, { recursive: true, force: true });
-        setState("logged_out");
+        clearAuthKeepRateLimit();
+        setState("logged_out", { deliberate: false });
         return;
       }
       if (stopping) return setState("closed");
@@ -416,9 +475,9 @@ async function handle(req) {
       const to = normJid(req.to);
       if (!USER_JID.test(to)) return { ok: false, error: "refused: only one-to-one user chats" };
       if (state !== "open") return { ok: false, error: `not connected (${state})` };
-      const rl = checkRateLimit(to);
+      const rl = checkRateLimit(to, "self_send");
       if (!rl.ok) return rl;
-      recordRateHit(to);
+      recordRateHit(to, "self_send");
       const content =
         req.kind === "video"
           ? { video: { url: req.path }, caption: req.caption ?? "", mimetype: req.mimetype || "video/mp4" }
@@ -492,9 +551,9 @@ async function handle(req) {
       const to = normJid(req.to);
       if (!GROUP_JID.test(to) || !allowedGroups.has(to)) return { ok: false, error: "refused: group not in allow-list" };
       if (state !== "open" || !sock) return { ok: false, error: `not connected (${state})` };
-      const rl = checkRateLimit(to);
+      const rl = checkRateLimit(to, "react");
       if (!rl.ok) return rl;
-      recordRateHit(to);
+      recordRateHit(to, "react");
       await sock.sendMessage(to, { react: { text: String(req.emoji ?? ""), key: req.key } });
       return { ok: true };
     }
@@ -524,8 +583,8 @@ async function handle(req) {
       sock?.end(undefined);
       sock = null;
       me = null;
-      rmSync(AUTH_DIR, { recursive: true, force: true });
-      setState("logged_out");
+      clearAuthKeepRateLimit();
+      setState("logged_out", { deliberate: true });
       stopping = false;
       return { ok: true };
     case "stop":

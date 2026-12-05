@@ -1,8 +1,9 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { extractText } from "unpdf";
-import { AdminCommand, ReceiptExtraction, freshFetch } from "@agent-office/shared";
+import { AdminCommand, ReceiptExtraction, dayKey, freshFetch, modelCandidates } from "@agent-office/shared";
 import type { Hub } from "./core.ts";
-import { agents, providers } from "./db/schema.ts";
+import { agents, providers, settings } from "./db/schema.ts";
+import { aiWorkspace, roomBudgetLeft } from "./scope.ts";
 import type { AdminCommandParser, KutipanGroupInfo, KutipanTransport, ReceiptReader } from "./kutipan.ts";
 
 /** Runner-backed KutipanTransport: forwards WhatsApp commands over the runner WebSocket. */
@@ -67,7 +68,14 @@ interface ResolvedLlm {
 }
 
 function resolveWorkspaceLlm(hub: Hub, workspaceId: string): ResolvedLlm | null {
-  const provRows = hub.db.select().from(providers).all().filter((p) => p.enabled && p.kind !== "mock" && p.api_key_enc);
+  // N2: Only pick providers from `aiWorkspace(db, workspaceId)` — never fall back to another room's provider.
+  const provWs = aiWorkspace(hub.db, workspaceId);
+  const provRows = hub.db
+    .select()
+    .from(providers)
+    .where(and(eq(providers.workspace_id, provWs), eq(providers.enabled, true)))
+    .all()
+    .filter((p) => p.kind !== "mock" && p.api_key_enc);
   if (!provRows.length) return null;
 
   const agentRows = hub.db.select().from(agents).where(eq(agents.workspace_id, workspaceId)).all();
@@ -76,18 +84,36 @@ function resolveWorkspaceLlm(hub: Hub, workspaceId: string): ResolvedLlm | null 
   const apiKey = prov.api_key_enc ? hub.secrets.decrypt(prov.api_key_enc) : "";
   if (!apiKey) return null;
 
-  const model = preferredAgent?.model || prov.models[0] || (prov.kind === "anthropic" ? "claude-3-5-sonnet-latest" : "gpt-4o-mini");
+  const fallbackModel = prov.kind === "anthropic" ? "claude-3-5-sonnet-latest" : "gpt-4o-mini";
+  const rawModel = preferredAgent?.model || prov.models[0] || "auto";
+  const candidates = modelCandidates(rawModel, prov.models);
+  const model = candidates[0] || prov.models[0] || fallbackModel;
   const baseUrl =
     (prov.base_url || "").replace(/\/$/, "") ||
     (prov.kind === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com/v1");
   return { kind: prov.kind, baseUrl, apiKey, model };
 }
 
+function recordKutipanTokens(hub: Hub, workspaceId: string, tokens: number): void {
+  if (!Number.isFinite(tokens) || tokens <= 0) return;
+  const key = `kutipan.tokens.${workspaceId}.${dayKey(new Date().toISOString())}`;
+  const prev = Number(hub.db.select({ v: settings.value }).from(settings).where(eq(settings.key, key)).get()?.v ?? 0);
+  const next = (Number.isFinite(prev) ? prev : 0) + Math.round(tokens);
+  hub.db.insert(settings).values({ key, value: next }).onConflictDoUpdate({ target: settings.key, set: { value: next } }).run();
+}
+
 async function callProviderJson(
+  hub: Hub,
+  workspaceId: string,
   llm: ResolvedLlm,
   systemPrompt: string,
   userContent: string | { text: string; imageBase64: string; mimeType: string },
 ): Promise<string> {
+  const left = roomBudgetLeft(hub.db, workspaceId);
+  if (left !== null && left <= 0) {
+    throw new Error("room daily token budget exceeded");
+  }
+
   if (llm.kind === "anthropic") {
     const content =
       typeof userContent === "string"
@@ -112,7 +138,12 @@ async function callProviderJson(
       timeoutMs: 30_000,
     });
     if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`);
-    const body = (await res.json()) as { content?: { type?: string; text?: string }[] };
+    const body = (await res.json()) as {
+      content?: { type?: string; text?: string }[];
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    const used = (body.usage?.input_tokens ?? 0) + (body.usage?.output_tokens ?? 0);
+    recordKutipanTokens(hub, workspaceId, used);
     return body.content?.find((c) => c.type === "text")?.text ?? "";
   }
 
@@ -149,7 +180,12 @@ async function callProviderJson(
     timeoutMs: 30_000,
   });
   if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
-  const body = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+  const body = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  };
+  const used = body.usage?.total_tokens ?? (body.usage?.prompt_tokens ?? 0) + (body.usage?.completion_tokens ?? 0);
+  recordKutipanTokens(hub, workspaceId, used);
   return body.choices?.[0]?.message?.content ?? "";
 }
 
@@ -202,6 +238,8 @@ export function createReceiptReader(hub: Hub): ReceiptReader {
 
       if (pdfText.length >= 20) {
         const raw = await callProviderJson(
+          hub,
+          workspace_id,
           llm,
           RECEIPT_SYSTEM_PROMPT,
           `Extract receipt fields from this PDF text:\n\n${pdfText.slice(0, 6000)}`,
@@ -213,7 +251,7 @@ export function createReceiptReader(hub: Hub): ReceiptReader {
       const mod = (await import("unpdf")) as { renderPageAsImage?: (data: Uint8Array, page: number, opts?: Record<string, unknown>) => Promise<ArrayBuffer> };
       if (typeof mod.renderPageAsImage === "function") {
         const imgBuf = await mod.renderPageAsImage(new Uint8Array(bytes), 1, { scale: 1.5 });
-        const raw = await callProviderJson(llm, RECEIPT_SYSTEM_PROMPT, {
+        const raw = await callProviderJson(hub, workspace_id, llm, RECEIPT_SYSTEM_PROMPT, {
           text: "Extract payment receipt fields from this scanned PDF page.",
           imageBase64: Buffer.from(imgBuf).toString("base64"),
           mimeType: "image/png",
@@ -224,7 +262,7 @@ export function createReceiptReader(hub: Hub): ReceiptReader {
     }
 
     const mime = content_type.startsWith("image/") ? content_type : "image/jpeg";
-    const raw = await callProviderJson(llm, RECEIPT_SYSTEM_PROMPT, {
+    const raw = await callProviderJson(hub, workspace_id, llm, RECEIPT_SYSTEM_PROMPT, {
       text: "Extract payment receipt fields from this image.",
       imageBase64: Buffer.from(bytes).toString("base64"),
       mimeType: mime,
@@ -262,7 +300,7 @@ export function createAdminCommandParser(hub: Hub): AdminCommandParser {
         `Members: ${members.join(", ") || "(none)"}`,
         `Admin message: ${text}`,
       ].join("\n");
-      const raw = await callProviderJson(llm, ADMIN_CMD_SYSTEM_PROMPT, prompt);
+      const raw = await callProviderJson(hub, workspace_id, llm, ADMIN_CMD_SYSTEM_PROMPT, prompt);
       const parsed = AdminCommand.safeParse(extractJsonObject(raw));
       if (parsed.success) return parsed.data;
     } catch {

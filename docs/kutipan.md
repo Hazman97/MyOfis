@@ -25,7 +25,15 @@ Kutipan membantu anda mengutip bayaran langganan kongsi setiap bulan (contohnya 
    - **Baris bayaran:** bank + nombor akaun + nama penerima (disimpan dalam DB anda sahaja).
    - **Nama / no. akaun penerima sah:** kata kunci yang mesti ada pada resit (cth. `Siti, 7890, DuitNow`).
    - **Nombor telefon admin:** nombor anda / isteri yang dibenarkan mengurus kutipan melalui DM.
-4. Tekan **Urus → Import dari group** untuk memilih peserta group yang membayar dan berikan nama pendek (cth. `Ali`, `Siti`, `Mira`) — buku alamat telefon anda tidak pernah dibaca.
+4. Tekan **Urus → Import dari group** untuk memilih peserta group yang membayar dan berikan nama pendek (cth. `Ali`, `Siti`, `Mira`) — buku alamat telefon anda tidak pernah dibaca. Untuk membetulkan kesilapan ejaan nama atau nombor telefon ahli, ketik nama ahli tersebut untuk sunting terus tanpa membuangnya.
+
+### Menetapkan akaun bayaran & gambar QR
+1. Buka kad kutipan (**Urus**) dan pergi ke bahagian **Akaun bayaran** (di atas **Tetapan bot**).
+2. Tekan **+ Akaun** (sehingga **3 akaun**, cth. akaun anda dan akaun pasangan) dan isi:
+   - **Label** (cth. `Maybank Siti`), **Bank** (`Maybank`), **No. akaun** (`1234567890`), dan **Nama pemegang akaun** (`Siti Ahmad`).
+   - Tekan **Muat naik QR** untuk memuat naik gambar QR DuitNow / bank (PNG, JPG atau WebP, ≤ 2 MB). Gambar QR tidak pernah dipadam oleh pembersihan privasi resit 90 hari.
+3. Tekan **Simpan**. **Pratonton senarai group** dikemas kini secara langsung, dan nama pemegang serta 4 digit terakhir setiap akaun dimasukkan secara automatik ke semakan penerima resit.
+4. Suis **Hantar gambar QR dalam group** (dihidupkan secara lalai): apabila senarai status dihantar sebagai mesej baharu dalam group (bukan suntingan `< 15 minit`), bot menghantar setiap gambar QR selepas senarai dengan kapsyen `QR <Label>`. Peringatan DM ahli juga membawa gambar QR pertama jika ada.
 
 ---
 

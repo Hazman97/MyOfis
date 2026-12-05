@@ -73,3 +73,11 @@ Read this first when picking the project up in a new session.
 - `docs/manual.html` is the main manual: the hub serves it at `/api/manual` (`MANUAL_PATH`) and the app shows it at **/manual** (menu System → Manual, phone: More → Manual). `docs/panduan-agent-office.html` is the older short guide.
 - Update it when features change.
 
+
+## Focus decision (owner, 2026-12-05)
+- Fix what exists before adding features: new feature tasks (starting with 080, 3D explainer scenes) are frozen until
+  the owner says otherwise. The order is in `tasks/gemini/QUEUE.md`: 081-review, 057-review-3, 083 (Kutipan payment
+  accounts + QR), 084 (Kutipan go-live safety), 085 (honest run outcomes + `/health/flows` + daily real-model
+  canary), then 082.
+- Kutipan must not be used with real members until 057-review-3, 083 and 084 are reviewed (ban risk on the spare
+  SIM; duplicate payments; test-mode DMs).

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { and, desc, eq, inArray, lt, ne } from "drizzle-orm";
 import {
   AdminCommand,
@@ -14,8 +14,10 @@ import {
   WA_LIMITS,
   addMonthsToDueDate,
   currentPeriodInfo,
+  effectivePayeeNames,
   formatBmShortDate,
   formatMoney,
+  formatPayeeLine,
   isCollectionAdmin,
   isMemberPaidForPeriod,
   isQuietHours,
@@ -116,6 +118,7 @@ interface PendingAdminReview {
   group_jid: string;
   group_msg_key: Record<string, unknown> | null;
   candidate_collection_ids?: string[];
+  candidate_member_ids?: string[];
   admin_msg_ids: Record<string, string>;
   created_at: number;
   resolved: boolean;
@@ -125,6 +128,7 @@ interface DeferredReminder {
   day: string;
   phone: string;
   text: string;
+  qr_upload_id?: string | null;
 }
 
 interface TrackedReceiptUpload {
@@ -138,6 +142,7 @@ const SENT_LOG_KEY = "kutipan.sent_log";
 const DEFERRED_KEY = "kutipan.deferred_count";
 const DEFERRED_QUEUE_KEY = "kutipan.deferred_queue";
 const RECEIPT_UPLOADS_KEY = "kutipan.receipt_uploads";
+const DIRTY_COLLECTIONS_KEY = "kutipan.dirty_collections";
 const REVIEW_TTL_MS = 24 * 3_600_000;
 
 function klDateString(now: Date): string {
@@ -167,7 +172,22 @@ export class KutipanService {
   readonly #lastListKeys = new Map<string, Record<string, unknown>>();
   #cachedGroups: KutipanGroupInfo[] | null = null;
 
-  constructor(private readonly hub: Hub) {}
+  constructor(private readonly hub: Hub) {
+    // N8: Restore any status-list dirty flags that survived a hub restart inside the batch window
+    for (const id of this.#getSetting<string[]>(DIRTY_COLLECTIONS_KEY, [])) {
+      if (typeof id === "string" && id) this.#dirtyCollections.add(id);
+    }
+  }
+
+  #markDirty(colId: string): void {
+    this.#dirtyCollections.add(colId);
+    this.#setSetting(DIRTY_COLLECTIONS_KEY, [...this.#dirtyCollections]);
+  }
+
+  #clearDirty(colId: string): void {
+    if (!this.#dirtyCollections.delete(colId)) return;
+    this.#setSetting(DIRTY_COLLECTIONS_KEY, [...this.#dirtyCollections]);
+  }
 
   #getSetting<T>(key: string, fallback: T): T {
     const row = this.hub.db.select().from(settings).where(eq(settings.key, key)).get();
@@ -208,6 +228,30 @@ export class KutipanService {
       active: row.active,
       paid_until: row.paid_until,
     };
+  }
+
+  /**
+   * A member added by phone who writes from a LID: keep the LID, so the next message matches even when
+   * WhatsApp sends only the LID (2026-12-05). Never overwrites a stored LID or takes another member's.
+   */
+  #rememberMemberLid(member: KutipanMemberView | null | undefined, rawLid: string | null): void {
+    const lid = normalizeLid(rawLid);
+    if (!member || !lid || member.lid) return;
+    const taken = this.hub.db
+      .select({ id: collectionMembers.id })
+      .from(collectionMembers)
+      .where(
+        and(
+          eq(collectionMembers.collection_id, member.collection_id),
+          eq(collectionMembers.lid, lid),
+          eq(collectionMembers.active, true), // an inactive "unknown sender" placeholder does not block it
+        ),
+      )
+      .get();
+    if (taken) return;
+    this.hub.db.update(collectionMembers).set({ lid }).where(eq(collectionMembers.id, member.id)).run();
+    member.lid = lid;
+    void this.syncAllowlist().catch(() => {});
   }
 
   #toPaymentView(row: typeof collectionPayments.$inferSelect): KutipanPaymentView {
@@ -261,14 +305,68 @@ export class KutipanService {
   #deleteUploadAndFile(uploadId: string): void {
     const u = this.hub.db.select().from(uploads).where(eq(uploads.id, uploadId)).get();
     if (u?.path) {
-      const full = join(this.hub.config.filesDir, u.path);
-      try {
-        if (existsSync(full)) unlinkSync(full);
-      } catch {
-        /* ignore */
+      // M9: Resolve path and verify it stays strictly inside filesDir/uploads before unlinking
+      const uploadsRoot = resolve(this.hub.config.filesDir, "uploads");
+      const full = resolve(this.hub.config.filesDir, u.path);
+      const rel = relative(uploadsRoot, full);
+      const inside = rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+      if (!inside) {
+        console.warn(`[kutipan] purge skipped unsafe upload path outside uploads dir: ${u.id}`);
+      } else {
+        try {
+          if (existsSync(full)) unlinkSync(full);
+        } catch {
+          /* ignore */
+        }
       }
     }
     this.hub.db.delete(uploads).where(eq(uploads.id, uploadId)).run();
+  }
+
+  /** Task 083: Upload a payment QR image (≤ 2 MB, PNG/JPG/WebP only, room-scoped). Never purged by 90-day receipt cleanup. */
+  uploadQr(
+    ws: string,
+    colId: string,
+    file: { name: string; contentType: string; bytes: Uint8Array },
+  ): { upload_id: string } {
+    this.#ownCollection(ws, colId);
+    const MAX_QR_BYTES = 2 * 1024 * 1024;
+    if (!file.bytes.byteLength) throw new HttpError(400, "Fail QR kosong.");
+    if (file.bytes.byteLength > MAX_QR_BYTES) {
+      throw new HttpError(400, "Gambar QR terlalu besar (had maksimum 2 MB).");
+    }
+    const ct = file.contentType.split(";")[0]!.trim().toLowerCase();
+    const b = file.bytes;
+    const isPng = b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+    const isJpg = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    const isWebp =
+      b.length >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
+    let resolvedMime = "";
+    if (ct === "image/png" && isPng) resolvedMime = "image/png";
+    else if ((ct === "image/jpeg" || ct === "image/jpg") && isJpg) resolvedMime = "image/jpeg";
+    else if (ct === "image/webp" && isWebp) resolvedMime = "image/webp";
+    else if (!ct && isPng) resolvedMime = "image/png";
+    else if (!ct && isJpg) resolvedMime = "image/jpeg";
+    else if (!ct && isWebp) resolvedMime = "image/webp";
+    else {
+      throw new HttpError(400, "Format QR tidak disokong — sila muat naik PNG, JPG, atau WebP sahaja.");
+    }
+
+    const ext = resolvedMime === "image/png" ? "png" : resolvedMime === "image/webp" ? "webp" : "jpg";
+    const safeName = (file.name || `kutipan-qr.${ext}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+    const saved = this.hub.publisher.saveUpload(safeName, resolvedMime, file.bytes, ws);
+    return { upload_id: saved.id };
+  }
+
+  #resolveQrImagePath(uploadId: string | null | undefined, ws?: string): string | undefined {
+    if (!uploadId) return undefined;
+    const row = ws
+      ? this.hub.db.select().from(uploads).where(and(eq(uploads.id, uploadId), eq(uploads.workspace_id, ws))).get()
+      : this.hub.db.select().from(uploads).where(eq(uploads.id, uploadId)).get();
+    if (!row?.path) return undefined;
+    return resolve(this.hub.config.filesDir, row.path);
   }
 
   async #rawGroups(): Promise<KutipanGroupInfo[]> {
@@ -679,7 +777,12 @@ export class KutipanService {
   exportCsv(ws: string, colId: string): string {
     const col = this.#ownCollection(ws, colId);
     const hist = this.history(ws, colId);
-    const esc = (s: unknown) => `"${String(s ?? "").replace(/"/g, '""')}"`;
+    // N10: Neutralize CSV formula injection (=, +, -, @) by prefixing `'`
+    const esc = (s: unknown) => {
+      let str = String(s ?? "");
+      if (/^[=+\-@]/.test(str)) str = `'${str}`;
+      return `"${str.replace(/"/g, '""')}"`;
+    };
     const rows: string[] = ["collection,period,due_date,member,status,amount,paid_at,ref_no,decided_by,note"];
     for (const p of hist) {
       for (const pay of p.payments) {
@@ -718,11 +821,12 @@ export class KutipanService {
 
     const nowIso = new Date().toISOString();
 
-    // If approving an unknown_sender placeholder member, activate them automatically
+    // N7: If approving an unknown_sender placeholder member, activate them automatically & sync allow-list
     if (input.status === "paid") {
       const mem = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.id, pay.member_id)).get();
       if (mem && !mem.active) {
         this.hub.db.update(collectionMembers).set({ active: true }).where(eq(collectionMembers.id, mem.id)).run();
+        void this.syncAllowlist().catch(() => {});
       }
     }
 
@@ -807,7 +911,7 @@ export class KutipanService {
     if (!colRow || !colRow.enabled || colRow.paused || !colRow.group_jid) return;
     const col = this.#toColView(colRow);
     if (!col.options.group_status_list) return;
-    this.#dirtyCollections.add(colId);
+    this.#markDirty(colId);
     if (col.batch_minutes <= 0) {
       void this.flushStatusList(colId, nowMs).catch(() => {});
       return;
@@ -831,12 +935,12 @@ export class KutipanService {
 
     const colRow = this.hub.db.select().from(collections).where(eq(collections.id, colId)).get();
     if (!colRow || !colRow.enabled || colRow.paused || !colRow.group_jid) {
-      this.#dirtyCollections.delete(colId);
+      this.#clearDirty(colId);
       return { action: "skipped" };
     }
     const col = this.#toColView(colRow);
     if (!col.options.group_status_list || !this.transport) {
-      if (!col.options.group_status_list) this.#dirtyCollections.delete(colId);
+      if (!col.options.group_status_list) this.#clearDirty(colId);
       return { action: "skipped" };
     }
     if (!this.hasSendBudget(nowMs)) {
@@ -851,12 +955,12 @@ export class KutipanService {
     const mode = colRow.last_list_msg_id ? shouldEditStatusList(colRow.last_list_at, nowMs) : "new";
     if (mode === "edit" && colRow.last_list_msg_id) {
       await this.transport.editText(col.group_jid, colRow.last_list_msg_id, text, this.#lastListKeys.get(colId) ?? null);
-      this.#dirtyCollections.delete(colId);
+      this.#clearDirty(colId);
       this.#recordSent(nowMs);
       return { action: "edit", message_id: colRow.last_list_msg_id };
     }
     const sent = await this.transport.sendText(col.group_jid, text);
-    this.#dirtyCollections.delete(colId);
+    this.#clearDirty(colId);
     this.#recordSent(nowMs);
     const nowIso = new Date(nowMs).toISOString();
     this.hub.db
@@ -869,27 +973,45 @@ export class KutipanService {
       await this.transport.pin(col.group_jid, sent.message_id, sent.key ?? null).catch(() => {});
       this.#recordSent(nowMs);
     }
+    // Task 083: send each payment QR right after a NEW status list (never on edits); skip if out of budget
+    if (col.options.send_qr !== false && col.options.pay_accounts.length > 0) {
+      for (const acc of col.options.pay_accounts) {
+        if (!acc.qr_upload_id) continue;
+        if (!this.hasSendBudget(nowMs)) break;
+        const qrPath = this.#resolveQrImagePath(acc.qr_upload_id, colRow.workspace_id);
+        if (!qrPath) continue;
+        await this.transport.sendText(col.group_jid, `QR ${acc.label}`, { image_path: qrPath }).catch(() => {});
+        this.#recordSent(nowMs);
+      }
+    }
     return { action: "new", message_id: sent.message_id };
   }
 
   // ---------------------------------------------------------------- Incoming WhatsApp message flow
 
   async handleIncoming(msg: KutipanIncomingMessage, now = new Date()): Promise<void> {
-    // M4: Duplicate message_id guard (unique PK in DB)
+    // M4 + N9: Check duplicate message_id first; record only after handling succeeds (so throws/unsupported retries are not lost)
     if (msg.message_id) {
-      const inserted = this.hub.db
-        .insert(kutipanProcessedMessages)
-        .values({ message_id: msg.message_id, processed_at: now.toISOString() })
-        .onConflictDoNothing()
-        .returning({ message_id: kutipanProcessedMessages.message_id })
+      const seen = this.hub.db
+        .select({ message_id: kutipanProcessedMessages.message_id })
+        .from(kutipanProcessedMessages)
+        .where(eq(kutipanProcessedMessages.message_id, msg.message_id))
         .get();
-      if (!inserted) return;
+      if (seen) return;
     }
 
     if (msg.is_group) {
       await this.#handleGroupMessage(msg, now);
     } else {
       await this.#handleDmMessage(msg, now);
+    }
+
+    if (msg.message_id) {
+      this.hub.db
+        .insert(kutipanProcessedMessages)
+        .values({ message_id: msg.message_id, processed_at: now.toISOString() })
+        .onConflictDoNothing()
+        .run();
     }
   }
 
@@ -1064,6 +1186,7 @@ export class KutipanService {
     const period = this.ensureCurrentPeriod(col.id, now);
     const allMems = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.collection_id, col.id)).all().map((m) => this.#toMemberView(m));
     const senderMember = matchMemberBySender({ phone: ctx.sender_phone, lid: ctx.sender_lid }, allMems);
+    this.#rememberMemberLid(senderMember, ctx.sender_lid);
 
     const untrustedWarning = memoryContentProblem(
       [ctx.extracted.recipient_name, ctx.extracted.sender_name, ctx.extracted.bank_or_app, ctx.extracted.ref_no, ctx.extracted.status_text].filter(Boolean).join(" "),
@@ -1140,19 +1263,26 @@ export class KutipanService {
     }
 
     if (!senderMember) {
-      // M3: Create an inactive placeholder member + pending_review payment row so it shows on /kutipan even when admin_review_dm is off
-      const placeholder = this.hub.db
-        .insert(collectionMembers)
-        .values({
-          id: newId("kmb"),
-          collection_id: col.id,
-          name: ctx.push_name || (ctx.sender_phone ? maskMsisdn(ctx.sender_phone) : "Pengirim Tidak Dikenali"),
-          phone: ctx.sender_phone ? (normalizeMsisdn(ctx.sender_phone) ?? "") : "",
-          lid: normalizeLid(ctx.sender_lid),
-          active: false,
-        })
-        .returning()
-        .get();
+      // M3 + N7: Reuse existing inactive placeholder for the same sender (phone/LID) or create one
+      const normPhone = ctx.sender_phone ? (normalizeMsisdn(ctx.sender_phone) ?? "") : "";
+      const normLid = normalizeLid(ctx.sender_lid);
+      const existingInactive = allMems.find(
+        (m) => !m.active && ((normPhone && m.phone === normPhone) || (normLid && m.lid === normLid)),
+      );
+      const placeholder = existingInactive
+        ? existingInactive
+        : this.hub.db
+            .insert(collectionMembers)
+            .values({
+              id: newId("kmb"),
+              collection_id: col.id,
+              name: ctx.push_name || (ctx.sender_phone ? maskMsisdn(ctx.sender_phone) : "Pengirim Tidak Dikenali"),
+              phone: normPhone,
+              lid: normLid,
+              active: false,
+            })
+            .returning()
+            .get();
       const payRow = this.hub.db
         .insert(collectionPayments)
         .values({
@@ -1172,8 +1302,19 @@ export class KutipanService {
         .returning()
         .get();
 
-      const masked = ctx.sender_phone ? maskMsisdn(ctx.sender_phone) : ctx.sender_lid ?? "tidak dikenali";
-      const dmText = `${masked}${ctx.push_name ? ` (nama WA: ${ctx.push_name})` : ""} hantar resit ${amountSen ? formatMoney(amountSen, col.currency) : "(tiada jumlah)"} untuk *${col.name}*. Balas 1 = tambah sebagai ahli + sah, 2 = abaikan`;
+      // Task 083: never expose raw LID in DM / Telegram text; add option 3 n to link to an existing active member
+      const senderLabel = ctx.sender_phone
+        ? `${maskMsisdn(ctx.sender_phone)}${ctx.push_name ? ` (nama WA: ${ctx.push_name})` : ""}`
+        : `nama WA: ${ctx.push_name || "tidak dikenali"} (nombor tak dikongsi WhatsApp)`;
+      const activeMembers = this.hub.db
+        .select()
+        .from(collectionMembers)
+        .where(and(eq(collectionMembers.collection_id, col.id), eq(collectionMembers.active, true)))
+        .all();
+      const memberOptions = activeMembers.length
+        ? `\n3 = ini ahli sedia ada → pilih nombor (balas cth. "3 1"):\n${activeMembers.map((m, i) => `${i + 1}. ${m.name}`).join("\n")}`
+        : "";
+      const dmText = `${senderLabel} hantar resit ${amountSen ? formatMoney(amountSen, col.currency) : "(tiada jumlah)"} untuk *${col.name}*. Balas 1 = tambah sebagai ahli + sah, 2 = abaikan${memberOptions}`;
       await this.#notifyAdminsReview(
         colRow,
         {
@@ -1191,6 +1332,7 @@ export class KutipanService {
           extracted: ctx.extracted,
           group_jid: ctx.chat_jid,
           group_msg_key: ctx.message_key,
+          candidate_member_ids: activeMembers.map((m) => m.id),
         },
         dmText,
         ctx.uploadPath ?? undefined,
@@ -1278,7 +1420,8 @@ export class KutipanService {
     this.#setSetting(REVIEWS_KEY, all.slice(-100));
 
     if (col.options.telegram_copy && this.telegramNotify) {
-      await this.telegramNotify(`💳 Kutipan (${col.name}):\n${maskPhonesInText(dmText)}`).catch(() => {});
+      const safeTg = maskPhonesInText(dmText).replace(/\b[\w.-]+@lid\b/gi, "(nombor tak dikongsi WhatsApp)");
+      await this.telegramNotify(`💳 Kutipan (${col.name}):\n${safeTg}`).catch(() => {});
     }
   }
 
@@ -1290,8 +1433,8 @@ export class KutipanService {
     const allCols = this.hub.db.select().from(collections).where(eq(collections.enabled, true)).all();
     const adminCols = senderPhone ? allCols.filter((c) => isCollectionAdmin(senderPhone, c.admins ?? [])) : [];
 
-    // 1. Admin review reply (1..9 for ambiguous_collection, 1/2/3 for others)
-    if (adminCols.length > 0 && senderPhone && /^[1-9]$/.test(text)) {
+    // 1. Admin review reply (1..9 for ambiguous_collection, 1/2/3 or "3 <n>" for unknown_sender / receipt_review)
+    if (adminCols.length > 0 && senderPhone && /^([1-9]|3\s+\d{1,2})$/.test(text)) {
       const handled = await this.#handleAdminReviewReply(senderPhone, text, msg.quoted_id, now);
       if (handled) return;
     }
@@ -1453,6 +1596,95 @@ export class KutipanService {
     }
 
     if (rev.kind === "unknown_sender") {
+      const linkMatch = choice.match(/^3\s+(\d{1,2})$/);
+      if (linkMatch?.[1]) {
+        const candIds = rev.candidate_member_ids ?? [];
+        const targetId = candIds[Number(linkMatch[1]) - 1];
+        const target = targetId
+          ? this.hub.db
+              .select()
+              .from(collectionMembers)
+              .where(and(eq(collectionMembers.id, targetId), eq(collectionMembers.collection_id, col.id)))
+              .get()
+          : undefined;
+        if (!target) {
+          if (this.hasSendBudget(now.getTime())) {
+            await this.transport
+              ?.sendText(
+                userJid(adminPhone),
+                candIds.length ? `Pilihan tidak sah. Balas 3 diikuti nombor 1 hingga ${candIds.length}.` : "Tiada ahli aktif untuk dipadankan.",
+              )
+              .catch(() => {});
+            this.#recordSent(now.getTime());
+          }
+          return true;
+        }
+        const normLid = normalizeLid(rev.sender_lid);
+        const normPhone = rev.sender_phone ? (normalizeMsisdn(rev.sender_phone) ?? "") : "";
+        this.hub.db
+          .update(collectionMembers)
+          .set({
+            ...(normLid ? { lid: normLid } : {}),
+            ...(!target.phone && normPhone ? { phone: normPhone } : {}),
+          })
+          .where(eq(collectionMembers.id, target.id))
+          .run();
+
+        if (rev.payment_id) {
+          const payRow = this.hub.db.select().from(collectionPayments).where(eq(collectionPayments.id, rev.payment_id)).get();
+          const oldPlaceholderId = payRow?.member_id && payRow.member_id !== target.id ? payRow.member_id : null;
+          this.hub.db
+            .update(collectionPayments)
+            .set({
+              member_id: target.id,
+              status: "paid",
+              paid_at: now.toISOString(),
+              decided_by: "admin",
+              note: `Dipadankan ke ahli sedia ada (${target.name}) oleh admin`,
+            })
+            .where(eq(collectionPayments.id, rev.payment_id))
+            .run();
+          if (oldPlaceholderId) {
+            const oldMem = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.id, oldPlaceholderId)).get();
+            if (oldMem && !oldMem.active) {
+              this.hub.db.delete(collectionMembers).where(eq(collectionMembers.id, oldPlaceholderId)).run();
+            }
+          }
+        } else {
+          this.hub.db
+            .insert(collectionPayments)
+            .values({
+              id: newId("kpy"),
+              period_id: rev.period_id,
+              member_id: target.id,
+              status: "paid",
+              amount_sen: rev.amount_sen || col.amount_sen,
+              paid_at: now.toISOString(),
+              ref_no: rev.ref_no,
+              receipt_upload_id: rev.receipt_upload_id,
+              receipt_hash: rev.receipt_hash,
+              extracted: rev.extracted,
+              decided_by: "admin",
+              note: `Dipadankan ke ahli sedia ada (${target.name}) oleh admin`,
+            })
+            .run();
+        }
+        void this.syncAllowlist().catch(() => {});
+        if (col.options.group_react && rev.group_msg_key && this.hasSendBudget(now.getTime())) {
+          await this.transport?.react(rev.group_jid, rev.group_msg_key, "✅").catch(() => {});
+          this.#recordSent(now.getTime());
+        }
+        this.scheduleStatusList(col.id, now.getTime());
+        if (this.hasSendBudget(now.getTime())) {
+          await this.transport
+            ?.sendText(userJid(adminPhone), `✅ Dipadankan ke ${target.name} dan bayaran untuk *${col.name}* disahkan.`)
+            .catch(() => {});
+          this.#recordSent(now.getTime());
+        }
+        rev.resolved = true;
+        this.#setSetting(REVIEWS_KEY, reviews);
+        return true;
+      }
       if (choice === "1") {
         if (rev.payment_id) {
           this.decidePayment(colRow.workspace_id, col.id, rev.payment_id, {
@@ -1721,7 +1953,8 @@ export class KutipanService {
         continue;
       }
       try {
-        await this.transport.sendText(userJid(d.phone), d.text);
+        const qrPath = this.#resolveQrImagePath(d.qr_upload_id);
+        await this.transport.sendText(userJid(d.phone), d.text, qrPath ? { image_path: qrPath } : undefined);
         this.#recordSent(now.getTime());
         remindedToday.add(d.phone);
         sent++;
@@ -1788,8 +2021,9 @@ export class KutipanService {
             amountSen: col.amount_sen,
             currency: col.currency,
             dueDate: p.due_date,
-            payeeLine: col.payee_line,
+            payeeLine: formatPayeeLine(col),
             merge: col.options.merge_reminders,
+            qrUploadId: col.options.send_qr !== false ? (col.options.pay_accounts.find((a) => a.qr_upload_id)?.qr_upload_id ?? null) : null,
           });
         }
       }
@@ -1803,23 +2037,26 @@ export class KutipanService {
     });
 
     for (const dm of plan.sendNow) {
+      const dmQrId = dm.items.find((i) => i.qrUploadId)?.qrUploadId ?? null;
       if (!this.hasSendBudget(now.getTime())) {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text });
+        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
         continue;
       }
       try {
-        await this.transport.sendText(userJid(dm.phone), dm.text);
+        const qrPath = this.#resolveQrImagePath(dmQrId);
+        await this.transport.sendText(userJid(dm.phone), dm.text, qrPath ? { image_path: qrPath } : undefined);
         this.#recordSent(now.getTime());
         remindedToday.add(dm.phone);
         sent++;
       } catch {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text });
+        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
       }
     }
 
     for (const dm of plan.deferred) {
+      const dmQrId = dm.items.find((i) => i.qrUploadId)?.qrUploadId ?? null;
       if (!stillDeferred.some((d) => d.phone === dm.phone)) {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text });
+        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
       }
     }
 
@@ -1836,38 +2073,62 @@ export class KutipanService {
 
     for (const row of allCols) {
       const col = this.#toColView(row);
-      const period = this.ensureCurrentPeriod(col.id, now);
-      if (klToday <= period.due_date) continue;
-      const pRow = this.hub.db.select().from(collectionPeriods).where(eq(collectionPeriods.id, period.id)).get();
-      if (!pRow || pRow.summary_sent_at) continue;
+      // N1: Summarize every unsummarized period whose due_date has passed (including previous month when run at 00:05 on the 1st!)
+      const candidatePeriods = this.hub.db
+        .select()
+        .from(collectionPeriods)
+        .where(and(eq(collectionPeriods.collection_id, col.id), lt(collectionPeriods.due_date, klToday)))
+        .all()
+        .filter((p) => !p.summary_sent_at);
 
-      const mems = this.hub.db.select().from(collectionMembers).where(and(eq(collectionMembers.collection_id, col.id), eq(collectionMembers.active, true))).all().map((m) => this.#toMemberView(m));
-      const pays = this.hub.db.select().from(collectionPayments).where(eq(collectionPayments.period_id, period.id)).all().map((p) => this.#toPaymentView(p));
-      const paidCount = mems.filter((m) => isMemberPaidForPeriod(m, period, pays)).length;
-      const unpaid = mems.filter((m) => !isMemberPaidForPeriod(m, period, pays)).map((m) => m.name);
-      const summary = `📊 Ringkasan *${col.name}* (${period.period}): ${paidCount}/${mems.length} dah bayar${unpaid.length ? `, belum: ${unpaid.join(", ")}` : " — semua selesai ✅"}`;
+      for (const pRow of candidatePeriods) {
+        const mems = this.hub.db
+          .select()
+          .from(collectionMembers)
+          .where(and(eq(collectionMembers.collection_id, col.id), eq(collectionMembers.active, true)))
+          .all()
+          .map((m) => this.#toMemberView(m));
+        const pays = this.hub.db
+          .select()
+          .from(collectionPayments)
+          .where(eq(collectionPayments.period_id, pRow.id))
+          .all()
+          .map((p) => this.#toPaymentView(p));
+        const paidCount = mems.filter((m) => isMemberPaidForPeriod(m, pRow, pays)).length;
+        const unpaid = mems.filter((m) => !isMemberPaidForPeriod(m, pRow, pays)).map((m) => m.name);
+        const summary = `📊 Ringkasan *${col.name}* (${pRow.period}): ${paidCount}/${mems.length} dah bayar${unpaid.length ? `, belum: ${unpaid.join(", ")}` : " — semua selesai ✅"}`;
 
-      if (col.options.monthly_summary_dm && this.transport) {
-        for (const a of col.admins) {
-          const norm = normalizeMsisdn(a);
-          if (!norm || !this.hasSendBudget(now.getTime())) continue;
-          await this.transport.sendText(userJid(norm), summary).catch(() => {});
-          this.#recordSent(now.getTime());
+        if (col.options.monthly_summary_dm && this.transport) {
+          for (const a of col.admins) {
+            const norm = normalizeMsisdn(a);
+            if (!norm || !this.hasSendBudget(now.getTime())) continue;
+            await this.transport.sendText(userJid(norm), summary).catch(() => {});
+            this.#recordSent(now.getTime());
+          }
         }
+        if (col.options.telegram_copy && this.telegramNotify) {
+          await this.telegramNotify(summary).catch(() => {});
+        }
+        this.hub.db.update(collectionPeriods).set({ summary_sent_at: now.toISOString() }).where(eq(collectionPeriods.id, pRow.id)).run();
+        sent++;
       }
-      if (col.options.telegram_copy && this.telegramNotify) {
-        await this.telegramNotify(summary).catch(() => {});
-      }
-      this.hub.db.update(collectionPeriods).set({ summary_sent_at: now.toISOString() }).where(eq(collectionPeriods.id, period.id)).run();
-      sent++;
     }
     return sent;
   }
 
-  /** M9: Auto-delete receipt upload files (on disk + DB) older than 90 days, including orphan receipt uploads. */
+  /** M9: Auto-delete receipt upload files (on disk + DB) older than 90 days, including orphan receipt uploads. Never purges payment QR uploads (Task 083). */
   purgeOldReceipts(now = new Date()): number {
     const cutoffIso = new Date(now.getTime() - KUTIPAN_RECEIPT_RETENTION_DAYS * 86_400_000).toISOString();
     const purgedIds = new Set<string>();
+
+    // Task 083: Collect all payment QR upload IDs across collections so they are NEVER purged
+    const protectedQrIds = new Set<string>();
+    for (const colRow of this.hub.db.select({ options: collections.options }).from(collections).all()) {
+      const opts = CollectionOptions.parse(colRow.options ?? {});
+      for (const acc of opts.pay_accounts) {
+        if (acc.qr_upload_id) protectedQrIds.add(acc.qr_upload_id);
+      }
+    }
 
     // 1. Payment-linked receipt uploads older than 90 days
     const oldPays = this.hub.db
@@ -1877,7 +2138,7 @@ export class KutipanService {
       .all()
       .filter((p) => p.receipt_upload_id);
     for (const p of oldPays) {
-      if (p.receipt_upload_id) {
+      if (p.receipt_upload_id && !protectedQrIds.has(p.receipt_upload_id)) {
         this.#deleteUploadAndFile(p.receipt_upload_id);
         this.hub.db.update(collectionPayments).set({ receipt_upload_id: null }).where(eq(collectionPayments.id, p.id)).run();
         purgedIds.add(p.receipt_upload_id);
@@ -1889,6 +2150,10 @@ export class KutipanService {
     const remaining: TrackedReceiptUpload[] = [];
     for (const item of tracked) {
       if (purgedIds.has(item.id)) continue;
+      if (protectedQrIds.has(item.id)) {
+        remaining.push(item);
+        continue;
+      }
       if (item.created_at < cutoffIso) {
         const exists = this.hub.db.select({ id: uploads.id }).from(uploads).where(eq(uploads.id, item.id)).get();
         if (exists) {

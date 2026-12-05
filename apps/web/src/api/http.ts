@@ -374,6 +374,68 @@ export interface VideoInfo {
   highlights?: StoredHighlights | null;
 }
 
+export interface ExplainerFactCheck {
+  index: number;
+  claim: string;
+  value: string;
+  source_url: string;
+  verified: boolean;
+  reason: string | null;
+}
+
+export interface ExplainerImportResult {
+  status: number;
+  job_id?: string;
+  error?: string;
+  verified: number;
+  failed: { index: number; claim: string; source_url: string; reason: string }[];
+  facts: ExplainerFactCheck[];
+}
+
+export type ExplainerStep = "research" | "script_review" | "rendering" | "video_review" | "done" | "failed" | "stopped";
+
+export interface ExplainerRequestItem {
+  job_id: string;
+  topic: string;
+  created_at: string;
+  step: ExplainerStep;
+  run_id: string | null;
+  script_run_id: string | null;
+  render_run_id: string | null;
+  error: string | null;
+  request: {
+    mode?: "import" | "auto";
+    topic?: string;
+    trending?: boolean;
+    length_s?: number;
+    style?: "2d";
+    voice?: string;
+    project_id?: string | null;
+    tiktok_account?: string | null;
+    notes?: string;
+  } | null;
+  script_draft_id: string | null;
+  video_draft_id: string | null;
+  script_draft: {
+    id: string;
+    status: string;
+    title: string;
+    body: string;
+    publish_error: string | null;
+    meta: WebPost | null;
+  } | null;
+  video_draft: {
+    id: string;
+    status: string;
+    title: string;
+    body: string;
+    publish_at: string | null;
+    published_url: string | null;
+    publish_error: string | null;
+    video_upload_id: string | null;
+  } | null;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -544,6 +606,44 @@ export const api = {
     request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number; empty_body_count?: number; queue_failed_count?: number; queue_failed_reason?: string | null }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
   retryRenderDraft: (draftId: string) =>
     request<{ job_id: string; draft: ContentDraft }>(`/drafts/${encodeURIComponent(draftId)}/retry-render`, { method: "POST" }),
+  explainerRequests: () => request<{ requests: ExplainerRequestItem[] }>("/explainer/requests"),
+  explainerStart: (body: {
+    topic?: string;
+    trending?: boolean;
+    length_s: 30 | 60 | 90;
+    style: "2d";
+    voice?: string;
+    project_id?: string | null;
+    tiktok_account?: string | null;
+    notes?: string;
+  }) => request<{ job_id: string }>("/explainer/start", { body }),
+  explainerImport: async (body: {
+    text: string;
+    length_s: 30 | 45 | 60 | 75 | 90;
+    voice?: string;
+    project_id?: string | null;
+    tiktok_account?: string | null;
+  }): Promise<ExplainerImportResult> => {
+    const res = await fetch("/api/explainer/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      credentials: "same-origin",
+    });
+    const data = (await res.json().catch(() => ({}))) as Partial<ExplainerImportResult>;
+    if (res.status === 401) onUnauthorized();
+    if (!res.ok && res.status !== 422) {
+      throw new ApiError(res.status, data.error ?? res.statusText);
+    }
+    return {
+      status: res.status,
+      job_id: data.job_id,
+      error: data.error,
+      verified: data.verified ?? 0,
+      failed: data.failed ?? [],
+      facts: data.facts ?? [],
+    };
+  },
   scheduleDraftSet: (setId: string, publish_at: string | null) =>
     request<{ drafts: ContentDraft[] }>(`/drafts/sets/${encodeURIComponent(setId)}/schedule`, { body: { publish_at } }),
   addZernio: (label: string, api_key: string) => request<{ connection: ZernioConnection }>("/social-accounts/zernio", { body: { label, api_key } }),
@@ -833,6 +933,21 @@ export const api = {
     request<{ members: KutipanMemberItem[] }>(`/kutipan/collections/${encodeURIComponent(colId)}/members/import`, { body: { members } }),
   removeKutipanMember: (colId: string, memberId: string) =>
     request<{ ok: boolean }>(`/kutipan/collections/${encodeURIComponent(colId)}/members/${encodeURIComponent(memberId)}`, { method: "DELETE" }),
+  updateKutipanMember: (colId: string, memberId: string, body: { name?: string; phone?: string }) =>
+    request<{ member: KutipanMemberItem }>(`/kutipan/collections/${encodeURIComponent(colId)}/members/${encodeURIComponent(memberId)}`, { method: "PATCH", body }),
+  uploadKutipanQr: async (colId: string, file: File): Promise<{ upload_id: string }> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/api/kutipan/collections/${encodeURIComponent(colId)}/qr`, {
+      method: "POST",
+      body: form,
+      credentials: "same-origin",
+    });
+    const data = (await res.json().catch(() => ({}))) as { upload_id?: string; error?: string };
+    if (res.status === 401) onUnauthorized();
+    if (!res.ok) throw new ApiError(res.status, data.error ?? res.statusText);
+    return { upload_id: data.upload_id! };
+  },
   decideKutipanPayment: (colId: string, paymentId: string, body: { status: "paid" | "rejected" | "waived"; months?: number; note?: string }) =>
     request<{ payment: KutipanPaymentItem }>(`/kutipan/collections/${encodeURIComponent(colId)}/payments/${encodeURIComponent(paymentId)}/decide`, { body }),
   sendKutipanList: (colId: string) =>

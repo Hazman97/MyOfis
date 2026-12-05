@@ -37,10 +37,15 @@ the selling/customer items move to the end. Do the items **in this order**, one 
      `bun run verify` (use it to finish every later task) → **`075`** watchdog low-memory alert → **`078`** split
      CLAUDE.md (a move, checked by a script) → **stop**.
   3c. **`079`** photo picker: AI picks + copies to a new folder + caption.txt, no posting (owner request 2026-12-05) → **stop**.
-  3c2. **`057-review-2.md`** fixes (Claude re-review 2026-12-05: N1 summary, N2 receipt reader room, forged runner incoming, N5–N12) → **stop**.
-  3c3. **`081`** "Video Infografik" page (owner request 2026-12-05: a form instead of a chat prompt) → **stop**.
+  3c2. ~~done, see 057-review-3~~ **`057-review-2.md`** fixes (Claude re-review 2026-12-05: N1 summary, N2 receipt reader room, forged runner incoming, N5–N12) → **stop**.
+  3c3. ~~done, see 081-review~~ **`081`** "Video Infografik" page (owner request 2026-12-05: a form instead of a chat prompt) → **stop**.
+  3c3b. **`081-review.md`** fixes (Claude review 2026-12-05: PDFs, Berita Harian pages, revision keeps the facts, retry keeps the research) → **stop**.
+  3c3c. **`057-review-3.md`** fixes (runner /state deadlock, duplicate race, serial queue, summary backlog, unlink alert, dirty flush) → **stop**.
+  3c3d. **`083`** Kutipan payment accounts (2+ accounts, QR images) + polish before real users (owner test 2026-12-05) → **stop**.
+  3c3e. **`084`** Kutipan go-live safety: bot intro + STOP, test mode, no go-live without an account, "Perlu semak" list (owner 2026-12-05) → **stop**.
+  3c3f. **`085`** Honest run outcomes (step/token limit visible) + `/health/flows` + daily real-model canary (owner 2026-12-05) → **stop**.
   3c4. **`082`** "Pilih Gambar" page for the 079 photo picker → **stop**.
-  3d. **`080`** 3D low-poly scenes for explainer videos, Phase A (owner request 2026-12-05) → **stop**. Big task:
+  3d. **FROZEN (owner 2026-12-05: fix what exists first; ask the owner before starting)** **`080`** 3D low-poly scenes for explainer videos, Phase A (owner request 2026-12-05) → **stop**. Big task:
      build it in the order of its sections (schema → director → props → renderer → assembly → quality gate) and
      write progress into `080-report.md` after each section, so a review can start part-way if needed.
   4. **`066`** affiliate centre → **stop**.

@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   CollectionOptions,
+  DEFAULT_STATUS_TEMPLATE,
   addMonthsToDueDate,
   buildReminderText,
+  effectivePayeeNames,
+  formatPayeeLine,
   isCollectionAdmin,
   isQuietHours,
   isReminderDay,
@@ -250,5 +253,70 @@ describe("Task 057 Pure Kutipan Logic", () => {
     expect(skipped.sendNow).toHaveLength(0);
     expect(buildReminderText([items[0]!])).toContain("RM14.14");
     expect(maskPhonesInText("Call 0123456789 now")).toContain("+6012•••789");
+  });
+
+  test("Task 083: pay_accounts formats 0/1/2 accounts with/without QR and merges holders + last 4 digits into payee_names", () => {
+    const period = { period: "2026-12", due_date: "2026-12-05" };
+    const base = {
+      name: "Netflix Family",
+      amount_sen: 1414,
+      currency: "MYR",
+      due_day: 5,
+      payee_line: "",
+      template: DEFAULT_STATUS_TEMPLATE,
+    };
+
+    // 0 accounts, no payee_line -> placeholder
+    expect(statusText({ ...base, options: { pay_accounts: [] } }, period, [], [])).toContain("(sila tetapkan akaun bayaran)");
+
+    // 0 accounts, legacy payee_line -> keeps legacy
+    expect(statusText({ ...base, payee_line: "Maybank 1234567890 (Siti Ahmad)", options: { pay_accounts: [] } }, period, [], [])).toContain(
+      "Bayar ke: Maybank 1234567890 (Siti Ahmad)",
+    );
+
+    // 1 account without QR
+    const acc1 = { id: "a1", label: "Maybank Siti", bank: "Maybank", account_no: "1234567890", holder: "Siti Ahmad" };
+    const text1 = statusText({ ...base, options: { pay_accounts: [acc1] } }, period, [], []);
+    expect(text1).toContain("🏦 Maybank 1234567890 (Siti Ahmad)");
+    expect(text1).not.toContain("📷 QR: lihat gambar di bawah");
+
+    // 2 accounts with QR on second
+    const acc2 = { id: "a2", label: "CIMB Ali", bank: "CIMB", account_no: "880011223344", holder: "Ali Hassan", qr_upload_id: "upl_qr_2" };
+    const text2 = statusText({ ...base, options: { pay_accounts: [acc1, acc2] } }, period, [], []);
+    expect(text2).toContain("🏦 Maybank 1234567890 (Siti Ahmad)");
+    expect(text2).toContain("🏦 CIMB 880011223344 (Ali Hassan)");
+    expect(text2).toContain("📷 QR: lihat gambar di bawah");
+
+    // effectivePayeeNames merges owner-typed + holders + last 4 digits (deduped)
+    const merged = effectivePayeeNames(["DuitNow", "siti ahmad"], [acc1, acc2]);
+    expect(merged).toEqual(["DuitNow", "siti ahmad", "7890", "Ali Hassan", "3344"]);
+    expect(formatPayeeLine({ payee_line: "old", options: { pay_accounts: [acc1] } })).toBe("🏦 Maybank 1234567890 (Siti Ahmad)");
+
+    // matchReceipt accepts a receipt paid to the 2nd account's holder even if payee_names is empty
+    const member = { id: "m1", collection_id: "c1", name: "Mira", phone: "60123456789", lid: null, active: true, paid_until: null };
+    const res = matchReceipt(
+      {
+        amount: 14.14,
+        currency: "MYR",
+        date_time: "2026-12-03T10:00:00+08:00",
+        recipient_name: "ALI HASSAN",
+        recipient_account_last4: "3344",
+        sender_name: "MIRA",
+        bank_or_app: "CIMB Clicks",
+        ref_no: "REF-083-1",
+        status_text: "Successful",
+        looks_edited: false,
+      },
+      {
+        amount_sen: 1414,
+        currency: "MYR",
+        payee_names: [],
+        options: CollectionOptions.parse({ pay_accounts: [acc1, acc2] }),
+      },
+      member,
+      period,
+      { usedRefNos: new Set(), usedHashes: new Set(), periodPayments: [], allMembers: [member] },
+    );
+    expect(res.decision).toBe("paid");
   });
 });

@@ -21,6 +21,7 @@ export * from "./meeting.ts";
 export * from "./motion.ts";
 export * from "./clipFactory.ts";
 export * from "./explainer.ts";
+export * from "./researchPrompt.ts";
 export * from "./explainerIcons.ts";
 export * from "./motionExplainer.ts";
 export * from "./beats.ts";

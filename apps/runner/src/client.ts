@@ -294,22 +294,37 @@ export class RunnerClient {
             method: "POST",
             headers,
             body: JSON.stringify(ev),
-            timeoutMs: 30_000,
+            timeoutMs: 95_000,
           }).catch((e) => this.#log(`kutipan incoming forward failed: ${(e as Error).message}`));
         })
       : null;
     let alertedLogout = false;
     this.#waUnsubState = w.onState((ev) => {
-      if (ev.state === "logged_out" && !alertedLogout) {
-        alertedLogout = true;
+      if (ev.state === "logged_out") {
+        if (!ev.deliberate && !alertedLogout) {
+          alertedLogout = true;
+          void freshFetch(`${base}/api/runner/kutipan/state`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ state: "logged_out", deliberate: false }),
+            timeoutMs: 15_000,
+          }).catch(() => {});
+        } else if (ev.deliberate) {
+          void freshFetch(`${base}/api/runner/kutipan/state`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ state: "logged_out", deliberate: true }),
+            timeoutMs: 15_000,
+          }).catch(() => {});
+        }
+      } else if (ev.state === "open") {
+        alertedLogout = false;
         void freshFetch(`${base}/api/runner/kutipan/state`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ state: "logged_out" }),
+          body: JSON.stringify({ state: "open" }),
           timeoutMs: 15_000,
         }).catch(() => {});
-      } else if (ev.state === "open") {
-        alertedLogout = false;
       }
     });
   }

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import {
   Clapperboard,
+  Film,
   Scissors,
   LayoutGrid,
   MonitorUp,
@@ -136,7 +137,7 @@ const allGroups: { sign: string; items: NavItem[] }[] = [
       { to: "/skills", label: "Skills", icon: Sparkles, badge: "skills" },
     ],
   },
-  { sign: "Work", items: [{ to: "/post", label: "Quick Post", icon: Send }, { to: "/drafts", label: "Drafts", icon: FilePenLine, badge: "drafts" }, { to: "/kutipan", label: "Kutipan", icon: Wallet }, { to: "/planner", label: "Grid Planner", icon: LayoutGrid }, { to: "/design", label: "Design Studio", icon: Palette }, { to: "/studio", label: "Video Studio", icon: Clapperboard }, { to: "/clip-factory", label: "Clip Factory", icon: Scissors }, { to: "/video-hd", label: "Video HD", icon: MonitorUp }, { to: "/projects", label: "Projects", icon: FolderGit2 }] },
+  { sign: "Work", items: [{ to: "/post", label: "Quick Post", icon: Send }, { to: "/drafts", label: "Drafts", icon: FilePenLine, badge: "drafts" }, { to: "/kutipan", label: "Kutipan", icon: Wallet }, { to: "/planner", label: "Grid Planner", icon: LayoutGrid }, { to: "/design", label: "Design Studio", icon: Palette }, { to: "/studio", label: "Video Studio", icon: Clapperboard }, { to: "/explainer", label: "Video Infografik", icon: Film }, { to: "/clip-factory", label: "Clip Factory", icon: Scissors }, { to: "/video-hd", label: "Video HD", icon: MonitorUp }, { to: "/projects", label: "Projects", icon: FolderGit2 }] },
   {
     sign: "System",
     items: [
@@ -161,6 +162,7 @@ const allMore: NavItem[] = [
   { to: "/planner", label: "Grid Planner", icon: LayoutGrid },
   { to: "/design", label: "Design Studio", icon: Palette },
   { to: "/studio", label: "Video Studio", icon: Clapperboard },
+  { to: "/explainer", label: "Video Infografik", icon: Film },
   { to: "/clip-factory", label: "Clip Factory", icon: Scissors },
   { to: "/video-hd", label: "Video HD", icon: MonitorUp },
   { to: "/schedules", label: "Schedules", icon: CalendarClock },

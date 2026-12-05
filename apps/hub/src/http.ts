@@ -63,6 +63,7 @@ import { agents, approvals, contentDrafts, jobs, pairingCodes, projects, provide
 import { assertValidCron, type Scheduler } from "./scheduler.ts";
 import { browserWorker, installScript, pairingCodeIsLive, requestBaseUrl, runnerBundle } from "./installer.ts";
 import { searchWeb } from "./websearch.ts";
+import { importExplainerResearch, listExplainerRequests, startExplainerRequest } from "./explainerRequests.ts";
 import { fileResponse } from "./uploads.ts";
 import { imageGenSettings, publicHdSettings } from "./integrations.ts";
 import { PublicHdError } from "./publicHd.ts";
@@ -1574,6 +1575,19 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ job_id: job.id, draft: hub.content.draft(id) });
   });
 
+  /** Task 081: Video Infografik page endpoints (room-scoped). */
+  api.post("/explainer/import", async (c) => {
+    const res = await importExplainerResearch(hub, W(c), await c.req.json());
+    return c.json(res.body, res.status);
+  });
+  api.post("/explainer/start", async (c) => {
+    const res = startExplainerRequest(hub, W(c), await c.req.json());
+    return c.json(res, 201);
+  });
+  api.get("/explainer/requests", (c) => {
+    return c.json({ requests: listExplainerRequests(hub, W(c)) });
+  });
+
   // chat with an agent (each message is a "chat" job; replies are the run's text)
   api.post("/chat", async (c) => {
     const body = z
@@ -1758,6 +1772,31 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.delete("/kutipan/collections/:id", (c) => {
     hub.kutipan.remove(W(c), c.req.param("id"));
     return c.json({ ok: true });
+  });
+  api.post("/kutipan/collections/:id/qr", async (c) => {
+    const form = await c.req.formData().catch(() => null);
+    if (!form) throw new HttpError(400, "Sila muat naik gambar QR sebagai multipart form-data.");
+    let file: File | null = null;
+    const isFile = (x: unknown): x is File => Boolean(x && typeof x === "object" && typeof (x as File).arrayBuffer === "function");
+    const named = form.get("file");
+    if (isFile(named)) {
+      file = named;
+    } else {
+      for (const v of form.values()) {
+        if (isFile(v)) {
+          file = v;
+          break;
+        }
+      }
+    }
+    if (!file) throw new HttpError(400, "Tiada fail gambar QR ditemui.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const res = hub.kutipan.uploadQr(W(c), c.req.param("id"), {
+      name: file.name || "qr.png",
+      contentType: file.type || "",
+      bytes,
+    });
+    return c.json(res, 201);
   });
   api.post("/kutipan/collections/:id/members", async (c) =>
     c.json({ member: await hub.kutipan.addMember(W(c), c.req.param("id"), await c.req.json(), { isOwner: !memberOf(c) }) }, 201),
@@ -2182,12 +2221,13 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ ok: true });
   });
 
-  // Task 057: Runner -> Hub Kutipan incoming message & worker state bridge (guarded by runner token)
+  // Task 057: Runner -> Hub Kutipan incoming message & worker state bridge (guarded by runner token + active WA runner)
   app.post("/api/runner/kutipan/incoming", async (c) => {
     const header = c.req.header("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
     if (!runner) throw new HttpError(401, "unauthorized");
+    if (!hub.isKutipanRunner(runner.id)) throw new HttpError(403, "runner does not hold the WhatsApp session");
     const body = z
       .object({
         chat_jid: z.string().min(1).max(200),
@@ -2210,8 +2250,11 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         ts: z.number().default(() => Date.now()),
       })
       .parse(await c.req.json());
-    await hub.kutipan.handleIncoming(body);
-    return c.json({ ok: true });
+    // N11: Return 202 immediately and process in background so slow vision/PDF reads never time out the runner
+    void hub.kutipan.handleIncoming(body).catch((err) => {
+      console.error(`[hub] kutipan incoming failed: ${(err as Error).message}`);
+    });
+    return c.json({ ok: true }, 202);
   });
 
   app.post("/api/runner/kutipan/state", async (c) => {
@@ -2219,8 +2262,10 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
     if (!runner) throw new HttpError(401, "unauthorized");
-    const body = z.object({ state: z.string().max(40) }).parse(await c.req.json());
-    if (body.state === "logged_out" && hub.kutipan.telegramNotify) {
+    if (!hub.isKutipanRunner(runner.id)) throw new HttpError(403, "runner does not hold the WhatsApp session");
+    const body = z.object({ state: z.string().max(40), deliberate: z.boolean().optional() }).parse(await c.req.json());
+    hub.reportWaRunnerState(runner.id, body.state);
+    if (body.state === "logged_out" && !body.deliberate && hub.kutipan.telegramNotify) {
       await hub.kutipan.telegramNotify("⚠️ WhatsApp bot telah log keluar (logged_out). Buka Settings → Integrations → WhatsApp untuk paut semula.").catch(() => {});
     }
     return c.json({ ok: true });

@@ -29,7 +29,18 @@ export const DEFAULT_STATUS_TEMPLATE = [
   "Hantar screenshot resit dalam group ni ya 🙏",
 ].join("\n");
 
-/** Per-collection bot switches (Task 057 Update 2026-12-05). Checked right before every send. */
+/** Payment account entry inside `CollectionOptions.pay_accounts` (Task 083, max 3). */
+export const PayAccount = z.object({
+  id: z.string().trim().min(1).max(64),
+  label: z.string().trim().min(1).max(40),
+  bank: z.string().trim().max(40).default(""),
+  account_no: z.string().trim().max(40).default(""),
+  holder: z.string().trim().max(80).default(""),
+  qr_upload_id: z.string().trim().max(64).optional(),
+});
+export type PayAccount = z.infer<typeof PayAccount>;
+
+/** Per-collection bot switches (Task 057 Update 2026-12-05 + Task 083 pay_accounts/send_qr). Checked right before every send. */
 export const CollectionOptions = z.object({
   dm_reminders: z.boolean().default(true),
   days_before: z.array(z.number().int().min(0).max(14)).max(7).default([3, 1, 0]),
@@ -47,6 +58,8 @@ export const CollectionOptions = z.object({
   group_pin_list: z.boolean().default(true),
   group_due_nudge: z.boolean().default(false),
   auto_approve: z.boolean().default(true),
+  pay_accounts: z.array(PayAccount).max(3).default([]),
+  send_qr: z.boolean().default(true),
 });
 export type CollectionOptions = z.infer<typeof CollectionOptions>;
 
@@ -206,9 +219,57 @@ export function isMemberPaidForPeriod(
   return payments.some((p) => p.member_id === member.id && (p.status === "paid" || p.status === "waived"));
 }
 
+/** Format `{{payee_line}}` from `options.pay_accounts` when present, else fall back to legacy `payee_line` (Task 083). */
+export function formatPayeeLine(
+  collection: Pick<KutipanCollectionView, "payee_line"> & { options?: Partial<Pick<CollectionOptions, "pay_accounts" | "send_qr">> },
+): string {
+  const accounts = collection.options?.pay_accounts ?? [];
+  if (accounts.length > 0) {
+    const lines = accounts.map((acc) => {
+      const bankAndNo = [acc.bank.trim(), acc.account_no.trim()].filter(Boolean).join(" ");
+      const holder = acc.holder.trim();
+      if (bankAndNo && holder) return `🏦 ${bankAndNo} (${holder})`;
+      if (bankAndNo) return `🏦 ${bankAndNo}`;
+      if (holder) return `🏦 ${acc.label.trim()} (${holder})`;
+      return `🏦 ${acc.label.trim()}`;
+    });
+    if (accounts.some((a) => Boolean(a.qr_upload_id))) {
+      lines.push("📷 QR: lihat gambar di bawah");
+    }
+    return lines.join("\n");
+  }
+  return collection.payee_line?.trim() || "(sila tetapkan akaun bayaran)";
+}
+
+/** Merge owner-typed `payee_names` with every `pay_accounts[].holder` and last 4 digits of `account_no` (Task 083). */
+export function effectivePayeeNames(
+  payeeNames: readonly string[],
+  payAccounts?: readonly PayAccount[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (val: string) => {
+    const clean = val.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+  for (const n of payeeNames) add(n);
+  for (const acc of payAccounts ?? []) {
+    if (acc.holder) add(acc.holder);
+    const digits = (acc.account_no ?? "").replace(/\D/g, "");
+    if (digits.length >= 4) add(digits.slice(-4));
+  }
+  return out;
+}
+
 /** Pure status list formatter for the WhatsApp group (uses editable `collection.template`). */
 export function statusText(
-  collection: Pick<KutipanCollectionView, "name" | "amount_sen" | "currency" | "due_day" | "payee_line" | "template">,
+  collection: Pick<KutipanCollectionView, "name" | "amount_sen" | "currency" | "due_day" | "payee_line" | "template"> & {
+    options?: Partial<Pick<CollectionOptions, "pay_accounts" | "send_qr">>;
+  },
   period: Pick<KutipanPeriodView, "period" | "due_date">,
   members: readonly KutipanMemberView[],
   payments: readonly KutipanPaymentView[],
@@ -237,7 +298,7 @@ export function statusText(
     .replace(/\{\{amount\}\}/g, formatMoney(collection.amount_sen, collection.currency))
     .replace(/\{\{due_day\}\}/g, String(collection.due_day))
     .replace(/\{\{list\}\}/g, listLines.length ? listLines.join("\n") : "(tiada ahli lagi)")
-    .replace(/\{\{payee_line\}\}/g, collection.payee_line || "(sila tetapkan akaun bayaran)")
+    .replace(/\{\{payee_line\}\}/g, formatPayeeLine(collection))
     .replace(/\{\{collected\}\}/g, formatMoney(collectedSen, collection.currency))
     .replace(/\{\{total\}\}/g, formatMoney(totalSen, collection.currency))
     .replace(/\{\{paid_count\}\}/g, String(paidCount))
@@ -406,8 +467,9 @@ export function matchReceipt(
     reasons.push("gambar resit sama sudah dihantar sebelum ini");
   }
 
-  // Payee match
-  if (!payeeMatches(extracted, collection.payee_names)) {
+  // Payee match (Task 083: merges payee_names with pay_accounts holders + last 4 digits)
+  const mergedPayees = effectivePayeeNames(collection.payee_names, collection.options?.pay_accounts);
+  if (!payeeMatches(extracted, mergedPayees)) {
     reasons.push(`penerima tidak sepadan (${extracted.recipient_name ?? "tiada nama"}${extracted.recipient_account_last4 ? ` •••${extracted.recipient_account_last4}` : ""})`);
   }
 
@@ -551,6 +613,7 @@ export interface UnpaidReminderItem {
   dueDate: string;
   payeeLine: string;
   merge: boolean;
+  qrUploadId?: string | null;
 }
 
 /** Build a friendly BM reminder DM (single or merged across multiple collections). */
