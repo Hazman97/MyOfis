@@ -110,6 +110,10 @@ export interface ToolContext {
   clipAttach(path: string, name: string, contentType: string, uploadId?: string | null): Promise<{ id: string; name: string; content_type: string; number: number }>;
   /** Ask the run's own model what some pictures show (thumbnails of a clip). "" when the model cannot see. */
   describeImages(paths: string[], prompt: string): Promise<string>;
+  /** Provider slug handling this run's LLM/vision calls (reported when personal photos are sent). */
+  providerName?: string;
+  /** Texts returned by web_search / web_fetch during this run (for 8-word copy checks). */
+  webTexts?: string[];
   /** Video Studio data through the hub: a source video's transcript, and Editor's edit options. */
   videoData(action: "transcript_get" | "transcript_put" | "suggestions" | "index_get" | "index_put" | "clips_get" | "clips_put" | "beats" | "image_gen_check" | "highlights_get" | "highlights_put", params: Record<string, unknown>): Promise<unknown>;
   /** Data a project's website shares with Agent Office (Kerani: bookings). */

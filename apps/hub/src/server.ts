@@ -32,6 +32,8 @@ import { GmailService } from "./gmail.ts";
 import { ServicesManager } from "./services.ts";
 import { OffsiteBackup } from "./offsiteBackup.ts";
 import { WhatsAppService } from "./whatsapp.ts";
+import { KutipanService } from "./kutipan.ts";
+import { createAdminCommandParser, createReceiptReader, createRunnerKutipanTransport } from "./kutipanAi.ts";
 import { Scheduler } from "./scheduler.ts";
 import { seed } from "./seed.ts";
 import { BUILTIN_SKILLS } from "@agent-office/agents";
@@ -92,6 +94,7 @@ export function startHub(
   hub.gmail = new GmailService(hub);
   hub.services = new ServicesManager(hub);
   hub.whatsapp = new WhatsAppService(hub);
+  hub.kutipan = new KutipanService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
   hub.offsiteBackup = new OffsiteBackup(hub, secrets);
   hub.boot();
@@ -103,6 +106,10 @@ export function startHub(
   const telegram = new TelegramBot(hub, integrations, config.telegramApiBase, config.secretsKey);
   telegram.start();
   hub.whatsapp.telegramFile = (path, name, caption) => telegram.sendFile(path, name, caption);
+  hub.kutipan.telegramNotify = (text) => telegram.notify(text).then(() => {});
+  hub.kutipan.transport = createRunnerKutipanTransport(hub);
+  hub.kutipan.readReceipt = createReceiptReader(hub);
+  hub.kutipan.parseAdminCommand = createAdminCommandParser(hub);
   hub.offsiteBackup.onFailure = (msg) => telegram.notify(msg).then(() => {});
   hub.publicHd = new PublicHd({
     dir: config.publicHdDir,
@@ -341,6 +348,27 @@ export function startHub(
   const gmailCron = new Cron("*/5 * * * *", { timezone: TIMEZONE, protect: true }, () => {
     void hub.gmail.pollInbox("owner").catch((err: Error) => console.error(`[hub] gmail poll failed: ${err.message}`));
   });
+  // Kutipan hourly reminders in 09:00–21:00 Asia/Kuala_Lumpur (Task 057)
+  const kutipanRemindCron = new Cron("0 9-21 * * *", { timezone: TIMEZONE, protect: true }, () => {
+    void hub.kutipan.runReminders().catch((err: Error) => console.error(`[hub] kutipan reminders failed: ${err.message}`));
+  });
+  // Kutipan 1st of month: create new periods eagerly + send monthly summaries (Task 057)
+  const kutipanMonthlyCron = new Cron("5 0 1 * *", { timezone: TIMEZONE, protect: true }, () => {
+    try {
+      hub.kutipan.ensureAllCurrentPeriods();
+    } catch (err) {
+      console.error(`[hub] kutipan period rollout failed: ${(err as Error).message}`);
+    }
+    void hub.kutipan.runMonthlySummaries().catch((err: Error) => console.error(`[hub] kutipan monthly summary failed: ${err.message}`));
+  });
+  // Kutipan daily 90-day receipt privacy purge at 03:30 KL (Task 057)
+  const kutipanPurgeCron = new Cron("30 3 * * *", { timezone: TIMEZONE, protect: true }, () => {
+    try {
+      hub.kutipan.purgeOldReceipts();
+    } catch (err) {
+      console.error(`[hub] kutipan purge failed: ${(err as Error).message}`);
+    }
+  });
 
   return {
     url: `http://${config.host}:${server.port}`,
@@ -360,6 +388,9 @@ export function startHub(
       evergreenCron.stop();
       rssCron.stop();
       gmailCron.stop();
+      kutipanRemindCron.stop();
+      kutipanMonthlyCron.stop();
+      kutipanPurgeCron.stop();
       scheduler.stop();
       releases.stop();
       telegram.stop();

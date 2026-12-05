@@ -40,6 +40,8 @@ export function makeToolContext(ctx: RunContext): ToolContext {
       return { ...a, number: attachments.findIndex((x) => x.id === a.id) + 1 };
     },
     describeImages: (paths, prompt) => describeImages(ctx, paths, prompt),
+    providerName: ctx.assignment.provider.slug,
+    webTexts: [],
     downloadAttachment: (id, dest) => ctx.downloadUpload(id, dest),
     uploadVideo: (path, name, render, contentType) => ctx.uploadVideo(path, name, render, contentType),
     renders: [],

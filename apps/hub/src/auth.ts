@@ -198,7 +198,7 @@ export function isAssistantDenied(method: string, apiSubPath: string): string | 
 /** Restricted fields on PATCH /api/agents/:id that the assistant may not change. */
 const ASSISTANT_FORBIDDEN_AGENT_FIELDS = ["provider", "runner_id", "tools", "permission_level"] as const;
 const ASSISTANT_FORBIDDEN_AGENT_CONFIG = [
-  "auto_publish", "auto_publish_daily_max", "tiktok_account", "clip_folder", "runtime", "external",
+  "auto_publish", "auto_publish_daily_max", "tiktok_account", "clip_folder", "photo_folder", "runtime", "external",
   "shell_allowlist", "read_paths", "http_allowlist",
 ] as const;
 

@@ -51,6 +51,7 @@ const blank = () => ({
   skills: "all" as "all" | string[],
   // TikTok-style agents: clip folder on the runner PC, and posting without approval
   clip_folder: "",
+  photo_folder: "",
   auto_publish: false,
   auto_publish_daily_max: 3,
   tiktok_account: "" as string,
@@ -112,6 +113,7 @@ function edit(a: Agent | null, external = false) {
       preferences: AgentPreferences.parse(a.config.preferences ?? {}),
       skills: a.config.skills ?? "all",
       clip_folder: a.config.clip_folder ?? "",
+      photo_folder: a.config.photo_folder ?? "",
       auto_publish: a.config.auto_publish ?? false,
       auto_publish_daily_max: a.config.auto_publish_daily_max ?? 3,
       tiktok_account: a.config.tiktok_account ?? "",
@@ -124,11 +126,11 @@ async function save() {
   error.value = "";
   saving.value = true;
   try {
-    const { shell_allowlist, read_paths, http_allowlist, max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder, auto_publish, auto_publish_daily_max, tiktok_account, external, slug, ...rest } = form;
+    const { shell_allowlist, read_paths, http_allowlist, max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder, photo_folder, auto_publish, auto_publish_daily_max, tiktok_account, external, slug, ...rest } = form;
     const existingMcp = editing.value && editing.value !== "new" ? (office.agents.find((a) => a.id === editing.value)?.config.mcp ?? []) : [];
     const body = {
       ...rest,
-      config: { shell_allowlist: lines(shell_allowlist), read_paths: lines(read_paths), http_allowlist: lines(http_allowlist), max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder: clip_folder.trim(), auto_publish, auto_publish_daily_max, tiktok_account: tiktok_account || null, external, mcp: existingMcp },
+      config: { shell_allowlist: lines(shell_allowlist), read_paths: lines(read_paths), http_allowlist: lines(http_allowlist), max_steps, max_run_minutes, max_run_tokens, runtime, self_review, preferences, skills, clip_folder: clip_folder.trim(), photo_folder: photo_folder.trim(), auto_publish, auto_publish_daily_max, tiktok_account: tiktok_account || null, external, mcp: existingMcp },
     };
     if (editing.value === "new") {
       const created = await api.createAgent({ ...body, slug, ...(external ? { kind: "external", provider: "external", model: "external" } : {}) });
@@ -464,6 +466,36 @@ const activity = (a: Agent) => (a.enabled ? (office.state.agents[a.id]?.activity
               <p class="text-[11px] text-faint leading-relaxed">
                 Drop videos here; a <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[10px] border border-line">music</code> folder inside holds royalty-free songs. Videos the agent may use with the <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[10px] border border-line">clip_library</code> tool.
               </p>
+            </div>
+
+            <!-- Photo folder sub-section (Pemilih Gambar; owner only) -->
+            <div class="space-y-1.5">
+              <div class="flex items-center gap-2">
+                <svg class="size-4 shrink-0 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+                  <circle cx="9" cy="9" r="2" />
+                  <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+                </svg>
+                <label for="ag-photo-folder" class="label text-xs font-semibold text-fg mb-0! cursor-pointer">
+                  Photo folder (on the runner PC)
+                </label>
+              </div>
+              <input
+                id="ag-photo-folder"
+                v-model="form.photo_folder"
+                class="input font-mono text-xs min-h-10"
+                placeholder="C:\Users\Hazman\Pictures\Kahwin"
+              />
+              <p class="text-[11px] text-faint leading-relaxed">
+                Originals here are never modified, renamed, or deleted. <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[10px] border border-line">photo_pick</code> copies the best shots into a new <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[10px] border border-line">Pilihan AI - …</code> folder and writes <code class="rounded bg-surface-2 px-1 py-0.5 font-mono text-[10px] border border-line">caption.txt</code>.
+              </p>
+              <div
+                v-if="form.photo_folder.trim() && !form.runner_id"
+                class="rounded-xl border border-signal/40 bg-signal-soft/30 px-3 py-2 text-xs text-signal"
+                role="alert"
+              >
+                Photo folder lives on one PC — pin a <b>Runner</b> above so this agent always runs on the PC that has your photos.
+              </div>
             </div>
 
             <!-- Default TikTok account for this agent's TikTok drafts (schedules and drafts can pick another) -->

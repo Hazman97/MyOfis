@@ -17,6 +17,7 @@
     "build": "bun run --cwd apps/web build",
     "test": "bun test",
     "typecheck": "tsc -p packages/shared && tsc -p packages/agents && tsc -p packages/tools && tsc -p apps/hub && tsc -p apps/runner && tsc -p apps/watchdog && bun run --cwd apps/web typecheck",
+    "verify": "bun scripts/verify.ts",
     "db:generate": "bun run --cwd apps/hub db:generate"
   },
   "devDependencies": {

@@ -74,6 +74,21 @@ function readWatchdogHeartbeat(dbPath: string): WatchdogHeartbeat | null {
   try {
     const raw = JSON.parse(readFileSync(file, "utf8")) as WatchdogHeartbeat;
     if (typeof raw?.checked_at !== "string") return null;
+    if (raw.memory !== undefined) {
+      const m = raw.memory as unknown as Record<string, unknown>;
+      const validMem =
+        m &&
+        typeof m === "object" &&
+        typeof m.commit_total_mb === "number" &&
+        typeof m.commit_free_mb === "number" &&
+        Array.isArray(m.top) &&
+        (m.level === "ok" || m.level === "low") &&
+        typeof m.checked_at === "string";
+      if (!validMem) {
+        const { memory: _drop, ...rest } = raw;
+        return rest;
+      }
+    }
     return raw;
   } catch {
     return null;

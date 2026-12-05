@@ -118,6 +118,8 @@ export const AgentConfig = z.object({
   skills: z.union([z.literal("all"), z.array(z.string().max(64)).max(500)]).default("all"),
   /** Folder of the owner's video clips on the runner PC (clip_library), e.g. C:\MyOfis\tiktok-clips. "" = none. */
   clip_folder: z.string().max(400).default(""),
+  /** Absolute folder on the runner PC with personal photos to curate (owner only; originals never modified). */
+  photo_folder: z.string().max(400).default(""),
   /** Bypass approval: drafts this agent saves are approved and posted at once (owner-only switch). */
   auto_publish: z.boolean().default(false),
   /** At most this many auto-published posts a day; more wait for approval as usual. */

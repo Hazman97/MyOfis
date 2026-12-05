@@ -13,6 +13,7 @@ export const router = createRouter({
     { path: "/approvals", name: "approvals", component: () => import("./views/ApprovalsView.vue") },
     { path: "/drafts", name: "drafts", component: () => import("./views/DraftsView.vue") },
     { path: "/post", name: "quick-post", component: () => import("./views/QuickPostView.vue") },
+    { path: "/kutipan", name: "kutipan", component: () => import("./views/KutipanView.vue") },
     { path: "/chat", name: "chat", component: () => import("./views/ChatView.vue") },
     { path: "/replay", name: "replay", component: () => import("./views/ReplayView.vue") },
     { path: "/agents", name: "agents", component: () => import("./views/AgentsView.vue") },

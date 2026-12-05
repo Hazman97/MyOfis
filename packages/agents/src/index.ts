@@ -24,6 +24,7 @@ import {
   socialManagerSchedule,
 } from "./socialManager.ts";
 import { SETIAUSAHA_PROMPT, setiausahaAgent, setiausahaSchedule } from "./setiausaha.ts";
+import { IG_CAPTION_SANTAI_SKILL, PHOTO_PICKER_PROMPT, photoPickerAgent } from "./photoPicker.ts";
 
 export { echoAgent, ECHO_SYSTEM_PROMPT } from "./echo.ts";
 export { pakGuardAgent, PAK_GUARD_PROMPT } from "./pakGuard.ts";
@@ -57,11 +58,14 @@ export {
   SOCIAL_CAPTIONS_MULTI_SKILL,
 } from "./socialManager.ts";
 export { setiausahaAgent, setiausahaSchedule, SETIAUSAHA_PROMPT } from "./setiausaha.ts";
+export { photoPickerAgent, PHOTO_PICKER_PROMPT, IG_CAPTION_SANTAI_SKILL } from "./photoPicker.ts";
 
 export interface BuiltinAgent {
   agent: AgentInput;
   /** Whether it needs a real LLM (seeded onto the first configured real provider). */
   needsLlm: boolean;
+  /** Optional preferred provider slug when seeding (e.g. `canopy-ai` for personal photos). */
+  preferredProvider?: string;
   /** Schedules created together with the agent (seeded disabled; the owner turns them on). */
   schedules?: (agentId: string) => ScheduleInput[];
   /** For an agent seeded earlier: tools/skills added once (the owner may remove them later), and older
@@ -100,6 +104,7 @@ export const BUILTIN_SKILLS: { name: string; content: string }[] = [
   { name: "tech-explainer-bm", content: techExplainerBmSkill.content },
   { name: "beat-montage-bm", content: BEAT_MONTAGE_BM_SKILL },
   { name: "social-captions-multi", content: SOCIAL_CAPTIONS_MULTI_SKILL },
+  { name: "ig-caption-santai", content: IG_CAPTION_SANTAI_SKILL },
 ];
 
 /** Seeded on first boot by slug; never overwrites owner edits. */
@@ -124,4 +129,5 @@ export const BUILTIN_AGENTS: BuiltinAgent[] = [
   { agent: notulisAgent, needsLlm: true },
   { agent: socialManagerAgent, needsLlm: true, schedules: (id) => [socialManagerSchedule(id)] },
   { agent: setiausahaAgent("mock", "mock-default"), needsLlm: true, schedules: (id) => [setiausahaSchedule(id)] },
+  { agent: photoPickerAgent, needsLlm: true, preferredProvider: "canopy-ai" },
 ];

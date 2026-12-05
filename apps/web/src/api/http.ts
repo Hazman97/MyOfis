@@ -541,7 +541,7 @@ export const api = {
     }>(`/links/stats?${q}`);
   },
   decideDraftSet: (setId: string, body: { decision: "approve" | "reject"; publish_at?: string | null; feedback?: string }) =>
-    request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number; empty_body_count?: number }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
+    request<{ drafts: ContentDraft[]; decided_count: number; past_time_count?: number; empty_body_count?: number; queue_failed_count?: number; queue_failed_reason?: string | null }>(`/drafts/sets/${encodeURIComponent(setId)}/decide`, { body }),
   retryRenderDraft: (draftId: string) =>
     request<{ job_id: string; draft: ContentDraft }>(`/drafts/${encodeURIComponent(draftId)}/retry-render`, { method: "POST" }),
   scheduleDraftSet: (setId: string, publish_at: string | null) =>
@@ -813,6 +813,35 @@ export const api = {
   deleteSchedule: (id: string) => request<{ ok: true }>(`/schedules/${id}`, { method: "DELETE" }),
   runScheduleNow: (id: string) => request<{ job_id: string }>(`/schedules/${id}/run-now`, { method: "POST" }),
 
+  // Task 057: Kutipan (WhatsApp monthly shared-payment collection bot)
+  kutipan: () =>
+    request<{
+      presets: { id: string; name: string; emoji: string }[];
+      collections: KutipanCollectionItem[];
+      deferred_messages: number;
+      whatsapp: WhatsAppView["status"];
+    }>("/kutipan"),
+  kutipanGroups: () =>
+    request<{ groups: { jid: string; subject: string; participants: { id: string; lid: string | null; phone: string | null; notify: string | null }[] }[] }>("/kutipan/groups"),
+  createKutipan: (body: Record<string, unknown>) => request<{ collection: KutipanCollectionItem }>("/kutipan/collections", { body }),
+  updateKutipan: (id: string, body: Record<string, unknown>) =>
+    request<{ collection: KutipanCollectionItem }>(`/kutipan/collections/${encodeURIComponent(id)}`, { method: "PATCH", body }),
+  deleteKutipan: (id: string) => request<{ ok: boolean }>(`/kutipan/collections/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  addKutipanMember: (colId: string, body: { name: string; phone?: string; lid?: string | null }) =>
+    request<{ member: KutipanMemberItem }>(`/kutipan/collections/${encodeURIComponent(colId)}/members`, { body }),
+  importKutipanMembers: (colId: string, members: { name: string; phone?: string; lid?: string | null }[]) =>
+    request<{ members: KutipanMemberItem[] }>(`/kutipan/collections/${encodeURIComponent(colId)}/members/import`, { body: { members } }),
+  removeKutipanMember: (colId: string, memberId: string) =>
+    request<{ ok: boolean }>(`/kutipan/collections/${encodeURIComponent(colId)}/members/${encodeURIComponent(memberId)}`, { method: "DELETE" }),
+  decideKutipanPayment: (colId: string, paymentId: string, body: { status: "paid" | "rejected" | "waived"; months?: number; note?: string }) =>
+    request<{ payment: KutipanPaymentItem }>(`/kutipan/collections/${encodeURIComponent(colId)}/payments/${encodeURIComponent(paymentId)}/decide`, { body }),
+  sendKutipanList: (colId: string) =>
+    request<{ action: string; message_id?: string | null }>(`/kutipan/collections/${encodeURIComponent(colId)}/send-list`, { method: "POST" }),
+  kutipanHistory: (colId: string) =>
+    request<{ history: { id: string; period: string; due_date: string; payments: (KutipanPaymentItem & { member_name: string; extracted?: Record<string, unknown> | null })[] }[] }>(
+      `/kutipan/collections/${encodeURIComponent(colId)}/history`,
+    ),
+
   approvals: (status: "pending" | "all" = "pending") => request<{ approvals: Approval[] }>(`/approvals?status=${status}`),
   decideApproval: (id: string, decision: "approved" | "rejected") =>
     request<{ ok: true }>(`/approvals/${id}/decide`, { body: { decision } }),
@@ -923,4 +952,56 @@ export interface WhatsAppView {
   numbers: { number: string; masked: string }[];
   sent_last_24h: number;
   recent: { id: string; type: string; title: string; status: string; created_at: string; source_job_id: string | null; notes: string[] }[];
+}
+
+export interface KutipanMemberItem {
+  id: string;
+  collection_id: string;
+  name: string;
+  phone: string;
+  masked_phone?: string;
+  lid: string | null;
+  active: boolean;
+  paid_until: string | null;
+}
+
+export interface KutipanPaymentItem {
+  id: string;
+  period_id: string;
+  member_id: string;
+  paid_by_member_id?: string | null;
+  status: "paid" | "pending_review" | "rejected" | "waived";
+  amount_sen: number;
+  paid_at: string | null;
+  ref_no: string | null;
+  receipt_upload_id: string | null;
+  receipt_hash: string | null;
+  confidence: number | null;
+  decided_by: "ai" | "admin";
+  note: string | null;
+}
+
+export interface KutipanCollectionItem {
+  id: string;
+  name: string;
+  group_jid: string;
+  amount_sen: number;
+  currency: string;
+  due_day: number;
+  payee_names: string[];
+  payee_line: string;
+  admins: string[];
+  template: string;
+  batch_minutes: number;
+  options: Record<string, unknown>;
+  enabled: boolean;
+  paused: boolean;
+  last_list_at?: string | null;
+  current_period: { id: string; period: string; due_date: string };
+  members: KutipanMemberItem[];
+  payments: KutipanPaymentItem[];
+  paid_count: number;
+  member_count: number;
+  pending_review_count: number;
+  preview_text: string;
 }

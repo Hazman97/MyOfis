@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,11 +31,26 @@ export function whatsappAvailable(): boolean {
 
 type Answer = { id: number; ok: boolean; error?: string; [k: string]: unknown };
 type StateEvent = { event: "state"; state: string; me?: string | null; qr?: string };
+export interface WaMessageEvent {
+  event: "message";
+  chat_jid: string;
+  is_group: boolean;
+  message_id: string;
+  message_key: Record<string, unknown>;
+  sender_phone: string | null;
+  sender_lid: string | null;
+  push_name: string | null;
+  text: string;
+  quoted_id: string | null;
+  media: { content_type: string; name: string; base64: string; size: number } | null;
+  ts: number;
+}
 
 /** The running worker (one per runner process). Tests replace it with `setWaWorkerFactory`. */
 export interface WaWorker {
   call(cmd: string, args?: Record<string, unknown>, timeoutMs?: number): Promise<Answer>;
   onState(fn: (s: StateEvent) => void): () => void;
+  onMessage?(fn: (m: WaMessageEvent) => void): () => void;
   readonly state: string;
   /** The bot's number, masked ("6012•••789"), once linked. */
   readonly me: string | null;
@@ -47,6 +62,7 @@ class NodeWaWorker implements WaWorker {
   #next = 1;
   #waiting = new Map<number, (a: Answer) => void>();
   #listeners = new Set<(s: StateEvent) => void>();
+  #msgListeners = new Set<(m: WaMessageEvent) => void>();
   state = "closed";
   me: string | null = null;
 
@@ -54,7 +70,13 @@ class NodeWaWorker implements WaWorker {
     mkdirSync(authDir, { recursive: true });
     this.#proc = Bun.spawn(["node", WORKER], {
       cwd: TOOLS_DIR,
-      env: { ...scrubbedEnv(), WA_AUTH_DIR: authDir },
+      env: {
+        ...scrubbedEnv(),
+        WA_AUTH_DIR: authDir,
+        ...(process.env.WA_AUTH_KEY || process.env.SECRETS_KEY
+          ? { WA_AUTH_KEY: process.env.WA_AUTH_KEY || process.env.SECRETS_KEY || "" }
+          : {}),
+      },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -65,7 +87,10 @@ class NodeWaWorker implements WaWorker {
       this.state = "closed";
       for (const [, resolve] of this.#waiting) resolve({ id: 0, ok: false, error: "the WhatsApp worker stopped" });
       this.#waiting.clear();
-      if (current === this) current = null;
+      if (current === this) {
+        current = null;
+        reviveLater();
+      }
     });
   }
 
@@ -97,6 +122,11 @@ class NodeWaWorker implements WaWorker {
       for (const fn of this.#listeners) fn(ev);
       return;
     }
+    if (msg.event === "message") {
+      const ev = msg as unknown as WaMessageEvent;
+      for (const fn of this.#msgListeners) fn(ev);
+      return;
+    }
     const a = msg as unknown as Answer;
     this.#waiting.get(a.id)?.(a);
     this.#waiting.delete(a.id);
@@ -124,6 +154,11 @@ class NodeWaWorker implements WaWorker {
     return () => this.#listeners.delete(fn);
   }
 
+  onMessage(fn: (m: WaMessageEvent) => void) {
+    this.#msgListeners.add(fn);
+    return () => this.#msgListeners.delete(fn);
+  }
+
   close() {
     try {
       (this.#proc.stdin as import("bun").FileSink).end();
@@ -136,32 +171,162 @@ class NodeWaWorker implements WaWorker {
 
 let current: WaWorker | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
-let factory: () => WaWorker = () => new NodeWaWorker(waAuthDir());
+let keepAlive = false;
+/** The last Kutipan allow-list from the hub: replayed into every newly started worker (057 re-review N4). */
+let lastAllowlist: Record<string, unknown> | null = null;
+const startHooks = new Set<(w: WaWorker) => void>();
+let reviveTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * The real worker uses the owner's linked bot session. Under `bun test` it must never start (found 2026-12-05:
+ * hub tests made the runner start it, fighting the live session → "stream errored out").
+ */
+function realWorker(): WaWorker {
+  if (process.env.NODE_ENV === "test" && !process.env.WA_ALLOW_REAL_IN_TESTS) {
+    throw new Error("the real WhatsApp worker is not started in tests: use setWaWorkerFactory with a fake");
+  }
+  return new NodeWaWorker(waAuthDir());
+}
+let factory: () => WaWorker = realWorker;
+
+/** The worker if one is running now; never starts one. */
+export function currentWaWorker(): WaWorker | null {
+  return current;
+}
+
+/** Remember the allow-list; it is sent to a worker when (and only when) one runs. */
+export function rememberWaAllowlist(args: Record<string, unknown>): void {
+  lastAllowlist = args;
+}
+
+/** Called with every newly started worker (the runner attaches its message bridge here). */
+export function onWaWorkerStart(fn: (w: WaWorker) => void): () => void {
+  startHooks.add(fn);
+  return () => startHooks.delete(fn);
+}
+
+/** A worker that died while keep-alive is on is started again after 30 s (057 re-review N4). */
+function reviveLater(): void {
+  if (!keepAlive || reviveTimer) return;
+  reviveTimer = setTimeout(() => {
+    reviveTimer = null;
+    if (keepAlive && !current) void ensureWaWorker().catch(() => reviveLater());
+  }, 30_000);
+  reviveTimer.unref?.();
+}
+
+/** Keep the WhatsApp worker alive (disables 10-min idle shutdown while any Kutipan collection is enabled). */
+export function setWaKeepAlive(enabled: boolean): void {
+  keepAlive = enabled;
+  if (keepAlive && idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  } else if (!keepAlive && current) {
+    idleLater();
+  }
+}
 
 /** Tests: use a fake worker. */
 export function setWaWorkerFactory(f: (() => WaWorker) | null): void {
   current?.close();
   current = null;
-  factory = f ?? (() => new NodeWaWorker(waAuthDir()));
+  keepAlive = false;
+  lastAllowlist = null;
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+  if (reviveTimer) {
+    clearTimeout(reviveTimer);
+    reviveTimer = null;
+  }
+  factory = f ?? realWorker;
 }
 
-/** The worker, started on first use; stays up IDLE_MS after the last use. */
-async function worker(): Promise<WaWorker> {
+/** The worker, started on first use; stays up IDLE_MS after the last use (unless keepAlive is on). */
+export async function ensureWaWorker(): Promise<WaWorker> {
   if (idleTimer) clearTimeout(idleTimer);
   if (!current) {
-    current = factory();
-    const started = await current.call("start", {}, 30_000);
-    if (!started.ok) throw new Error(started.error ?? "WhatsApp worker failed to start");
+    const w = factory();
+    current = w;
+    const started = await w.call("start", {}, 30_000);
+    if (!started.ok) {
+      if (current === w) current = null;
+      w.close();
+      throw new Error(started.error ?? "WhatsApp worker failed to start");
+    }
+    if (lastAllowlist) await w.call("set_allowlist", lastAllowlist, 10_000).catch(() => undefined);
+    for (const fn of startHooks) {
+      try {
+        fn(w);
+      } catch {
+        /* a hook must not break the worker */
+      }
+    }
   }
   return current;
 }
 
+const worker = ensureWaWorker;
+
 function idleLater() {
+  if (keepAlive) return;
   if (idleTimer) clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {
+    if (keepAlive) return;
     current?.call("stop", {}, 5_000).finally(() => current?.close());
   }, IDLE_MS);
   idleTimer.unref?.();
+}
+
+/** Persistent per-number/per-target rate limiter (survives worker/runner restarts). */
+export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20) {
+  const load = (): { global: number[]; byTarget: Record<string, number[]> } => {
+    try {
+      if (existsSync(filePath)) {
+        const raw = JSON.parse(readFileSync(filePath, "utf8"));
+        if (raw && typeof raw === "object") {
+          return {
+            global: Array.isArray(raw.global) ? raw.global.filter((n: unknown) => typeof n === "number") : [],
+            byTarget: raw.byTarget && typeof raw.byTarget === "object" ? raw.byTarget : {},
+          };
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return { global: [], byTarget: {} };
+  };
+
+  const prune = (st: { global: number[]; byTarget: Record<string, number[]> }, nowMs: number) => {
+    const cutoff = nowMs - 3_600_000;
+    st.global = st.global.filter((t) => t > cutoff);
+    for (const k of Object.keys(st.byTarget)) {
+      const kept = (st.byTarget[k] ?? []).filter((t) => t > cutoff);
+      if (kept.length) st.byTarget[k] = kept;
+      else delete st.byTarget[k];
+    }
+  };
+
+  return {
+    checkAndRecord(target: string, nowMs = Date.now()): { ok: boolean; error?: string } {
+      const st = load();
+      prune(st, nowMs);
+      if (st.global.length >= maxPerHour) {
+        return { ok: false, error: `rate limit reached (${maxPerHour}/hour)` };
+      }
+      const key = target.trim() || "global";
+      const hits = st.byTarget[key] ?? [];
+      if (hits.length >= maxPerHour) {
+        return { ok: false, error: `per-number rate limit reached (${maxPerHour}/hour)` };
+      }
+      st.global.push(nowMs);
+      st.byTarget[key] = [...hits, nowMs];
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, JSON.stringify(st), "utf8");
+      return { ok: true };
+    },
+  };
 }
 
 /** Wait until the worker reports `want` (or a final state), up to `ms`. */

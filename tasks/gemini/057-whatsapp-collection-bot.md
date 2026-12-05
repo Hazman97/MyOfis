@@ -79,7 +79,7 @@ runner `runtimes/vision.ts` (`describeImages`), `memoryContentProblem`, "Members
     Tarikh akhir: setiap 5hb
 
     1. Man (Valid till 5 Jan 27) ✅
-    2. Nurlis (Valid till 5 Dis 26) ✅
+    2. Nadia (Valid till 5 Dis 26) ✅
     3. Siti ⏳
     4. Mira ⏳
 

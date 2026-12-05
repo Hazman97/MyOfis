@@ -48,6 +48,7 @@ import type { GmailService } from "./gmail.ts";
 import type { ServicesManager } from "./services.ts";
 import type { OffsiteBackup } from "./offsiteBackup.ts";
 import type { WhatsAppService } from "./whatsapp.ts";
+import type { KutipanService } from "./kutipan.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
 import type { Integrations } from "./integrations.ts";
@@ -117,6 +118,7 @@ export class Hub {
   readonly #assignedAt = new Map<string, number>();
   readonly #offlineSince = new Map<string, number>();
   readonly #lastExternalCall = new Map<string, { callId: string; tool: string }>();
+  readonly #kutipanWaiters = new Map<string, (res: { ok: boolean; data?: unknown; error?: string }) => void>();
   #dispatching = false;
   /** Set by the server after construction. */
   integrations: Integrations | null = null;
@@ -146,6 +148,7 @@ export class Hub {
   services!: ServicesManager;
   offsiteBackup!: OffsiteBackup;
   whatsapp!: WhatsAppService;
+  kutipan!: KutipanService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
 
@@ -391,13 +394,22 @@ Error: ${r.error}` : ""}` });
     setId: string,
     workspaceId: string,
     input: { decision: "approve" | "reject"; publish_at?: string | null; post_now?: boolean; feedback?: string },
-  ): Promise<{ drafts: ContentDraft[]; decided_count: number; past_time_count: number; empty_body_count: number }> {
+  ): Promise<{
+    drafts: ContentDraft[];
+    decided_count: number;
+    past_time_count: number;
+    empty_body_count: number;
+    queue_failed_count: number;
+    queue_failed_reason: string | null;
+  }> {
     const all = this.content.listDraftsBySet(workspaceId, setId);
     if (!all.length) throw new HttpError(404, "draft set not found");
     const out: ContentDraft[] = [];
     let decidedCount = 0;
     let pastTimeCount = 0;
     let emptyBodyCount = 0;
+    let queueFailedCount = 0;
+    let queueFailedReason: string | null = null;
     const minFutureMs = Date.now() + 60_000;
     const maxFutureMs = Date.now() + 60 * 86_400_000;
     for (const d of all) {
@@ -414,9 +426,16 @@ Error: ${r.error}` : ""}` });
       }
       const canPub = this.canPublish(d);
       if (input.decision === "approve" && !input.publish_at && d.meta?.bulk_when === "queue" && canPub && input.post_now !== true) {
-        const queued = this.queueDraft(d.id, workspaceId);
-        decidedCount++;
-        out.push(queued);
+        try {
+          const queued = this.queueDraft(d.id, workspaceId);
+          decidedCount++;
+          out.push(queued);
+        } catch (err) {
+          // 073/074 leftover: queueDraft can throw (paused/no slots/full); leave pending and continue set.
+          queueFailedCount++;
+          queueFailedReason ??= (err as Error).message;
+          out.push(d);
+        }
         continue;
       }
       const rawCandidate = input.decision === "approve" && canPub ? (input.publish_at ?? d.meta?.proposed_publish_at ?? null) : null;
@@ -441,7 +460,14 @@ Error: ${r.error}` : ""}` });
         out.push(decided);
       }
     }
-    return { drafts: out, decided_count: decidedCount, past_time_count: pastTimeCount, empty_body_count: emptyBodyCount };
+    return {
+      drafts: out,
+      decided_count: decidedCount,
+      past_time_count: pastTimeCount,
+      empty_body_count: emptyBodyCount,
+      queue_failed_count: queueFailedCount,
+      queue_failed_reason: queueFailedReason,
+    };
   }
 
   /** Schedule (or clear schedule on) every draft in a set in `workspaceId`. */
@@ -790,6 +816,9 @@ Error: ${r.error}` : ""}` });
       }
     }
     this.dispatch();
+    if (hello.capabilities.programs?.includes("whatsapp")) {
+      void this.kutipan?.syncAllowlist().catch(() => {});
+    }
   }
 
   runnerDisconnected(conn: RunnerConn): void {
@@ -817,6 +846,14 @@ Error: ${r.error}` : ""}` });
       case "approval.poll":
         this.#answerPoll(conn, msg.approval_ids);
         return;
+      case "kutipan.res": {
+        const resolve = this.#kutipanWaiters.get(msg.req_id);
+        if (resolve) {
+          this.#kutipanWaiters.delete(msg.req_id);
+          resolve({ ok: msg.ok, data: msg.data, error: msg.error });
+        }
+        return;
+      }
       case "run.accepted":
       case "run.event":
       case "run.done":
@@ -830,6 +867,35 @@ Error: ${r.error}` : ""}` });
         this.#runMessage(conn, msg);
         return;
     }
+  }
+
+  /** Send a WhatsApp Kutipan transport command to an online runner with the `whatsapp` program. */
+  async sendKutipanCmd(
+    cmd: "set_allowlist" | "groups" | "send_text" | "edit_text" | "react" | "pin" | "keep_alive",
+    args: Record<string, unknown> = {},
+    timeoutMs = 25_000,
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    const online = [...this.conns.values()];
+    if (!online.length) return { ok: false, error: "no runner online" };
+    const rows = this.db.select({ id: runners.id, capabilities: runners.capabilities }).from(runners).all();
+    const capMap = new Map(rows.map((r) => [r.id, r.capabilities as RunnerCapabilities | null]));
+    const conn =
+      online.find((c) => capMap.get(c.runnerId)?.programs?.includes("whatsapp")) ??
+      online[0]!;
+
+    const reqId = newId("kcmd");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#kutipanWaiters.delete(reqId);
+        resolve({ ok: false, error: `kutipan command "${cmd}" timed out` });
+      }, timeoutMs);
+      timer.unref?.();
+      this.#kutipanWaiters.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      conn.send({ type: "kutipan.cmd", req_id: reqId, cmd, args });
+    });
   }
 
   #answerPoll(conn: RunnerConn, ids: string[]): void {

@@ -118,6 +118,7 @@ export const webFetchTool = defineTool({
     const raw = (await res.text()).slice(0, 2_000_000);
     const { title, text } = type.includes("html") ? htmlToText(raw, url.toString()) : { title: "", text: raw.replace(INVISIBLE_ALL, "") };
     const content = text.slice(0, i.max_chars);
+    if (ctx.webTexts) ctx.webTexts.push(`${title}\n${content}`);
     const warning = memoryContentProblem(content);
     return {
       ok: true,
@@ -147,6 +148,9 @@ export const webSearchTool = defineTool({
   describe: (i) => `search the web for "${i.query}"`,
   async execute(i, ctx) {
     const results = await ctx.webSearch(i.query, i.count);
+    if (ctx.webTexts) {
+      for (const r of results) ctx.webTexts.push(`${r.title} ${r.snippet}`);
+    }
     const flagged = results.filter((r) => memoryContentProblem(`${r.title} ${r.snippet}`)).length;
     return {
       ok: true,

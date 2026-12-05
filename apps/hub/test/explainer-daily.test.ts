@@ -821,4 +821,64 @@ describe("Task 074: Two-step daily infographic videos (script -> approve -> rend
     expect(created!.meta?.video_upload_id).toBe(up.id);
     expect(created!.self_check?.notes).toContain("Video HD gagal (ffmpeg exited 1)");
   });
+
+  test("11. Leftover 073/074 #2: cancelling a queued explainer_video job before it starts triggers afterExplainerVideoFailed (publish_error + Telegram hook)", async () => {
+    env = await createTestEnv({}, { zernioApiBase: `http://127.0.0.1:${fakeZernio.port}/api/v1` });
+    const db = env.hub.hub.db;
+    const proj = (await env.api("/api/projects", { body: { slug: "ev-cancel", name: "EV Cancel" } })).body.project;
+    const cikgu = db.select().from(agents).where(eq(agents.slug, "cikgu-tech")).get()!;
+    db.update(agents).set({ provider: "mock", model: "mock-script" }).where(eq(agents.id, cikgu.id)).run();
+
+    db.insert(contentDrafts)
+      .values({
+        id: "drf_ev_cancel",
+        workspace_id: "owner",
+        project_id: proj.id,
+        agent_id: cikgu.id,
+        run_id: "",
+        platform: "tiktok",
+        kind: "video_script",
+        title: SAMPLE_SCRIPT.topic,
+        body: "Skrip Cancel",
+        original_body: "Skrip Cancel",
+        status: "approved",
+        self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+        meta: {
+          post_type: "social",
+          excerpt: "",
+          tags: [],
+          event_date: "",
+          event_time: "",
+          location: "",
+          video_url: "",
+          cover_upload_id: null,
+          video_upload_id: null,
+          social_account: null,
+          images: [],
+          script: SAMPLE_SCRIPT,
+          fact_sheet: SAMPLE_SCRIPT.fact_sheet,
+          caption: "Cap\nSumber: Wi-Fi Alliance",
+          pillar: "tech",
+        },
+      })
+      .run();
+
+    const failedNotices: { draftId: string; reason: string }[] = [];
+    env.hub.hub.studio!.onExplainerVideoFailed = (draft, reason) => {
+      failedNotices.push({ draftId: draft.id, reason });
+    };
+
+    await env.api("/api/settings/pause", { body: { paused: true } });
+    const { job } = env.hub.hub.studio!.startExplainerVideo("drf_ev_cancel", "owner");
+    expect(job.status).toBe("queued");
+
+    // Cancel while still queued (no run started yet)
+    env.hub.hub.cancelJob(job.id, "dibatalkan sebelum mula");
+
+    const updated = env.hub.hub.content.draft("drf_ev_cancel")!;
+    expect(updated.publish_error).toContain("dibatalkan sebelum mula");
+    expect(failedNotices).toHaveLength(1);
+    expect(failedNotices[0]!.draftId).toBe("drf_ev_cancel");
+    expect(failedNotices[0]!.reason).toContain("dibatalkan sebelum mula");
+  });
 });

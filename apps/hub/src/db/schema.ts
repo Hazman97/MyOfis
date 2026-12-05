@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
-import type { AgentConfig, EditSuggestionsInput, PublishInfo, RenderInfo, SelfCheck, StoredHighlights, Transcript, TriggerConfig, WebPost } from "@agent-office/shared";
+import type { AgentConfig, CollectionOptions, EditSuggestionsInput, PublishInfo, ReceiptExtraction, RenderInfo, SelfCheck, StoredHighlights, Transcript, TriggerConfig, WebPost } from "@agent-office/shared";
 
 export interface ProjectPublish {
   url: string;
@@ -517,3 +517,100 @@ export const triggers = sqliteTable(
   },
   (t) => [index("triggers_ws_agent_idx").on(t.workspace_id, t.agent_id)],
 );
+
+/** Task 057: Kutipan (WhatsApp monthly shared-payment collection bot). */
+export const collections = sqliteTable(
+  "collections",
+  {
+    id: text("id").primaryKey(),
+    workspace_id: ws(),
+    name: text("name").notNull(),
+    group_jid: text("group_jid").notNull().default(""),
+    amount_sen: integer("amount_sen").notNull(),
+    currency: text("currency").notNull().default("MYR"),
+    due_day: integer("due_day").notNull().default(5),
+    cycle: text("cycle").notNull().default("monthly"),
+    payee_names: json<string[]>("payee_names").notNull().default(sql`'[]'`),
+    payee_line: text("payee_line").notNull().default(""),
+    admins: json<string[]>("admins").notNull().default(sql`'[]'`),
+    template: text("template").notNull().default(""),
+    batch_minutes: integer("batch_minutes").notNull().default(10),
+    status_msg_id: text("status_msg_id"),
+    last_list_msg_id: text("last_list_msg_id"),
+    last_list_at: text("last_list_at"),
+    options: json<CollectionOptions>("options").notNull().default(sql`'{}'`),
+    enabled: bool("enabled").notNull().default(true),
+    paused: bool("paused").notNull().default(false),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("collections_ws_idx").on(t.workspace_id, t.group_jid)],
+);
+
+export const collectionMembers = sqliteTable(
+  "collection_members",
+  {
+    id: text("id").primaryKey(),
+    collection_id: text("collection_id")
+      .notNull()
+      .references(() => collections.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    phone: text("phone").notNull().default(""),
+    lid: text("lid"),
+    active: bool("active").notNull().default(true),
+    paid_until: text("paid_until"),
+    paused_period: text("paused_period"),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("collection_members_col_idx").on(t.collection_id)],
+);
+
+export const collectionPeriods = sqliteTable(
+  "collection_periods",
+  {
+    id: text("id").primaryKey(),
+    collection_id: text("collection_id")
+      .notNull()
+      .references(() => collections.id, { onDelete: "cascade" }),
+    period: text("period").notNull(), // YYYY-MM
+    due_date: text("due_date").notNull(), // YYYY-MM-DD
+    summary_sent_at: text("summary_sent_at"),
+    nudge_sent_at: text("nudge_sent_at"),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [uniqueIndex("collection_periods_unique").on(t.collection_id, t.period)],
+);
+
+export const collectionPayments = sqliteTable(
+  "collection_payments",
+  {
+    id: text("id").primaryKey(),
+    period_id: text("period_id")
+      .notNull()
+      .references(() => collectionPeriods.id, { onDelete: "cascade" }),
+    member_id: text("member_id")
+      .notNull()
+      .references(() => collectionMembers.id, { onDelete: "cascade" }),
+    paid_by_member_id: text("paid_by_member_id"),
+    status: text("status", { enum: ["paid", "pending_review", "rejected", "waived"] }).notNull().default("pending_review"),
+    amount_sen: integer("amount_sen").notNull().default(0),
+    paid_at: text("paid_at"),
+    ref_no: text("ref_no"),
+    receipt_upload_id: text("receipt_upload_id"),
+    receipt_hash: text("receipt_hash"),
+    extracted: json<ReceiptExtraction | null>("extracted"),
+    confidence: real("confidence"),
+    decided_by: text("decided_by", { enum: ["ai", "admin"] }).notNull().default("ai"),
+    note: text("note"),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [
+    index("collection_payments_period_idx").on(t.period_id, t.member_id),
+    index("collection_payments_hash_idx").on(t.receipt_hash),
+  ],
+);
+
+/** Processed WhatsApp message IDs for Kutipan deduplication (unique PK prevents double-processing on reconnect). */
+export const kutipanProcessedMessages = sqliteTable("kutipan_processed_messages", {
+  message_id: text("message_id").primaryKey(),
+  processed_at: text("processed_at").notNull().default(now),
+});

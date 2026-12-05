@@ -18,7 +18,23 @@ import {
 import { aiSdkRuntime } from "./runtimes/aiSdk.ts";
 import { mockRuntime } from "./runtimes/mock.ts";
 import { directRuntime } from "./runtimes/direct.ts";
-import { TOOL_REGISTRY, comfyInstalled, hyperframesBinary, openchatcutToken, stopComfy, whatsappAvailable, whisperBinary, type ApprovalRequest, type ConsultAnswer } from "@agent-office/tools";
+import {
+  TOOL_REGISTRY,
+  comfyInstalled,
+  currentWaWorker,
+  ensureWaWorker,
+  onWaWorkerStart,
+  rememberWaAllowlist,
+  hyperframesBinary,
+  openchatcutToken,
+  setWaKeepAlive,
+  stopComfy,
+  whatsappAvailable,
+  whisperBinary,
+  type ApprovalRequest,
+  type ConsultAnswer,
+  type WaWorker,
+} from "@agent-office/tools";
 import { RunError, type AgentRuntime } from "./runtimes/types.ts";
 import { resolveOpenCode } from "./opencode/binary.ts";
 import { opencodeRuntime } from "./opencode/runtime.ts";
@@ -89,6 +105,10 @@ export class RunnerClient {
   readonly #log: (msg: string) => void;
   /** Resolves each time the hub sends `welcome`. */
   #onWelcome: (() => void) | null = null;
+  #waWorkerRef: WaWorker | null = null;
+  #waUnsubMsg: (() => void) | null = null;
+  #waUnsubState: (() => void) | null = null;
+  #waUnsubStart: (() => void) | null = null;
 
   constructor(opts: RunnerClientOptions) {
     this.#opts = opts;
@@ -101,6 +121,8 @@ export class RunnerClient {
 
   start(): Promise<void> {
     this.#stopped = false;
+    // a worker started by anything (071 send, a revive after a crash) gets the Kutipan message bridge
+    this.#waUnsubStart ??= onWaWorkerStart((w) => this.#attachWaBridge(w));
     const welcomed = new Promise<void>((resolve) => (this.#onWelcome = resolve));
     this.#connect();
     return welcomed;
@@ -113,6 +135,14 @@ export class RunnerClient {
     for (const r of this.#runs.values()) r.abort.abort(new Error("runner stopping"));
     this.#ws?.close(1000, "runner stopping");
     this.#ws = null;
+    this.#waUnsubMsg?.();
+    this.#waUnsubState?.();
+    this.#waUnsubMsg = null;
+    this.#waUnsubState = null;
+    this.#waWorkerRef = null;
+    this.#waUnsubStart?.();
+    this.#waUnsubStart = null;
+    setWaKeepAlive(false);
     await stopComfy();
   }
 
@@ -238,9 +268,94 @@ export class RunnerClient {
         waiting.resolve(msg.decision === "approved");
         return;
       }
+      case "kutipan.cmd":
+        void this.#handleKutipanCmd(msg.req_id, msg.cmd, msg.args);
+        return;
       case "error":
         this.#log(`hub error: ${msg.message}`);
         return;
+    }
+  }
+
+  #attachWaBridge(w: WaWorker): void {
+    if (this.#waWorkerRef === w) return;
+    this.#waUnsubMsg?.();
+    this.#waUnsubState?.();
+    this.#waWorkerRef = w;
+    const base = this.#opts.hubUrl.replace(/\/$/, "");
+    const headers = {
+      "content-type": "application/json",
+      authorization: `Bearer ${this.#opts.token}`,
+      ...this.#opts.extraHeaders,
+    };
+    this.#waUnsubMsg = w.onMessage
+      ? w.onMessage((ev) => {
+          void freshFetch(`${base}/api/runner/kutipan/incoming`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(ev),
+            timeoutMs: 30_000,
+          }).catch((e) => this.#log(`kutipan incoming forward failed: ${(e as Error).message}`));
+        })
+      : null;
+    let alertedLogout = false;
+    this.#waUnsubState = w.onState((ev) => {
+      if (ev.state === "logged_out" && !alertedLogout) {
+        alertedLogout = true;
+        void freshFetch(`${base}/api/runner/kutipan/state`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ state: "logged_out" }),
+          timeoutMs: 15_000,
+        }).catch(() => {});
+      } else if (ev.state === "open") {
+        alertedLogout = false;
+      }
+    });
+  }
+
+  async #handleKutipanCmd(
+    reqId: string,
+    cmd: "set_allowlist" | "groups" | "send_text" | "edit_text" | "react" | "pin" | "keep_alive",
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      if (cmd === "keep_alive") {
+        const enabled = Boolean(args.enabled);
+        setWaKeepAlive(enabled);
+        if (enabled) {
+          const w = await ensureWaWorker();
+          this.#attachWaBridge(w);
+        }
+        this.#sendRaw({ type: "kutipan.res", req_id: reqId, ok: true, data: { enabled } });
+        return;
+      }
+      // the allow-list is remembered and replayed into any worker that starts; it never starts one by itself
+      // (a hub sync on every reconnect used to start the bot session even with no collection enabled)
+      if (cmd === "set_allowlist") {
+        rememberWaAllowlist(args);
+        const running = currentWaWorker();
+        const ans: { ok: boolean; error?: string } = running ? await running.call(cmd, args, 25_000) : { ok: true };
+        this.#sendRaw({ type: "kutipan.res", req_id: reqId, ok: ans.ok, data: ans, ...(ans.error ? { error: ans.error } : {}) });
+        return;
+      }
+      const w = await ensureWaWorker();
+      this.#attachWaBridge(w);
+      const ans = await w.call(cmd, args, 25_000);
+      this.#sendRaw({
+        type: "kutipan.res",
+        req_id: reqId,
+        ok: ans.ok,
+        data: ans,
+        ...(ans.error ? { error: ans.error } : {}),
+      });
+    } catch (e) {
+      this.#sendRaw({
+        type: "kutipan.res",
+        req_id: reqId,
+        ok: false,
+        error: (e as Error).message,
+      });
     }
   }
 

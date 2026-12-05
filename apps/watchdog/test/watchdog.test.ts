@@ -53,6 +53,7 @@ describe("WatchdogRunner", () => {
           { name: "myofis-hub", status: "online", restarts: 1, errLogPath: null },
           { name: "myofis-runner", status: "online", restarts: 0, errLogPath: null },
         ],
+        readMemory: async () => null,
         now: () => clock,
       });
 
@@ -116,6 +117,7 @@ describe("WatchdogRunner", () => {
           { name: "myofis-hub", status: "online", restarts: 0, errLogPath: null },
           { name: "myofis-runner", status: "errored", restarts: 1, errLogPath: null },
         ],
+        readMemory: async () => null,
         now: () => clock,
       });
 
@@ -158,6 +160,7 @@ describe("WatchdogRunner", () => {
         telegramApiBase: `http://127.0.0.1:${tgSrv.port}`,
         getTelegram: () => ({ token: "123456:TESTTOKEN_ABCDEFGHIJKLMNOP", chatId: "999" }),
         pm2List: async () => [{ name: "myofis-hub", status: "errored", restarts: 3, errLogPath: errLog }],
+        readMemory: async () => null,
         now: () => clock,
       });
 
@@ -225,6 +228,7 @@ describe("WatchdogRunner", () => {
           restartedApps.push(apps);
           return true;
         },
+        readMemory: async () => null,
         now: () => clock,
       });
 
@@ -257,6 +261,186 @@ describe("WatchdogRunner", () => {
       expect(readdirSync(cacheDir)).toHaveLength(0);
       expect(existsSync(outsideFile)).toBe(true);
     } finally {
+      tgSrv.stop(true);
+    }
+  });
+
+  test("memory check runs every 5th check, alerts on 2 consecutive lows, suppresses spam, sanitizes paths, and sends recovery once", async () => {
+    const dir = makeTemp();
+    const sent: string[] = [];
+    const hubSrv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true }) });
+    const tgSrv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const body = (await req.json()) as { text?: string };
+        sent.push(body.text ?? "");
+        return Response.json({ ok: true, result: { message_id: sent.length } });
+      },
+    });
+
+    try {
+      let clock = Date.parse("2026-12-05T04:00:00Z");
+      const hbPath = join(dir, "watchdog.json");
+      let readCalls = 0;
+      const samples = [
+        // 1st low reading -> no alert
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 2_150,
+          ram_total_mb: 16_384,
+          ram_free_mb: 2_000,
+          top: [
+            { name: "C:\\Program Files\\WSA\\WsaClient.exe --secret=abc", mb: 13_926 },
+            { name: "vmmemWSA", mb: 5_530 },
+            { name: "chrome", mb: 2_048 },
+          ],
+        },
+        // 2nd low reading -> orange alert
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 2_000,
+          ram_total_mb: 16_384,
+          ram_free_mb: 1_900,
+          top: [
+            { name: "C:\\Program Files\\WSA\\WsaClient.exe --secret=abc", mb: 13_926 },
+            { name: "vmmemWSA", mb: 5_530 },
+            { name: "chrome", mb: 2_048 },
+          ],
+        },
+        // 3rd low reading within 30 min -> nothing
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 1_800,
+          ram_total_mb: 16_384,
+          ram_free_mb: 1_700,
+          top: [{ name: "WsaClient", mb: 14_000 }],
+        },
+        // 4 GB free after low -> hysteresis keeps level "low", no recovery
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 4_096,
+          ram_total_mb: 16_384,
+          ram_free_mb: 4_096,
+          top: [{ name: "WsaClient", mb: 10_000 }],
+        },
+        // Recovery (> 5 GB) -> green once
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 10_240,
+          ram_total_mb: 16_384,
+          ram_free_mb: 8_192,
+          top: [{ name: "chrome", mb: 2_048 }],
+        },
+        // Still ok -> no duplicate green
+        {
+          commit_total_mb: 32_768,
+          commit_free_mb: 12_288,
+          ram_total_mb: 16_384,
+          ram_free_mb: 9_000,
+          top: [{ name: "chrome", mb: 2_048 }],
+        },
+      ];
+
+      const wd = new WatchdogRunner({
+        hubUrl: `http://127.0.0.1:${hubSrv.port}`,
+        heartbeatPath: hbPath,
+        appNames: ["myofis-hub"],
+        telegramApiBase: `http://127.0.0.1:${tgSrv.port}`,
+        getTelegram: () => ({ token: "123456:TESTTOKEN_ABCDEFGHIJKLMNOP", chatId: "999" }),
+        pm2List: async () => [{ name: "myofis-hub", status: "online", restarts: 0, errLogPath: null }],
+        readMemory: async () => samples[readCalls++] ?? null,
+        now: () => clock,
+      });
+
+      const runFiveTicks = async () => {
+        let lastHb;
+        for (let i = 0; i < 5; i++) {
+          clock += 60_000;
+          lastHb = await wd.checkOnce();
+        }
+        return lastHb!;
+      };
+
+      // Checks 1..4 do not call readMemory; check 5 calls it once (1st low -> no alert)
+      const hb1 = await runFiveTicks();
+      expect(readCalls).toBe(1);
+      expect(sent).toHaveLength(0);
+      expect(hb1.memory?.level).toBe("low");
+
+      // Check 10 -> 2nd low -> orange alert, sanitized (no C:\ or --secret)
+      await runFiveTicks();
+      expect(readCalls).toBe(2);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toContain("🟠 PC hampir kehabisan memori:");
+      expect(sent[0]).toContain("WsaClient");
+      expect(sent[0]).toContain("WsaClient.exe /shutdown");
+      expect(sent[0]).not.toContain("C:\\");
+      expect(sent[0]).not.toContain("Program Files");
+      expect(sent[0]).not.toContain("--secret");
+
+      // Check 15 -> 3rd low within 30 min -> no spam
+      await runFiveTicks();
+      expect(sent).toHaveLength(1);
+
+      // Check 20 -> 4 GB free after low stays low (hysteresis)
+      const hbHyst = await runFiveTicks();
+      expect(hbHyst.memory?.level).toBe("low");
+      expect(sent).toHaveLength(1);
+
+      // Check 25 -> recovery -> green once
+      const hbRec = await runFiveTicks();
+      expect(hbRec.memory?.level).toBe("ok");
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toContain("🟢");
+
+      // Check 30 -> still ok -> no second recovery
+      await runFiveTicks();
+      expect(sent).toHaveLength(2);
+
+      const persisted = JSON.parse(readFileSync(hbPath, "utf8")) as { memory?: { level: string } };
+      expect(persisted.memory?.level).toBe("ok");
+    } finally {
+      hubSrv.stop(true);
+      tgSrv.stop(true);
+    }
+  });
+
+  test("readMemory returning null sends no alert and omits memory from heartbeat", async () => {
+    const dir = makeTemp();
+    const sent: string[] = [];
+    const hubSrv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true }) });
+    const tgSrv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const body = (await req.json()) as { text?: string };
+        sent.push(body.text ?? "");
+        return Response.json({ ok: true, result: {} });
+      },
+    });
+
+    try {
+      const hbPath = join(dir, "watchdog.json");
+      const wd = new WatchdogRunner({
+        hubUrl: `http://127.0.0.1:${hubSrv.port}`,
+        heartbeatPath: hbPath,
+        appNames: ["myofis-hub"],
+        telegramApiBase: `http://127.0.0.1:${tgSrv.port}`,
+        getTelegram: () => ({ token: "123456:TESTTOKEN_ABCDEFGHIJKLMNOP", chatId: "999" }),
+        pm2List: async () => [{ name: "myofis-hub", status: "online", restarts: 0, errLogPath: null }],
+        readMemory: async () => null,
+        memoryCheckEvery: 1,
+        now: () => Date.parse("2026-12-05T05:00:00Z"),
+      });
+
+      const hb = await wd.checkOnce();
+      expect(sent).toHaveLength(0);
+      expect(hb.memory).toBeUndefined();
+      const persisted = JSON.parse(readFileSync(hbPath, "utf8")) as Record<string, unknown>;
+      expect("memory" in persisted).toBe(false);
+    } finally {
+      hubSrv.stop(true);
       tgSrv.stop(true);
     }
   });

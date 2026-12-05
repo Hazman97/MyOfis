@@ -45,3 +45,4 @@ Claude's time is limited, so every task must come back with its own proof.
 ## Questions for the owner / Claude
 ```
 A task is **not done** if a check fails or a step was skipped without saying so.
+Finish every task with `bun run verify --task NNN`. Do not type totals by hand.

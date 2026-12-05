@@ -1140,12 +1140,13 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   }
 
   /** Members' agents run on the owner's PC: safe tools only, the AI SDK runtime, no pinned runner. */
-  function assertMemberAgent(tools: string[], config: { runtime?: string; auto_publish?: boolean; clip_folder?: string } | undefined, runnerId: string | null | undefined) {
+  function assertMemberAgent(tools: string[], config: { runtime?: string; auto_publish?: boolean; clip_folder?: string; photo_folder?: string } | undefined, runnerId: string | null | undefined) {
     assertMemberTools(tools);
     if (config?.runtime === "opencode") throw new HttpError(400, "the OpenCode runtime is for the owner's agents only");
     // posting without approval and folders on the owner's PC are the owner's to switch on
     if (config?.auto_publish) throw new HttpError(400, "only the owner can let an agent post without approval");
     if (config?.clip_folder) throw new HttpError(400, "clip folders are on the owner's PC: owner only");
+    if (config?.photo_folder) throw new HttpError(400, "photo folders are on the owner's PC: owner only");
     if (runnerId) throw new HttpError(400, "members cannot pick a runner");
   }
 
@@ -1311,6 +1312,8 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       decided_count: res.decided_count,
       past_time_count: res.past_time_count,
       empty_body_count: res.empty_body_count,
+      queue_failed_count: res.queue_failed_count,
+      queue_failed_reason: res.queue_failed_reason,
     });
   });
   api.post("/drafts/sets/:setId/schedule", async (c) => {
@@ -1736,6 +1739,67 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   });
   api.get("/whatsapp/jobs/:id", ownerOnly, (c) => c.json(hub.whatsapp.jobState(c.req.param("id"), W(c))));
 
+  // ---- Task 057: Kutipan (WhatsApp monthly shared-payment collection bot, room-scoped)
+  api.get("/kutipan", (c) => {
+    const isOwner = !memberOf(c);
+    const waRaw = hub.whatsapp.status();
+    const whatsapp = isOwner ? waRaw : { ...waRaw, qr: null, code: null };
+    return c.json({ ...hub.kutipan.list(W(c), new Date(), { isOwner }), whatsapp });
+  });
+  api.get("/kutipan/groups", async (c) =>
+    c.json({ groups: await hub.kutipan.listGroups(W(c), { isOwner: !memberOf(c) }) }),
+  );
+  api.post("/kutipan/collections", async (c) =>
+    c.json({ collection: await hub.kutipan.create(W(c), await c.req.json(), { isOwner: !memberOf(c) }) }, 201),
+  );
+  api.patch("/kutipan/collections/:id", async (c) =>
+    c.json({ collection: await hub.kutipan.update(W(c), c.req.param("id"), await c.req.json(), { isOwner: !memberOf(c) }) }),
+  );
+  api.delete("/kutipan/collections/:id", (c) => {
+    hub.kutipan.remove(W(c), c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  api.post("/kutipan/collections/:id/members", async (c) =>
+    c.json({ member: await hub.kutipan.addMember(W(c), c.req.param("id"), await c.req.json(), { isOwner: !memberOf(c) }) }, 201),
+  );
+  api.post("/kutipan/collections/:id/members/import", async (c) => {
+    const body = z.object({ members: z.array(z.unknown()).max(100) }).parse(await c.req.json());
+    return c.json({ members: await hub.kutipan.importMembers(W(c), c.req.param("id"), body.members, { isOwner: !memberOf(c) }) }, 201);
+  });
+  api.patch("/kutipan/collections/:id/members/:memberId", async (c) =>
+    c.json({ member: await hub.kutipan.updateMember(W(c), c.req.param("id"), c.req.param("memberId"), await c.req.json(), { isOwner: !memberOf(c) }) }),
+  );
+  api.delete("/kutipan/collections/:id/members/:memberId", (c) => {
+    hub.kutipan.removeMember(W(c), c.req.param("id"), c.req.param("memberId"));
+    return c.json({ ok: true });
+  });
+  api.post("/kutipan/collections/:id/payments/:paymentId/decide", async (c) => {
+    const body = z
+      .object({
+        status: z.enum(["paid", "rejected", "waived"]),
+        months: z.number().int().min(1).max(24).optional(),
+        for_next_month: z.boolean().optional(),
+        note: z.string().max(300).optional(),
+      })
+      .parse(await c.req.json());
+    return c.json({ payment: hub.kutipan.decidePayment(W(c), c.req.param("id"), c.req.param("paymentId"), body) });
+  });
+  api.post("/kutipan/collections/:id/send-list", async (c) => {
+    const col = hub.kutipan.list(W(c)).collections.find((x) => x.id === c.req.param("id"));
+    if (!col) throw new HttpError(404, "kutipan not found");
+    return c.json(await hub.kutipan.flushStatusList(col.id, Date.now(), true));
+  });
+  api.get("/kutipan/collections/:id/history", (c) => c.json({ history: hub.kutipan.history(W(c), c.req.param("id")) }));
+  api.get("/kutipan/collections/:id/export.csv", (c) => {
+    const csv = hub.kutipan.exportCsv(W(c), c.req.param("id"));
+    return new Response(csv, {
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": `attachment; filename="kutipan-${c.req.param("id")}.csv"`,
+      },
+    });
+  });
+
   // Legacy TikTok HD aliases
   api.get("/tiktok-hd", (c) => c.json({ items: hub.studio.tiktokHdList(W(c)) }));
   api.post("/videos/:id/tiktok-hd", async (c) => {
@@ -2115,6 +2179,50 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       })
       .parse(await c.req.json());
     hub.whatsapp.report(runner.id, body.run_id, body);
+    return c.json({ ok: true });
+  });
+
+  // Task 057: Runner -> Hub Kutipan incoming message & worker state bridge (guarded by runner token)
+  app.post("/api/runner/kutipan/incoming", async (c) => {
+    const header = c.req.header("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
+    if (!runner) throw new HttpError(401, "unauthorized");
+    const body = z
+      .object({
+        chat_jid: z.string().min(1).max(200),
+        is_group: z.boolean(),
+        message_id: z.string().max(200),
+        message_key: z.record(z.string(), z.unknown()).default({}),
+        sender_phone: z.string().max(40).nullable(),
+        sender_lid: z.string().max(120).nullable(),
+        push_name: z.string().max(120).nullable(),
+        text: z.string().max(4000).default(""),
+        quoted_id: z.string().max(200).nullable(),
+        media: z
+          .object({
+            content_type: z.string().max(100),
+            name: z.string().max(200),
+            base64: z.string().max(15_000_000),
+            size: z.number().int().nonnegative(),
+          })
+          .nullable(),
+        ts: z.number().default(() => Date.now()),
+      })
+      .parse(await c.req.json());
+    await hub.kutipan.handleIncoming(body);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/runner/kutipan/state", async (c) => {
+    const header = c.req.header("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
+    if (!runner) throw new HttpError(401, "unauthorized");
+    const body = z.object({ state: z.string().max(40) }).parse(await c.req.json());
+    if (body.state === "logged_out" && hub.kutipan.telegramNotify) {
+      await hub.kutipan.telegramNotify("⚠️ WhatsApp bot telah log keluar (logged_out). Buka Settings → Integrations → WhatsApp untuk paut semula.").catch(() => {});
+    }
     return c.json({ ok: true });
   });
 

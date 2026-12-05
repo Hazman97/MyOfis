@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
   WatchdogRunner,
+  defaultReadMemory,
   defaultTranspilerCacheDir,
   parseDotEnv,
   readTelegramFromDb,
@@ -44,6 +45,7 @@ const runner = new WatchdogRunner({
     return cachedTelegram;
   },
   transpilerCacheDir: defaultTranspilerCacheDir(),
+  readMemory: defaultReadMemory,
 });
 
 console.log(`[watchdog] watching http://127.0.0.1:${port}/api/health every ${intervalMs}ms (apps: ${appNames.join(", ")})`);

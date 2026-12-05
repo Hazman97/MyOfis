@@ -105,7 +105,13 @@ const STATE_BADGE: Record<"ok" | "warn" | "bad" | "off", string> = {
           v-for="item in data.items"
           :key="item.key"
           class="card flex flex-col justify-between gap-2.5 p-4"
-          :class="item.state === 'bad' && 'border-danger/40 bg-danger-soft/15'"
+          :class="
+            item.state === 'bad'
+              ? 'border-danger/40 bg-danger-soft/15'
+              : item.state === 'warn'
+                ? 'border-signal/40 bg-signal-soft/15'
+                : ''
+          "
         >
           <div class="flex items-start justify-between gap-2">
             <div class="flex min-w-0 items-center gap-2">

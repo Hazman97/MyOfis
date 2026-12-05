@@ -738,6 +738,9 @@ export class TelegramBot {
         if (res.empty_body_count > 0) {
           reply += `\n⚠️ ${res.empty_body_count} draf tanpa kapsyen dilangkau — tulis kapsyen dahulu di Drafts`;
         }
+        if (res.queue_failed_count > 0) {
+          reply += `\n⚠️ ${res.queue_failed_count} draf gagal masuk queue${res.queue_failed_reason ? ` (${res.queue_failed_reason})` : ""}`;
+        }
       }
     } catch (err) {
       reply = `Not changed: ${(err as Error).message}`;

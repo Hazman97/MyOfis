@@ -5,10 +5,11 @@ import { createGoogle } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { visionUsage } from "./vision.ts";
-import { generateText, isStepCount, streamText, tool, type LanguageModel, type StopCondition, type ToolSet } from "ai";
+import { generateText, isStepCount, streamText, tool, type LanguageModel, type ModelMessage, type StopCondition, type ToolSet } from "ai";
 import { AUTO_MODEL, AUTO_TRIES, MARKETING_JOB_TYPES, accountError, modelGroup, MEMORY_LIMITS, freshFetchImpl, modelCandidates, tolerantFetchImpl, memoryPromptSection, preferencesPrompt, type ProviderRuntimeConfig } from "@agent-office/shared";
 import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY, buildMcpTools, runTool } from "@agent-office/tools";
 import { Script, scriptedModel } from "./scripted.ts";
+import { DEFAULT_CHARS_PER_TOKEN, contextTokensFor, fitToContext, inputCharBudget, messagesChars, outputTokenCap, toolsChars } from "./contextBudget.ts";
 import { MessageStreamer, jobText } from "./text.ts";
 import { attachmentsOf, makeToolContext } from "./toolContext.ts";
 import type { AgentRuntime, RunContext, RunResult } from "./types.ts";
@@ -259,6 +260,9 @@ export const aiSdkRuntime: AgentRuntime = {
 
     // Photos the owner sent with a chat message go to the model as images (Publisher).
     const images = await loadImages(ctx);
+    // the model's real context window (null when the provider does not say): sizes the answer budget and the trim
+    let contextTokens: number | null = null;
+    const toolChars = toolsChars(tools as Record<string, { description?: string; inputSchema?: unknown }>);
     const promptText = `Job: ${job.title}\n\n<job_input>\n${jobText(ctx)}${filesNote(ctx)}\n</job_input>`;
     const start = (withImages: boolean) => {
       streamError = null;
@@ -266,15 +270,30 @@ export const aiSdkRuntime: AgentRuntime = {
         withImages && images.length
           ? { messages: [{ role: "user" as const, content: [{ type: "text" as const, text: promptText }, ...images.map((im) => ({ type: "file" as const, data: im.bytes, mediaType: im.type }))] }] }
           : { prompt: images.length ? `${promptText}\n(This model cannot see the photos: ask the owner what they show if it matters.)` : promptText };
+      const instructions = `${agent.system_prompt}\n${SAFETY_PREAMBLE}${projectsNote(ctx)}${contentNote(ctx)}${memoryNote(ctx)}${handoffNote(ctx)}${preferencesPrompt(agent.config.preferences)}`;
+      const maxOutputTokens = outputTokenCap(contextTokens);
+      const fixedChars = instructions.length + toolChars;
+      let charsPerToken = DEFAULT_CHARS_PER_TOKEN;
+      let sentChars = 0;
       return streamText({
         model: languageModel(provider, model, job.input),
-        instructions: `${agent.system_prompt}\n${SAFETY_PREAMBLE}${projectsNote(ctx)}${contentNote(ctx)}${memoryNote(ctx)}${handoffNote(ctx)}${preferencesPrompt(agent.config.preferences)}`,
+        instructions,
         ...input,
         tools,
         stopWhen: [isStepCount(agent.config.max_steps), budgetStop(runTokenLimit(agent.config.max_run_tokens, ctx.assignment.budget_left_tokens)), stuckStop(), repeatStop()],
         repairToolCall: repairForBridge(agent.tools) as never,
         abortSignal: ctx.signal,
-        maxOutputTokens: 8000,
+        maxOutputTokens,
+        // long tool loops: shorten old messages so small-context models (32k) keep working (contextBudget.ts)
+        prepareStep: ({ messages, steps }: { messages: ModelMessage[]; steps: readonly { usage?: { inputTokens?: number } }[] }) => {
+          // calibrate from the last step's real input tokens; only ever make the estimate stricter
+          const lastIn = steps.at(-1)?.usage?.inputTokens;
+          if (lastIn && sentChars) charsPerToken = Math.max(1.5, Math.min(charsPerToken, (sentChars / lastIn) * 0.95));
+          const maxInputChars = inputCharBudget(contextTokens, maxOutputTokens, charsPerToken);
+          const fitted = fitToContext<ModelMessage>(messages, { fixedChars, maxInputChars });
+          sentChars = fixedChars + messagesChars(fitted ?? messages);
+          return fitted ? { messages: fitted } : undefined;
+        },
         // with another model to fall back on, move on at once instead of retrying a used-up one
         ...(tryNo + 1 < candidates.length ? { maxRetries: 0 } : {}),
         onStepEnd: (s: unknown) => {
@@ -301,6 +320,7 @@ export const aiSdkRuntime: AgentRuntime = {
       out.flush(false);
     };
 
+    contextTokens = await contextTokensFor(provider, model);
     let result = start(true);
     await drain(result);
     // a model without vision usually fails before saying anything: try once more without the photos
@@ -328,6 +348,7 @@ export const aiSdkRuntime: AgentRuntime = {
       model = next;
       activeModels.set(ctx, model);
       stuckRun = 0;
+      contextTokens = await contextTokensFor(provider, model);
       result = start(images.length > 0);
       await drain(result);
     }

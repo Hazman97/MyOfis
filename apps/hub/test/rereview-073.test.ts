@@ -565,4 +565,58 @@ describe("Task 073: CHECKPOINT A re-review fixes (H1, M1-M5, L1, L3-L6)", () => 
     expect(verifyWebhookHmac("sec_073", ts, '{"ok":true}', sig).ok).toBe(true);
     expect(verifyWebhookHmac("sec_073", ts, '{"ok":false}', sig).ok).toBe(false);
   });
+
+  test("Leftover 073/074 #1: decideDraftSet catches queueDraft failure per draft, leaves it pending, and returns queue_failed_count + reason", async () => {
+    const { db, proj, tt } = await setupBase();
+    // Pause the queue for acc_tt_073 so queueDraft throws for the queued draft, while a non-queued draft in the same set still succeeds!
+    await env.api("/api/queues/acc_tt_073", {
+      method: "PUT",
+      body: { slots: [{ day: "daily", time: "10:00" }], paused: true },
+    });
+    const setId = "set_leftover_qfail";
+    const mk = (id: string, bulkWhen?: "queue") =>
+      db
+        .insert(contentDrafts)
+        .values({
+          id,
+          workspace_id: "owner",
+          project_id: proj.id,
+          agent_id: tt.id,
+          run_id: "",
+          platform: "tiktok",
+          kind: "video",
+          title: id,
+          body: `Kapsyen ${id}`,
+          original_body: `Kapsyen ${id}`,
+          status: "draft",
+          self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+          meta: {
+            post_type: "social",
+            excerpt: "",
+            tags: [],
+            event_date: "",
+            event_time: "",
+            location: "",
+            video_url: "",
+            cover_upload_id: null,
+            video_upload_id: null,
+            social_account: "acc_tt_073",
+            images: [],
+            set_id: setId,
+            ...(bulkWhen ? { bulk_when: bulkWhen } : { proposed_publish_at: new Date(Date.now() + 7_200_000).toISOString() }),
+          },
+        })
+        .run();
+
+    mk("drf_qf_1", "queue");
+    mk("drf_qf_2"); // scheduled future time -> succeeds even though queue is paused
+
+    const res = await env.api(`/api/drafts/sets/${setId}/decide`, { body: { decision: "approve" } });
+    expect(res.status).toBe(200);
+    expect(res.body.decided_count).toBe(1);
+    expect(res.body.queue_failed_count).toBe(1);
+    expect(res.body.queue_failed_reason).toContain("paused");
+    expect(env.hub.hub.content.draft("drf_qf_1")?.status).toBe("draft"); // left pending
+    expect(env.hub.hub.content.draft("drf_qf_2")?.status).toBe("approved"); // rest of set still succeeded
+  });
 });

@@ -33,9 +33,17 @@ the selling/customer items move to the end. Do the items **in this order**, one 
      (Claude re-checks Checkpoint A). No auto-posting to real accounts before this passes.~~ Done, reviewed and committed 2026-12-05 (Checkpoint A passed).
   3. **`057`** WhatsApp collection bot ("Kutipan", Netflix money), including all its "Update 2026-12-05" sections.
      Do the two leftovers at the top of 057 ("Leftovers from the 073/074 review") first → **stop**.
+  3b. Small ops items (owner's improvement list, 2026-12-05), after 057 is reviewed, in this order: **`076`**
+     `bun run verify` (use it to finish every later task) → **`075`** watchdog low-memory alert → **`078`** split
+     CLAUDE.md (a move, checked by a script) → **stop**.
+  3c. **`079`** photo picker: AI picks + copies to a new folder + caption.txt, no posting (owner request 2026-12-05) → **stop**.
+  3d. **`080`** 3D low-poly scenes for explainer videos, Phase A (owner request 2026-12-05) → **stop**. Big task:
+     build it in the order of its sections (schema → director → props → renderer → assembly → quality gate) and
+     write progress into `080-report.md` after each section, so a review can start part-way if needed.
   4. **`066`** affiliate centre → **stop**.
   5. **`044`** weekly autopilot → **stop**.
-  6. `045` post performance, then `046` comments/DM replies → **CHECKPOINT D**.
+  6. `045` post performance, then **`077`** performance feedback loop (needs 045 + 066), then `046` comments/DM
+     replies → **CHECKPOINT D**.
   7. Stage 7 (`062`, `061`) → **CHECKPOINT G**.
   8. Then `065`, `067`, `069` (Stage 8 without 066).
   9. Last (selling/customers, owner not doing this now): `059`, `058`, `060`.

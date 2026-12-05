@@ -3,6 +3,8 @@
  * item builders (task 063). Both `apps/watchdog` and `apps/hub` wire these functions.
  */
 
+import { fmtGb, sanitizeProcessName, type WatchdogMemoryHeartbeat } from "./watchdogMemory.ts";
+
 export type WatchdogStatus = "ok" | "down" | "crash_loop" | "recovered";
 
 export interface WatchdogSample {
@@ -19,6 +21,7 @@ export interface WatchdogHeartbeat {
   runner_ok: boolean;
   restarts: Record<string, number>;
   last_alert: string | null;
+  memory?: WatchdogMemoryHeartbeat;
 }
 
 export interface AlertState {
@@ -247,6 +250,24 @@ export function healthItems(input: HealthSnapshotInput, now = Date.now()): Healt
         ? `Heartbeat stale (${Math.round(ageMs / 60_000)}m old)`
         : `Hub ${input.watchdog.hub_ok ? "OK" : "DOWN"} · Runner ${input.watchdog.runner_ok ? "OK" : "OFF"} · ${totalRestarts} restarts`,
       since: input.watchdog.checked_at,
+    });
+  }
+
+  // 2b. Host memory (optional — present once watchdog samples memory)
+  if (input.watchdog?.memory) {
+    const m = input.watchdog.memory;
+    const topStr = m.top.length
+      ? ` · Top: ${m.top
+          .slice(0, 3)
+          .map((p) => `${sanitizeProcessName(p.name)} ${fmtGb(p.mb)}`)
+          .join(", ")}`
+      : "";
+    items.push({
+      key: "memory",
+      label: "Memory",
+      state: m.level === "low" ? "warn" : "ok",
+      detail: `${fmtGb(m.commit_free_mb)} commit free of ${fmtGb(m.commit_total_mb)}${topStr}`,
+      since: m.checked_at,
     });
   }
 

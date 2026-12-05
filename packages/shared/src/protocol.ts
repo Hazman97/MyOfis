@@ -92,6 +92,14 @@ export const RunnerToHub = z.discriminatedUnion("type", [
   }),
   /** After a reconnect: "what happened to these?" The hub answers with approval.decision for decided ones. */
   z.object({ type: z.literal("approval.poll"), approval_ids: z.array(z.string()) }),
+  /** Task 057: Runner reply to a Hub `kutipan.cmd` request. */
+  z.object({
+    type: z.literal("kutipan.res"),
+    req_id: z.string(),
+    ok: z.boolean(),
+    data: z.unknown().optional(),
+    error: z.string().optional(),
+  }),
 ]);
 export type RunnerToHub = z.infer<typeof RunnerToHub>;
 export type RunnerRunMessage = Extract<RunnerToHub, { seq: number }>;
@@ -196,6 +204,13 @@ export const HubToRunner = z.discriminatedUnion("type", [
     error: z.string().optional(),
   }),
   z.object({ type: z.literal("error"), message: z.string() }),
+  /** Task 057: Hub -> Runner WhatsApp Kutipan transport command. */
+  z.object({
+    type: z.literal("kutipan.cmd"),
+    req_id: z.string(),
+    cmd: z.enum(["set_allowlist", "groups", "send_text", "edit_text", "react", "pin", "keep_alive"]),
+    args: z.record(z.string(), z.unknown()).default({}),
+  }),
 ]);
 export type HubToRunner = z.infer<typeof HubToRunner>;
 
@@ -212,6 +227,13 @@ export const HubToWeb = z.discriminatedUnion("type", [
   z.object({ type: z.literal("event"), event: AgentEvent }),
   z.object({ type: z.literal("pong") }),
   z.object({ type: z.literal("error"), message: z.string() }),
+  /** Task 057: Hub -> Runner WhatsApp Kutipan transport command. */
+  z.object({
+    type: z.literal("kutipan.cmd"),
+    req_id: z.string(),
+    cmd: z.enum(["set_allowlist", "groups", "send_text", "edit_text", "react", "pin", "keep_alive"]),
+    args: z.record(z.string(), z.unknown()).default({}),
+  }),
 ]);
 export type HubToWeb = z.infer<typeof HubToWeb>;
 

@@ -45,6 +45,29 @@ export function pm2Binary(env: Record<string, string | undefined> = process.env)
   return env.PM2_BIN?.trim() || "pm2";
 }
 
+/** The PATH value of an env object, whatever its key case (Windows/PowerShell use `Path`). */
+export function envPathValue(env: Record<string, string | undefined>): string | undefined {
+  for (const [k, v] of Object.entries(env)) if (k.toUpperCase() === "PATH" && v) return v;
+  return undefined;
+}
+
+/**
+ * Resolve the PM2 binary to an absolute path before spawning. Bun.spawn only reads an upper-case `PATH` key from
+ * the env it is given, so under PowerShell/PM2 (key `Path`) a bare "pm2" failed with `ENOENT uv_spawn 'pm2'`
+ * (found 2026-12-05: the watchdog and the Services page could not list PM2 apps).
+ */
+export function resolvePm2Bin(
+  bin: string,
+  env: Record<string, string | undefined>,
+  which: (cmd: string, opts: { PATH: string }) => string | null = (cmd, opts) =>
+    (globalThis as unknown as { Bun: { which(c: string, o: { PATH: string }): string | null } }).Bun.which(cmd, opts),
+): string {
+  if (/[\\/]/.test(bin)) return bin;
+  const path = envPathValue(env);
+  if (!path) return bin;
+  return which(bin, { PATH: path }) ?? bin;
+}
+
 interface SpawnedProc {
   pid: number;
   stdout?: ReadableStream<Uint8Array> | number | null;
@@ -94,8 +117,8 @@ export async function runPm2(
   timeoutMs: number,
   opts: { bin?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<RunPm2Result> {
-  const bin = opts.bin ?? pm2Binary(opts.env);
   const cleanEnv = scrubbedPm2Env(opts.env);
+  const bin = resolvePm2Bin(opts.bin ?? pm2Binary(opts.env), cleanEnv);
   const safeCwd = cleanEnv.TEMP || cleanEnv.TMP || cleanEnv.USERPROFILE || cleanEnv.HOME || undefined;
   let proc: SpawnedProc;
   try {
@@ -152,8 +175,8 @@ export function spawnPm2Detached(
   args: string[],
   opts: { bin?: string; env?: Record<string, string | undefined> } = {},
 ): void {
-  const bin = opts.bin ?? pm2Binary(opts.env);
   const cleanEnv = scrubbedPm2Env(opts.env);
+  const bin = resolvePm2Bin(opts.bin ?? pm2Binary(opts.env), cleanEnv);
   const safeCwd = cleanEnv.TEMP || cleanEnv.TMP || cleanEnv.USERPROFILE || cleanEnv.HOME || undefined;
   const child = bunSpawn([bin, ...args], {
     cwd: safeCwd,

@@ -57,7 +57,7 @@ export function seed(db: Db, config: HubConfig, secrets: Secrets): void {
   }
 
   const llm = pickLlm(db);
-  for (const { agent: def, needsLlm, schedules: makeSchedules, upgrade } of BUILTIN_AGENTS) {
+  for (const { agent: def, needsLlm, preferredProvider, schedules: makeSchedules, upgrade } of BUILTIN_AGENTS) {
     const existing = db.select({ id: agents.id, workspace_id: agents.workspace_id, tools: agents.tools, system_prompt: agents.system_prompt, config: agents.config }).from(agents).where(eq(agents.slug, def.slug)).get();
     if (existing) {
       // new built-in tools: added once (a tool the owner removes later stays removed)
@@ -102,7 +102,8 @@ export function seed(db: Db, config: HubConfig, secrets: Secrets): void {
       continue;
     }
     const id = newId("agt");
-    const parsed = AgentInput.parse(needsLlm && llm ? { ...def, provider: llm.provider, model: llm.model } : def);
+    const chosenLlm = (preferredProvider ? pickLlmForProvider(db, preferredProvider) : null) ?? llm;
+    const parsed = AgentInput.parse(needsLlm && chosenLlm ? { ...def, provider: chosenLlm.provider, model: chosenLlm.model } : def);
     db.insert(agents).values({ ...parsed, id }).run();
     // a fresh agent already has its upgrade tools/skills: mark them, so one the owner removes is not added back
     for (const t of upgrade?.tools ?? []) db.insert(settings).values({ key: `seeded.tool.${def.slug}.${t}`, value: true }).onConflictDoNothing().run();
@@ -120,6 +121,20 @@ const DEFAULT_MODEL: Record<string, string> = {
   // Free and tool-capable; worked on 2026-10-16. Free models can be rate-limited (HTTP 429).
   openrouter: "nvidia/nemotron-3-super-120b-a12b:free",
 };
+
+function pickLlmForProvider(db: Db, slug: string): { provider: string; model: string } | null {
+  const p = db.select().from(providers).where(eq(providers.slug, slug)).get();
+  if (!p || !p.enabled) return null;
+  const existing = db
+    .select({ model: agents.model, enabled: agents.enabled })
+    .from(agents)
+    .where(eq(agents.provider, slug))
+    .all()
+    .find((a) => a.enabled && a.model);
+  if (existing) return { provider: slug, model: existing.model };
+  const model = p.models[0] ?? DEFAULT_MODEL[p.slug];
+  return model ? { provider: slug, model } : null;
+}
 
 /**
  * LLM for newly seeded agents: the provider + model most of the owner's agents

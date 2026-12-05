@@ -1,22 +1,36 @@
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { freemem, homedir, totalmem } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import {
   alertDue,
   assess,
+  formatMemoryAlert,
+  formatMemoryRecovery,
   freshFetch,
+  initialMemoryAlertState,
+  memoryAlertDue,
   parsePm2List,
   parseTranspilerCacheError,
+  parseWinMemory,
   redactString,
   selfHealDue,
   sourceExportsName,
   tailLines,
   type AlertState,
+  type MemoryAlertState,
+  type MemorySample,
   type WatchdogHeartbeat,
+  type WatchdogMemoryHeartbeat,
   type WatchdogSample,
 } from "@agent-office/shared";
-import { PM2_ACTION_TIMEOUT_MS, PM2_JLIST_TIMEOUT_MS, runPm2 } from "@agent-office/shared/node/pm2";
+import {
+  killProcessTree,
+  PM2_ACTION_TIMEOUT_MS,
+  PM2_JLIST_TIMEOUT_MS,
+  runPm2,
+  scrubbedPm2Env,
+} from "@agent-office/shared/node/pm2";
 import { Secrets } from "../../hub/src/crypto.ts";
 
 export interface Pm2AppInfo {
@@ -44,6 +58,9 @@ export interface WatchdogDeps {
   fetchImpl?: typeof freshFetch;
   pm2List?: () => Promise<Pm2AppInfo[] | null>;
   pm2Restart?: (apps: string[]) => Promise<boolean>;
+  readMemory?: () => Promise<MemorySample | null>;
+  /** Sample host memory every Nth check (default 5 = every 5 min at 1-min cadence). */
+  memoryCheckEvery?: number;
   readFileText?: (path: string) => string | null;
   getFileMtimeMs?: (path: string) => number | null;
   rmImpl?: (target: string) => void;
@@ -108,6 +125,77 @@ export async function defaultPm2Restart(apps: string[]): Promise<boolean> {
   return res.ok;
 }
 
+const MEMORY_READ_TIMEOUT_MS = 15_000;
+// Commit numbers come from the PerfOS counters, not Win32_OperatingSystem: on the owner's PC (pagefile on H:)
+// FreeVirtualMemorySize reads 0 MB while the counters show 5.5 GB free (checked 2026-12-05), which would send a
+// false 🟠 every 30 min. Values are converted to KB so parseWinMemory keeps its input shape.
+const WIN_MEMORY_PS_SCRIPT = [
+  "$os = Get-CimInstance Win32_OperatingSystem",
+  "$pm = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory",
+  "$top = @(Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 3 | ForEach-Object { @{ name = $_.ProcessName; mb = [math]::Round($_.PrivateMemorySize64 / 1MB) } })",
+  "@{ TotalVirtualMemorySize = [double]$pm.CommitLimit / 1KB; FreeVirtualMemorySize = [double]($pm.CommitLimit - $pm.CommittedBytes) / 1KB; TotalVisibleMemorySize = [double]$os.TotalVisibleMemorySize; FreePhysicalMemory = [double]$pm.AvailableBytes / 1KB; top = $top } | ConvertTo-Json -Compress -Depth 3",
+].join("; ");
+
+/**
+ * Sample host memory:
+ * - Windows: one hidden PowerShell call (`windowsHide: true`, argv, no shell, 15 s timeout, scrubbed env)
+ *   reading the PerfOS commit counters (+ total RAM from `Win32_OperatingSystem`) + top 3 processes by
+ *   `PrivateMemorySize64` (name + MB only).
+ * - Linux/macOS: `os.totalmem()` / `os.freemem()` only, no top list.
+ * Returns `null` on any failure (never throws).
+ */
+export async function defaultReadMemory(): Promise<MemorySample | null> {
+  if (process.platform !== "win32") {
+    try {
+      const totalMb = Math.round(totalmem() / (1024 * 1024));
+      const freeMb = Math.round(freemem() / (1024 * 1024));
+      if (!Number.isFinite(totalMb) || totalMb <= 0 || !Number.isFinite(freeMb) || freeMb < 0) {
+        return null;
+      }
+      return {
+        commit_total_mb: totalMb,
+        commit_free_mb: freeMb,
+        ram_total_mb: totalMb,
+        ram_free_mb: freeMb,
+        top: [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  let proc: ReturnType<typeof Bun.spawn> | null = null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    proc = Bun.spawn(
+      ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WIN_MEMORY_PS_SCRIPT],
+      {
+        windowsHide: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: scrubbedPm2Env(),
+      },
+    );
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (proc?.pid) killProcessTree(proc.pid);
+    }, MEMORY_READ_TIMEOUT_MS);
+
+    const [stdout, exitCode] = await Promise.all([
+      proc.stdout && typeof proc.stdout !== "number" ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.exited,
+    ]);
+    if (timedOut || exitCode !== 0) return null;
+    return parseWinMemory(stdout);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Default Bun runtime transpiler cache directory (`~/.bun/install/cache/@t@`). Never overridable via `.env`. */
 export function defaultTranspilerCacheDir(env: Record<string, string | undefined> = process.env): string {
   const home = env.USERPROFILE ?? env.HOME ?? homedir();
@@ -157,6 +245,9 @@ const RECENT_LOG_MS = 5 * 60_000;
 export class WatchdogRunner {
   #history: WatchdogSample[] = [];
   #alert: AlertState = { status: "ok", last_alert_at: null, down_since: null };
+  #memoryAlert: MemoryAlertState = initialMemoryAlertState();
+  #lastMemory: WatchdogMemoryHeartbeat | null = null;
+  #checkCount = 0;
   #lastHealAt: number | null = null;
   #lastAlertIso: string | null = null;
 
@@ -345,12 +436,43 @@ export class WatchdogRunner {
       }
     }
 
+    // Memory check: every 5th check (= every 5 min at 1-min cadence), advisory only (never kills).
+    this.#checkCount += 1;
+    const memEvery = Math.max(1, this.deps.memoryCheckEvery ?? 5);
+    if (this.#checkCount % memEvery === 0) {
+      let memSample: MemorySample | null = null;
+      try {
+        memSample = await (this.deps.readMemory ?? defaultReadMemory)();
+      } catch {
+        memSample = null;
+      }
+      if (memSample) {
+        const memDecision = memoryAlertDue(this.#memoryAlert, memSample, now);
+        this.#memoryAlert = memDecision.nextState;
+        this.#lastMemory = {
+          ...memSample,
+          level: memDecision.level,
+          checked_at: new Date(now).toISOString(),
+        };
+        if (memDecision.send) {
+          if (memDecision.kind === "low") {
+            await this.#sendTelegram(formatMemoryAlert(memSample));
+            this.#lastAlertIso = new Date(now).toISOString();
+          } else if (memDecision.kind === "recovered") {
+            await this.#sendTelegram(formatMemoryRecovery(memSample));
+            this.#lastAlertIso = new Date(now).toISOString();
+          }
+        }
+      }
+    }
+
     const heartbeat: WatchdogHeartbeat = {
       checked_at: new Date(now).toISOString(),
       hub_ok: hubOk,
       runner_ok: runnerOk,
       restarts,
       last_alert: this.#lastAlertIso,
+      ...(this.#lastMemory ? { memory: this.#lastMemory } : {}),
     };
     try {
       mkdirSync(dirname(this.deps.heartbeatPath), { recursive: true });

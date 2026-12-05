@@ -1,0 +1,96 @@
+# Video, Editor, Studio, Video HD & TikTok
+
+## Decisions taken beyond the spec (owner's "proceed kesemuanya" list, 2026-10-17)
+- **Editor / local video pipeline** (owner, 2026-10-17: "buat dulu tanpa login"; later the owner wants TikTok **API** posting instead of the browser agent). Guide: docs/video-editor.md.
+  - Videos are uploads too (`uploads.run_id`, migration 0007). They arrive in parts (`PUT /api/uploads/parts/:key?name&total&offset`, ≤ `UPLOAD_PART_BYTES` 32 MB) because Cloudflare refuses bodies over 100 MB. `UploadParts` (apps/hub/src/uploads.ts) handles them: a retried part is ignored, a gap answers 409. The limit is 2 GB.
+  - `fileResponse` serves uploads with Range (video seeking) and `?download=1`.
+  - Runner side: `downloadUpload` streams to a file; `uploadVideo` sends parts to `PUT /api/runner/uploads/parts/:key` (only agents with `video_edit`). The hub keeps a draft's `meta.video_upload_id` only if this run rendered that video or it is attached to the job.
+  - Tools in `packages/tools/src/video.ts`:
+    - `video_probe` (ffprobe + scene changes);
+    - `video_edit` (EditPlan → `buildEditArgs`, pure and tested; ASS captions via `captionsAss`; tries h264_nvenc first and falls back to libx264; progress shown as `agent.thinking`).
+    - Presets are in `packages/shared/src/video.ts`. ffmpeg runs without a shell, with a scrubbed env, and cwd = `<workspace>/media`.
+  - `save_draft(video)` takes a render or an attached video. `cover_photo` must be an image. Kind `video` was added. Attachment numbers are shared by photos and videos (`filesNote` lists them in the prompt); only images go to the model (max 4).
+  - A chat reply without files carries the thread's last files (`input.attachments_carried`). This also fixes Publisher losing the photo after asking a question.
+  - Telegram: `video`/`document` up to 20 MB (bot download limit). Video drafts are sent with `sendVideo` (≤ 50 MB) before the card.
+  - Editor cannot see frames (tool results with images would become huge text on OpenAI-compatible providers). Future: vision frames once the owner has a strong local model; music/voice-over; TikTok Content Posting API (needs a TikTok developer app + OAuth; unaudited apps post private-only) and YouTube Data API.
+
+## Decisions taken beyond the spec (Ketua, token health, files backup, 2026-10-18)
+- **Video Studio** (`/studio/:uploadId`, Stage 2 of the 2026-10-19 plan).
+  - **Stored plans.** `uploads.render` (migration 0008) stores `RenderInfo {plan, attachments}`:
+    - `video_edit` passes it to `ctx.uploadVideo`;
+    - the runner POSTs it to `/api/runner/uploads/:id/render` (only for its own run's upload).
+    - Older renders rebuild the plan from the run's `video_edit` tool_call; the owner's own clips start from a whole-video plan.
+    - `EditPlan`, `Clip`, `Caption` and `RenderInfo` now live in `packages/shared/src/video.ts`.
+  - **Render again** = job type `video_render` (`apps/hub/src/studio.ts`):
+    - it runs as the agent that made the video, else Editor;
+    - in `core.ts` it skips the provider, key and budget checks, gets only `["video_edit"]`, and prefers runners whose `programs` include ffmpeg;
+    - the runner runs `runtimes/direct.ts` (no LLM, 0 tokens);
+    - when done, `Studio.afterRender` → `Content.setDraftVideo` swaps the pending draft's video and emits the new **`draft.updated`** event (the reducer sets `pending_drafts[id].updated_at`; DraftsView reloads).
+  - **OpenCut** (owner's choice; it has no API yet):
+    - "Edit fully in OpenCut" downloads the video and opens opencut.app (`apps/web/src/opencut.ts`);
+    - "Use my own edit" uploads the export → `PATCH /api/drafts/:id/video`;
+    - `OpencutWatch` (`apps/hub/src/opencutWatch.ts`, `OPENCUT_API_BASE`) checks GitHub releases and the README's Editor API/MCP/headless lines once a day and sends changes to Telegram (`GET /api/opencut`). It never changes code.
+  - Gemini 010 polishes the studio UI.
+- **Editor hears speech** (owner chose option 1 of the 2026-10-19 research: whisper + a skill; Gemini 015 builds the UI in parallel).
+  - **whisper.cpp** b5130 / v1.9.4 CUDA 12.4 in `C:\whisper` (model `ggml-large-v3-turbo-q5_0.bin`), found by `whisperBinary()` / `whisperModel()` or `WHISPER_CPP` / `WHISPER_MODEL`; reported as program `whisper`.
+  - **Word times:** `-ml 1 -sow -ojf` gives word times, but they touch each other, and `-dtw` gave nothing in this mode. So `video_transcribe` also runs ffmpeg `silencedetect` (`Transcript.silences`).
+  - **Pure logic** in `packages/shared/src/transcript.ts`: `packTranscript`, `tightCuts` (fillers always cut; at most 80 clips, `EditPlan.clips` max 80), `subtitleCues` (follows cuts and speed).
+  - **Storage:** migration 0013 adds `uploads.transcript` and the table `edit_suggestions`.
+  - **Runner route** `POST /api/runner/video-data`: transcript_get / transcript_put / suggestions, only for files of the running job, gated by tool.
+  - **Tools:**
+    - `video_transcribe` (cached per upload);
+    - `suggest_edits` (2–4 options with full plans → the chat thread `suggestions` and `VideoInfo.suggestions`);
+    - `video_edit` `subtitles` → "Pop" ASS style.
+  - **Direct jobs:** `DIRECT_JOBS` (shared) = `video_render` → video_edit, `video_transcribe` → video_transcribe. No LLM; the Studio's Transcribe = `POST /api/videos/:id/transcribe`; `GET /api/videos` lists the room's videos.
+  - **Built-in upgrades:** `BuiltinAgent.upgrade` adds new tools once (`seeded.tool.<slug>.<tool>`) and replaces a prompt only if it equals an older built-in one. `BUILTIN_SKILLS` are written once (`seeded.skill.<name>`): `short-video-editing`.
+  - `spawn()` keeps the full stderr in `log`. Scene changes used the 4000-char tail before, a bug fixed here.
+- **TikTok agent** (owner request, 2026-10-19; plan in `~/.claude/plans/pasted-content-id-923a-agent-mellow-parrot.md`).
+  - **Clip folder:** `AgentConfig.clip_folder` (absolute path on the runner PC, owner only). Tool `clip_library` (`packages/tools/src/clips.ts`): list / pick / use, with an index file `.myofis-clips.json` in the folder.
+  - **Clip descriptions:** three ffmpeg thumbnails → `ToolContext.describeImages` (runner `runtimes/vision.ts`, the run's own provider; tokens added to the run; mock → "").
+  - **Picked clips are attached to the running job:**
+    - `PUT /api/runner/uploads/parts/:key?attach=1` (owner clip, `run_id` null) or `POST /api/runner/clips/attach` (already uploaded);
+    - the hub appends them to `job.input.attachments`;
+    - the runner pushes them into `ctx.attachments`, so they are "video N".
+  - **Music:** `EditPlan.music {track, volume_db}` from `<clip_folder>/music`, looped + trimmed + faded and `amix`ed under the clip sound in `buildEditArgs`.
+  - **save_draft:** `video: "last"` = the newest render.
+  - **Bypass approval:** `AgentConfig.auto_publish` + `auto_publish_daily_max` (owner only).
+    - `#draft` → `#autoPublish`: decide approve with feedback `AUTO_PUBLISHED`, then `afterApprove`; counts use a rolling 24 h.
+    - `hub.onAutoPublish` → Telegram "📤". Over the limit, the draft stays pending as usual.
+  - **Zernio** (`Social`, `social.tiktok.<project>` = key_enc + account):
+    - posting: `GET /accounts?platform=tiktok`, presign → PUT → `POST /posts publishNow` with `tiktokSettings` (privacy from creator-info; consent flags true);
+    - **207 = failed**;
+    - the link comes later via `resolveTikTokLinks()` (pending in `settings` `tiktok.pending.<draft>`, run by the 1-minute timer, for up to 30 min);
+    - `checkTokens` warns when the account needs reconnecting;
+    - `ZERNIO_API_BASE` is for tests.
+  - **Agent and schedule:** agent `tiktok` (seeded **disabled**, skills `tiktok-captions-bm` + `short-video-editing`), schedule `tiktok_post` 20:00 (off). Built-in skill `tiktok-captions-bm`. Guide: docs/tiktok-agent.md. Gemini 017 builds the TikTok card + the Agents block.
+- **Motion in renders** (owner: "less static, still automatic").
+  - **Ken Burns zoom:** `Clip.zoom` in/out = 12 % zoom with `scale=…:eval=frame,crop`.
+  - **Transitions:** `EditPlan.transition {type, seconds}` = xfade (fade/dissolve/slideleft/zoomin) + acrossfade. Each cut overlaps, so use `finishedSeconds` / `transitionSeconds` (shared); `subtitleCues` accounts for the overlap.
+  - **Caption animation:** `Caption.animation` = fade/pop as ASS tags (`ad`, `	` scale).
+  - Tested with a real render. Prompt upgrades: Editor V2 and TikTok V1 are replaced when unedited. Gemini 018 adds the studio controls.
+- **OpenChatCut** (owner wanted to watch the AI edit live; installed v0.2.17 on this PC, 2026-10-20).
+  - **Connection:** MCP is Streamable HTTP at `http://localhost:5199/api/external-mcp/mcp`. It needs `Authorization: Bearer <token>`: the app writes `~/.openchatcut/mcp-token`, or set `OPENCHATCUT_MCP_TOKEN`. Without it the server answers 403 "invalid request origin". It has 44 tools; render/export and manual approval need the editor page open.
+  - **Bridge:** `packages/tools/src/openchatcut.ts` (runner side; the token never leaves the PC). Tools:
+    - `openchatcut {tool, arguments}`: any MCP tool, or "tools/list"; deletes are refused;
+    - `openchatcut_import {video, editSessionId}`: a job file's local path → `import_asset`.
+    One MCP session per run (WeakMap on the ToolContext). Program `openchatcut` is detected by the token file.
+  - **Agent** `studio-pro` ("Studio Pro", `packages/agents/src/openchatcutEditor.ts`): edits in the app; the owner exports there and uses "Use my own edit" to bring it back. MP4 export is not available over MCP.
+- **Video HD (TikTok HD + WhatsApp HD + WhatsApp Status) + two TikTok agents + Storage** (owner, 2026-10-20; unified 2026-11-18).
+  - **Video HD** (`hdPlan()` in shared `video.ts`, pure, tested): one tool (`video_hd {video, target, mode}`), one job type (`video_hd`), one page (`/video-hd`, Work menu). Targets: **TikTok HD** (1080×1920, 30/60 fps, ≤30 Mbit/s, ≤280 MB), **WhatsApp HD** (keep orientation & aspect ratio with long edge ≤1280, 30 fps, ≤2.5 Mbit/s, AAC 128k, soft 64 MB warning), **WhatsApp Status** (720×1280 9:16 crop/blur, 30 fps, ≤2.5 Mbit/s, warning >60 s). Keeps `video_tiktok_hd`, `tiktokHdPlan()`, `tiktok_hd` job, and `/api/videos/:id/tiktok-hd` + `/api/tiktok-hd` + `/tiktok-hd` redirect working for compatibility.
+  - Direct jobs `video_hd` / `tiktok_hd` (no AI, 0 tokens): `POST /api/videos/:id/hd {targets, mode}`, `GET /api/video-hd` (`Studio.videoHd/videoHdList`). Web page **/video-hd**: multi-select target chips + mode → grouped results with warnings, Download, WhatsApp Document tip, or "Caption & post with TikTok Poster". Editor has both `video_hd` and `video_tiktok_hd` (upgrade).
+  - Fixed: `loudnorm` on an edit with no real sound made NaN and the AAC encoder failed (silent phone videos).
+  - **TikTok Poster** (`packages/agents/src/tiktokPoster.ts`, slug `tiktok-poster`): finished video → `video_tiktok_hd` → BM caption (skill tiktok-captions-bm) → `save_draft` (approve first; approving posts via Zernio).
+  - **Misi 1K** = the `tiktok` agent, prompt V3: grow to 1,000 followers (TikTok Shop affiliate, yellow basket) with rotating content pillars; one memory entry tracks followers + last pillars. Seeded name is "Misi 1K"; an older DB copy keeps its name until changed.
+  - **Settings → Storage** (`apps/hub/src/diskUsage.ts`, owner only): `GET /api/storage[?wait=1]` lists the office's places (DB, files, backups, briefs, skills, logs, run workspaces, OpenChatCut media, editor profile, whisper, agents' clip folders) with sizes (walked in the background, cached 60 s, 200k-entry cap); `POST /api/storage/open {key}` opens a listed place in the file manager of the hub PC (never a path from the request). Web: `views/StorageView.vue`.
+  - **Background mode:** `scripts/background.ps1` runs the hub + runner hidden (logs in `data/logs`), autostart via a Startup `.vbs`. PM2 on this PC is stuck (6 orphan daemons, `pm2` gets EPERM); killing them was blocked, so the owner should clear them himself if he wants PM2 back.
+  - Not done yet: Gemini task for the TikTok HD + Storage pages' polish; the owner has not tried them yet. Owner DB: `tiktok` renamed to "Misi 1K" (backup data/backups/before-misi1k-rename-20261020.db). Studio Pro montage paused (owner tired of it); its draft is safe.
+- **Public Video HD (`/video-hd/public`, task 038):** self-contained no-login HTML page + `/api/public/hd/*` routes registered before `app.route("/api", api)`. Uses `PUBLIC_HD_DIR` (`incoming/`, `out/`, `public-hd.db`), runs `ffmpeg` directly at priority 19 via shared `hdPlan()` + `buildHdArgs()`, enforces per-IP/daily/queue/storage limits + optional Turnstile, sweeps after 24 h, and writes zero rows to owner tables (`jobs`, `uploads`, `events`). Result files are served `inline` (Range) so the page's "▶ Tengok" player streams them; `?download=1` = attachment. Cloudflare: a **separate** Access Bypass app for the two paths, never a Bypass policy on the main MyOfis app. See `docs/public-video-hd.md`.
+- **Video HD all platforms (task 039):** extended `HdTarget` (`vertical`, `story`, `feed_4x5`, `square`, plus legacy `tiktok`, `whatsapp`, `whatsapp_status`) and added `SocialPlacement` / `PLACEMENT_TARGET` / `hdOutputsFor()` / `storyParts()` in `packages/shared/src/video.ts`. Shared formats produce one file labeled with `covers`; Story clips > 60 s auto-split into ≤ 60 s parts (`story_1..N`) using silence cut points within 5 s of the limit. Wired across `video_hd` tool (`placements`), `/video-hd`, `/video-hd/public` (`max_files`, default 4), and Editor/TikTok Poster prompt upgrades.
+
+## Decisions taken beyond the spec (later tasks)
+- **Brand watermark + intro/outro on videos (task 052):** `BrandKit.video` (`watermark { enabled, position, size_pct, opacity, margin_pct }`, `intro { enabled, seconds }`, `outro { enabled, seconds, text? }`), new `video_card` template in `packages/shared/src/design.ts`, `watermarkOverlaySpec()` + `hdPlan(..., brand)` in `packages/shared/src/video.ts`, and `buildHdArgs(..., brand)` in `packages/tools/src/video.ts` (overlay chain with TikTok ≥ 12% bottom safe zone on 9:16, intro/outro concat with silent audio, Story split outro only on last part, missing logo skips gracefully with warning). Applied via `video_hd(brand: true)`, Quick Post / Bulk "Letak logo" switch (default on when enabled in Brand Kit), and Video HD page checkbox; never on Public Video HD (`/video-hd/public`). Live 9:16 browser preview in Projects → Brand → Video card (`BriefPanel.vue`).
+- **Long video → many shorts + auto reframe (task 053):** `packages/shared/src/highlights.ts` (`candidateWindows`, `snapModelHighlights`, `pickHighlights`), `packages/shared/src/reframe.ts` (`cropPath`, `buildCropXExpr`), `Clip.reframe` piecewise-linear ffmpeg `crop` in `buildEditArgs`, `uploads.highlights` JSON column (migration `0015_uploads_highlights.sql`), Node worker `{mode:"faces"}` (YuNet MIT ONNX with SHA-256 check; graceful fallback to centre crop when runtime/model missing; `assets/models/LICENSES`), `find_highlights` + `make_shorts` tools (`packages/tools/src/highlights.ts`), and Video Studio "Jadikan shorts" panel (`POST /api/videos/:id/highlights`, `POST /api/videos/:id/shorts`).
+- **Daily infographic videos, two-step approval (task 074, reviewed 2026-12-05).** Guide: docs/edge-tts.md (Edge TTS, GPL-3.0 server used over local HTTP only, owner sets it up).
+  - Cikgu Tech (slug `cikgu-tech`, display "Cikgu Info", prompt V2) runs job `explainer_daily` (19:00 KL, seeded off, `input.tiktok_account`). It gets no render tools and ends with `save_script_draft` → draft kind **`video_script`** (`meta.script`, `fact_sheet`, `caption`, `pillar`, `script_round`). `save_script_draft` forces `pasted: false` and runs `validateExplainerFacts(script, {extraText: caption})` (numbers ↔ fact sheet, trend = 2 domains ≤ 7 days, money/health/blocked-topic wording, caption ends with `Sumber:`).
+  - `video_script` drafts can never be posted: `canPublish`/`canPost` are false and `social.post` refuses them. Approve → one direct job `explainer_video` (`explainer_render` → `video_hd` vertical, brand) → a `video` draft with `bulk_when: "queue"`; approving that queues it. Reject with feedback (web or a Telegram reply to the script card, map persisted in `settings` `telegram.script_cards`) → a revision run, max 3 rounds. Retry render only for approved scripts with no active job.
+  - **`meta.bulk_when`** (`queue` | `daily`) is the one approve-time posting intent, shared with 073's bulk AI-caption sets: single, set and Telegram approval queue it (or use the planned `proposed_publish_at`) instead of posting now.

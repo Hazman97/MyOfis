@@ -56,3 +56,10 @@ Measured on this Windows PC (median of 5 runs after warm-up, `bun -e "import './
 - `/services` — list PM2 apps with status emojis and restart counts.
 - `/svcstart <name>`, `/svcstop <name>`, `/svcrestart <name>` — reply with an HMAC-signed confirmation button (only for apps enabled in **Services → Settings**; `/start` remains the chat-id setup command). Stopping `myofis-hub` is refused; restarting `myofis-hub` confirms the Telegram offset first to prevent a restart loop.
 
+## Low-memory early warning (Task 075)
+- Every 5th check (= every 5 minutes at the default 60 s cadence), the watchdog reads host commit memory and (on Windows) the top 3 processes by private memory (`Win32_OperatingSystem` + `Get-Process` via a hidden PowerShell call with 15 s timeout and scrubbed env; process name + MB only, never paths or command lines). On Linux/macOS it falls back to `os.totalmem()` / `os.freemem()` with no process list.
+- **Thresholds & hysteresis:** `low` when free commit memory is `< 3 GB` (`3072 MB`) or `< 10%` of the commit limit; returns to `ok` only above `5 GB` (`5120 MB`).
+- **Alerts:** sends one 🟠 Telegram warning after **2 consecutive `low` readings**, at most once per 30 minutes while it stays low, and one 🟢 recovery message when back to `ok`. Names the top 3 processes and includes the `WsaClient.exe /shutdown` hint only when the top process starts with `Wsa` or `vmmemWSA`. The watchdog **never** kills any process.
+- **Heartbeat & `/health`:** saved under `memory` in `data/watchdog.json` (optional so old heartbeats still parse) and shown as a **Memory** card on `/health` (turns amber when `level === "low"`).
+
+

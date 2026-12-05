@@ -18,6 +18,7 @@ import { analyzeTrackBeats, montagePlanTool, musicBeatsTool } from "./beats.ts";
 import { explainerRenderTool } from "./explainer.ts";
 import { designRenderTool, embedBrandFontsCss, renderHtmlToPng } from "./design.ts";
 import { whatsappLinkTool, whatsappSendTool } from "./whatsapp.ts";
+import { PHOTO_TOOLS, photoCaptionSaveTool, photoFfmpegStats, photoPickTool, resolvePhotoTarget } from "./photos.ts";
 import { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPaths, imageGenerateTool, killComfyNow, stopComfy } from "./comfy.ts";
 import { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
 import { GMAIL_TOOLS } from "./gmail.ts";
@@ -77,7 +78,22 @@ export { ComfyManager, cleanupStaleComfy, comfyInstalled, comfyManager, comfyPat
 export { detectFacesWithWorker, findHighlightsTool, makeShortsTool, parseScoredHighlightsJson } from "./highlights.ts";
 export { McpHttpClient, buildMcpTools, type McpListedTool } from "./mcp.ts";
 export { withGpuLock } from "./gpuLock.ts";
-export { setWaWorkerFactory, waAuthDir, whatsappAvailable, whatsappLinkTool, whatsappSendTool, type WaWorker } from "./whatsapp.ts";
+export {
+  createPersistentWaRateLimiter,
+  currentWaWorker,
+  ensureWaWorker,
+  onWaWorkerStart,
+  rememberWaAllowlist,
+  setWaKeepAlive,
+  setWaWorkerFactory,
+  waAuthDir,
+  whatsappAvailable,
+  whatsappLinkTool,
+  whatsappSendTool,
+  type WaMessageEvent,
+  type WaWorker,
+} from "./whatsapp.ts";
+export { PHOTO_TOOLS, photoCaptionSaveTool, photoFfmpegStats, photoPickTool, resolvePhotoTarget } from "./photos.ts";
 
 /** Every tool an agent can be granted, by name. Agents list the names they may use in `agents.tools`. */
 export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(
@@ -116,6 +132,7 @@ export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(
     ...GMAIL_TOOLS,
     whatsappLinkTool,
     whatsappSendTool,
+    ...PHOTO_TOOLS,
   ].map((t) => [t.name, t as unknown as ToolDef]),
 );
 

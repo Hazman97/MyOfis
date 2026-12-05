@@ -88,6 +88,9 @@ async function decideSet(setId: string, decision: "approve" | "reject") {
     if (decision === "approve" && (res.empty_body_count ?? 0) > 0) {
       notices.push(`${res.empty_body_count} draf tanpa kapsyen dilangkau — tulis kapsyen dahulu.`);
     }
+    if (decision === "approve" && (res.queue_failed_count ?? 0) > 0) {
+      notices.push(`${res.queue_failed_count} draf gagal masuk queue${res.queue_failed_reason ? ` (${res.queue_failed_reason})` : ""}.`);
+    }
     if (notices.length) setNotice.value = notices.join(" ");
     await load();
   } catch (e) {

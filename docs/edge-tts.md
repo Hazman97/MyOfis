@@ -20,13 +20,29 @@ cd C:\Tools
 git clone https://github.com/travisvn/openai-edge-tts.git
 cd openai-edge-tts
 
-# Pin to a reviewed commit (replace with the commit SHA you verified on GitHub)
-git log -n 1 --oneline
+# Pin to the commit Claude reviewed on 2026-12-05
+git checkout edaed2afd2cdedcc4648380185d8d7cf7a1eee97
 
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install flask==3.1.0 gevent==24.11.1 python-dotenv==1.0.1 edge-tts==7.2.0 emoji==2.14.1
+pip install flask==3.1.0 gevent==24.11.1 python-dotenv==1.0.1 edge-tts==7.4.2 emoji==2.14.1
+```
+
+- Use `edge-tts` 7.4.2 or newer. Microsoft refuses 7.2.0 (websocket HTTP 403, old `Sec-MS-GEC-Version`).
+  When that happens again, run `pip install --upgrade edge-tts` in the venv and update the pin here.
+- Upstream `server.py` always binds `0.0.0.0` and ignores `HOST`. Start it through this launcher instead, saved as
+  `C:\Tools\openai-edge-tts\serve_local.py`, so it listens on `127.0.0.1:5050` only:
+
+```python
+# MyOfis launcher: serve the upstream app on loopback only (upstream server.py binds 0.0.0.0).
+import os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "app"))
+os.chdir(HERE)
+from gevent.pywsgi import WSGIServer
+from server import app, PORT
+WSGIServer(("127.0.0.1", PORT), app).serve_forever()
 ```
 
 ## 2. Configure `.env` (Loopback + Own API Key)
@@ -35,7 +51,6 @@ Create `C:\Tools\openai-edge-tts\.env`:
 
 ```env
 API_KEY=change-this-to-a-long-random-secret
-HOST=127.0.0.1
 PORT=5050
 DEFAULT_VOICE=ms-MY-YasminNeural
 DEFAULT_RESPONSE_FORMAT=mp3
@@ -47,15 +62,21 @@ DEFAULT_SPEED=1.0
 
 ## 3. Run Under PM2 & Add to MyOfis Services
 
-Start it with PM2 using the venv Python directly:
+Add it to the PM2 ecosystem file (on the owner's PC: `C:\Users\Hazman\ecosystem.config.js`, started at boot by
+`pm2-startup.ps1`):
 
-```powershell
-pm2 start C:\Tools\openai-edge-tts\app\server.py `
-  --name edge-tts `
-  --interpreter C:\Tools\openai-edge-tts\.venv\Scripts\python.exe `
-  --cwd C:\Tools\openai-edge-tts
-pm2 save
+```js
+{
+  name: "edge-tts",
+  cwd: "C:/Tools/openai-edge-tts",
+  script: "serve_local.py",
+  interpreter: "C:/Tools/openai-edge-tts/.venv/Scripts/python.exe",
+  env: { PATH: "C:\\ffmpeg\\bin;" + process.env.PATH },
+}
 ```
+
+The owner's PM2 daemon runs elevated, so to start it before the next boot use an **admin** PowerShell:
+`pm2 start C:\Users\Hazman\ecosystem.config.js --only edge-tts; pm2 save`
 
 Add `edge-tts` to the Services allow-list in **System → Services** (example):
 
