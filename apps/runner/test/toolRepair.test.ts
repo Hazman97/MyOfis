@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { TOOL_REGISTRY } from "@agent-office/tools";
 
 const saveScriptDraftTool = TOOL_REGISTRY.save_script_draft!;
-import { cutText, describeIssues, fitTooBig, balanceBrackets, fitNearOption, looseJsonCandidates, looseJsonParse, repairInvalidInput, stripValueEcho } from "../src/runtimes/toolRepair.ts";
+import { cutText, describeIssues, fitTooBig, balanceBrackets, fitNearOption, mergePatch, looseJsonCandidates, looseJsonParse, repairInvalidInput, stripValueEcho } from "../src/runtimes/toolRepair.ts";
 
 const tools = { save_script_draft: { inputSchema: saveScriptDraftTool.input } };
 const err = { name: "AI_InvalidToolInputError" };
@@ -62,7 +62,7 @@ test("URLs are never cut; other problems come back as a short field list without
   } catch (e) {
     message = (e as Error).message;
   }
-  expect(message).toContain("fix ONLY these fields");
+  expect(message).toContain("WHOLE input");
   expect(message).toContain("script.fact_sheet.0.source_url");
   expect(message).toContain("script.scenes.0.visual");
   expect(message).not.toContain("Teks"); // no input echo
@@ -153,4 +153,38 @@ test("enum values that miss only by a plural s or letter case are fixed", () => 
   expect(fixed).toEqual({ value: { beats: [{ show: { kind: "marks" } }] }, fixed: 1 });
   expect(fitNearOption({ beats: [{ show: { kind: "Stamp" } }] }, issues).value).toEqual({ beats: [{ show: { kind: "stamp" } }] });
   expect(fitNearOption({ beats: [{ show: { kind: "arrow" } }] }, issues).fixed).toBe(0);
+});
+
+test("sandbox 2026-12-06 (08-harga-ram): a retry with only the fixed field is merged with the refused call", async () => {
+  const repair = repairInvalidInput(tools);
+  const good = scriptInput();
+  const longUrl = "https://www.example.gov.my/berita/" + "a".repeat(330) + "?utm_source=x&utm_medium=y&utm_campaign=zzzzzzzzzzzzzzzz";
+  // 1st call: everything there, one source too long to keep (cutting a URL would break it)
+  const bad = { ...good, script: { ...good.script, sources: ["example.gov.my", "https://example.gov.my/" + "a".repeat(450)] } };
+  await expect(repair({ toolCall: call(bad), error: err })).rejects.toThrow(/WHOLE input/);
+  // 2nd call: the model sends only the field it fixed
+  const out = await repair({ toolCall: call({ script: { sources: ["example.gov.my", "thestar.com.my"] } }), error: err });
+  expect(out).not.toBeNull();
+  const merged = JSON.parse(out!.input);
+  expect(merged.script.sources).toEqual(["example.gov.my", "thestar.com.my"]);
+  expect(merged.script.scenes).toEqual(good.script.scenes);
+  expect(merged.caption).toBe(good.caption);
+
+  // a long URL loses its ?query instead of being refused
+  const withQuery = await repairInvalidInput(tools)({ toolCall: call({ ...good, script: { ...good.script, sources: [longUrl] } }), error: err });
+  expect(JSON.parse(withQuery!.input).script.sources[0]).toBe(longUrl.replace(/\?.*$/, ""));
+});
+
+test("mergePatch merges objects and replaces lists", () => {
+  expect(mergePatch({ a: { b: 1, c: [1, 2] }, d: 1 }, { a: { c: [3] } })).toEqual({ a: { b: 1, c: [3] }, d: 1 });
+});
+
+test("sandbox 2026-12-06 (08-harga-ram, 2nd): a } that closes the whole script before its last fields is dropped", async () => {
+  const good = scriptInput();
+  // `...}]}, "outro"`: the scene's } missing before ], and one } too many after it
+  const broken = JSON.stringify(good.script).replace('}}],"outro"', '}]},"outro"');
+  expect(() => JSON.parse(broken)).toThrow();
+  const out = await repairInvalidInput(tools)({ toolCall: call({ ...good, script: broken }), error: err });
+  expect(JSON.parse(out!.input).script).toEqual(good.script);
+  expect(balanceBrackets('{"a": [1]}, "b": 2}')).toBe('{"a": [1], "b": 2}');
 });

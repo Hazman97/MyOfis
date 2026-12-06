@@ -164,17 +164,28 @@ export function parseResearchPaste(text: string): { ok: true; data: ResearchImpo
   // (found 2026-12-05: an AI without web access answered honestly with "tiada data" everywhere)
   if (json && typeof json === "object" && Array.isArray((json as { fact_sheet?: unknown }).fact_sheet)) {
     const obj = json as { fact_sheet: Record<string, unknown>[]; gaps?: unknown };
+    // a link written without https:// ("www.jpj.gov.my/...", "paultan.org/...") is still a link
+    for (const f of obj.fact_sheet) {
+      if (f && typeof f.source_url === "string" && /^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(f.source_url.trim())) {
+        f.source_url = `https://${f.source_url.trim()}`;
+      }
+    }
     const isUrl = (v: unknown) => typeof v === "string" && /^https?:\/\/\S+\.\S+/i.test(v.trim());
-    const missing = (v: unknown) => typeof v !== "string" || !v.trim() || /^tiada data$/i.test(v.trim());
+    const missing = (v: unknown) => typeof v !== "string" || !v.trim() || /^(tiada data|tiada|n\/?a|-|—|tidak diketahui|unknown)$/i.test(v.trim());
     const kept = obj.fact_sheet.filter((f) => f && isUrl(f.source_url) && !missing(f.value) && !missing(f.claim));
     const dropped = obj.fact_sheet.length - kept.length;
     if (!kept.length) {
       const gapText = Array.isArray(obj.gaps) ? obj.gaps.join(" ") : "";
+      const noLink = obj.fact_sheet.filter((f) => f && !isUrl(f.source_url)).length;
+      const noValue = obj.fact_sheet.filter((f) => f && isUrl(f.source_url) && (missing(f.value) || missing(f.claim))).length;
+      const why = obj.fact_sheet.length
+        ? ` (${obj.fact_sheet.length} fakta: ${noLink} tiada link sumber http, ${noValue} tiada nilai/dakwaan)`
+        : " (fact_sheet kosong)";
       return {
         ok: false,
         error: /carian web|web search|akses.*web|internet|browse/i.test(gapText)
-          ? "AI itu tiada akses carian web, jadi tiada fakta bersumber. Hidupkan carian web / Deep Research dalam AI itu dan cuba lagi."
-          : "Tiada fakta dengan link sumber sebenar (semua 'tiada data'). Pastikan AI itu boleh cari web, kemudian cuba lagi.",
+          ? `AI itu tiada akses carian web, jadi tiada fakta bersumber${why}. Hidupkan carian web / Deep Research dalam AI itu dan cuba lagi.`
+          : `Tiada fakta dengan link sumber sebenar${why}. Pastikan AI itu boleh cari web, kemudian cuba lagi.`,
       };
     }
     if (dropped) {

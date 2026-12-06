@@ -99,6 +99,8 @@ export function parseAnimatedNumber(raw: string): {
   const m = raw.match(/^(.*?)(\d[\d,]*(?:\.\d+)?)(.*)$/);
   if (!m) return null;
   const numStr = m[2]!;
+  // a bare year ("2026", "Tahun 2026") is shown as it is: counting up showed "1914" on the way (seen 2026-12-06)
+  if (/^(19|20)\d\d$/.test(numStr) && !/[\d%]/.test(m[3] ?? "") && !/^\s*[%a-z]/i.test(m[3] ?? "")) return null;
   // Malay decimal comma (e.g. "1,5" or "2,75" without 3-digit thousands group) -> skip count-up to avoid turning 1,5 into 15
   if (/,\d{1,2}(?!\d)/.test(numStr)) return null;
   const hasThousandsCommas = /^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(numStr);

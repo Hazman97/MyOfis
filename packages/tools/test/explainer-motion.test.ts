@@ -153,15 +153,12 @@ describe("Task 086: Motion templates, kinetic captions, hook, xfade, icons, and 
       suffix: "",
       raw: "RM 4,000.50",
     });
-    // 086-review M3: years ("2030") never get commas injected; Malay decimal commas ("1,5 juta") skip count-up
-    expect(parseAnimatedNumber("2030")).toEqual({
-      prefix: "",
-      target: 2030,
-      decimals: 0,
-      useCommas: false,
-      suffix: "",
-      raw: "2030",
-    });
+    // 086-review M3 + sandbox 2026-12-06: years ("2030", "Tahun 2026") are shown as they are, never counted up
+    // (a count-up showed "1914" on the way); Malay decimal commas ("1,5 juta") skip count-up too
+    expect(parseAnimatedNumber("2030")).toBeNull();
+    expect(parseAnimatedNumber("Tahun 2026")).toBeNull();
+    expect(parseAnimatedNumber("2000 MW")?.target).toBe(2000); // a quantity with a unit still counts up
+    expect(parseAnimatedNumber("2026%")?.target).toBe(2026);
     expect(parseAnimatedNumber("1,5 juta")).toBeNull();
 
     for (const visual of SAMPLE_VISUALS) {

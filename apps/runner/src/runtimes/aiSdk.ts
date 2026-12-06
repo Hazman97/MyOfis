@@ -141,6 +141,64 @@ export const repeatStop =
   ({ steps }) =>
     repeating(steps as unknown as StepCalls[]);
 
+/** Tools that only gather information; they are taken away when a run must wrap up. */
+export const RESEARCH_TOOLS = new Set(["web_search", "web_fetch", "browser_check"]);
+/** Share of the run's token limit after which research stops and the agent must finish its work. */
+export const WRAP_UP_AT = 0.6;
+export const WRAP_UP_NOTE =
+  "SYSTEM: this run has used most of its token budget on research. Stop searching and reading now: write your answer " +
+  "or save your work (e.g. save_script_draft) with the facts you already have. Search and fetch tools are switched off.";
+
+/**
+ * Seen 2026-12-06 (sandbox 08-harga-ram): with web search blocked the agent read 24 pages, hit the run's 400k-token
+ * limit and stopped before writing anything. Past WRAP_UP_AT of the limit, the research tools are switched off and
+ * the agent is told to finish. Returns the tools left, or null when nothing changes. Pure.
+ */
+export function wrapUpTools(used: number, limit: number | null, toolNames: readonly string[], stalled = false): string[] | null {
+  if (!stalled && (limit === null || used < limit * WRAP_UP_AT)) return null;
+  if (!toolNames.some((n) => RESEARCH_TOOLS.has(n))) return null;
+  return toolNames.filter((n) => !RESEARCH_TOOLS.has(n));
+}
+
+/** Tools that hand the finished work over; in the wrap-up phase the model is made to call the first one present. */
+export const FINISH_TOOLS = ["save_script_draft", "save_draft"] as const;
+
+/**
+ * The tool the model must call while wrapping up, or null. Seen 2026-12-06 (sandbox 08-harga-ram): with the research
+ * tools switched off, Qwen kept calling web_fetch anyway ("unavailable tool") until the loop guard stopped the run.
+ * Not forced once that tool has worked in this run. Pure.
+ */
+export function finishToolChoice(
+  activeTools: readonly string[],
+  steps: readonly { content?: readonly { type: string; toolName?: string; output?: unknown }[] }[],
+): string | null {
+  const name = FINISH_TOOLS.find((t) => activeTools.includes(t));
+  if (!name) return null;
+  const done = steps.some((s) =>
+    (s.content ?? []).some((c) => c.type === "tool-result" && c.toolName === name && !(c.output && typeof c.output === "object" && "error" in (c.output as object))),
+  );
+  return done ? null : name;
+}
+
+/** Research failures in a row after which the agent must write with what it already found. */
+export const STALLED_RESEARCH = 6;
+
+/**
+ * Seen 2026-12-06 (sandbox 08-harga-ram): web search blocked by a CAPTCHA and guessed URLs giving 404, so the run was
+ * stopped as a loop although it had already read pages it could use. True when the last STALLED_RESEARCH research
+ * calls all failed and at least one earlier one worked. Pure.
+ */
+export function researchStalled(steps: readonly { content?: readonly { type: string; toolName?: string; output?: unknown }[] }[]): boolean {
+  // a failed tool comes back as a result whose output is { error } (runTool), or as a thrown tool-error
+  const failed = (c: { type: string; output?: unknown }) =>
+    c.type === "tool-error" || (!!c.output && typeof c.output === "object" && "error" in (c.output as object));
+  const calls = steps
+    .flatMap((s) => s.content ?? [])
+    .filter((c) => (c.type === "tool-result" || c.type === "tool-error") && RESEARCH_TOOLS.has(c.toolName ?? ""));
+  if (calls.length <= STALLED_RESEARCH) return false;
+  return calls.slice(-STALLED_RESEARCH).every(failed) && calls.slice(0, -STALLED_RESEARCH).some((c) => !failed(c));
+}
+
 /** The tokens one run may use: its own cap, or what is left of today's budget if that is less. */
 export const runTokenLimit = (cap: number | undefined, budgetLeft: number | null): number | null =>
   cap ? (budgetLeft === null ? cap : Math.min(cap, budgetLeft)) : budgetLeft;
@@ -295,6 +353,17 @@ export const aiSdkRuntime: AgentRuntime = {
           const maxInputChars = inputCharBudget(contextTokens, maxOutputTokens, charsPerToken);
           const fitted = fitToContext<ModelMessage>(messages, { fixedChars, maxInputChars });
           sentChars = fixedChars + messagesChars(fitted ?? messages);
+          const usedSoFar = steps.reduce((n, s) => n + (s.usage?.inputTokens ?? 0) + ((s.usage as { outputTokens?: number } | undefined)?.outputTokens ?? 0), 0);
+          const left = wrapUpTools(usedSoFar, runTokenLimit(agent.config.max_run_tokens, ctx.assignment.budget_left_tokens), Object.keys(tools), researchStalled(steps as never));
+          if (left) {
+            const base = fitted ?? messages;
+            const finish = finishToolChoice(left, steps as never);
+            return {
+              messages: [...base, { role: "user", content: WRAP_UP_NOTE } as ModelMessage],
+              activeTools: left as never,
+              ...(finish ? { toolChoice: { type: "tool", toolName: finish } as never } : {}),
+            };
+          }
           return fitted ? { messages: fitted } : undefined;
         },
         // with another model to fall back on, move on at once instead of retrying a used-up one

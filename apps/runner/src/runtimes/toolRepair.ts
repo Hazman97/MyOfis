@@ -42,6 +42,13 @@ export function fitTooBig(input: unknown, issues: Issue[]): { value: unknown; fi
     if (typeof cur === "string" && cur.length > max && !isUrl(cur)) {
       (parent as Record<PropertyKey, unknown>)[key] = cutText(cur, max);
       fixed++;
+    } else if (typeof cur === "string" && cur.length > max && isUrl(cur)) {
+      // a URL is never cut mid-way; dropping its ?query and #fragment usually keeps the same page
+      const short = cur.trim().replace(/[?#].*$/, "");
+      if (short.length <= max && short !== cur) {
+        (parent as Record<PropertyKey, unknown>)[key] = short;
+        fixed++;
+      }
     } else if (Array.isArray(cur) && cur.length > max) {
       (parent as Record<PropertyKey, unknown>)[key] = cur.slice(0, max);
       fixed++;
@@ -137,6 +144,9 @@ export function balanceBrackets(t: string, mode: "close-list" | "reopen-object" 
     else if (c === "}" || c === "]") {
       const want = c === "}" ? "{" : "[";
       if (!stack.includes(want)) continue; // a closer with nothing to close
+      // a closer that would end the outermost value while more fields follow is one too many (seen 2026-12-06,
+      // 08-harga-ram: `...}]}, "sources": [...]` closed the whole script before its sources)
+      if (stack.length === 1 && /^\s*,/.test(t.slice(i + 1))) continue;
       while (stack.length && stack.at(-1) !== want) out += stack.pop() === "[" ? "]" : "}";
       stack.pop();
     }
@@ -260,6 +270,15 @@ export function fitNearOption(input: unknown, issues: Issue[]): { value: unknown
   return { value, fixed };
 }
 
+/** `base` with `patch` laid over it: objects merge key by key, lists and plain values are replaced. Pure. */
+export function mergePatch(base: unknown, patch: unknown): unknown {
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  if (!isObj(base) || !isObj(patch)) return patch === undefined ? base : patch;
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(patch)) out[k] = mergePatch(base[k], v);
+  return out;
+}
+
 function pathValue(input: unknown, path: PropertyKey[]): unknown {
   let cur = input;
   for (const key of path) cur = cur && typeof cur === "object" ? (cur as Record<PropertyKey, unknown>)[key] : undefined;
@@ -283,6 +302,9 @@ export function stripValueEcho(message: string): string {
  * fields (the model sees it as the tool error). Returns null when it cannot help (unknown tool, broken JSON).
  */
 export function repairInvalidInput(tools: Record<string, { inputSchema?: unknown }>) {
+  // the last refused input per tool in this run: small models often resend only the fields named in the error
+  // (seen 2026-12-06, 08-harga-ram: a call with only script.sources, then "script/caption missing" three times)
+  const lastRefused = new Map<string, unknown>();
   return async <T extends { toolName: string; input: string }>({ toolCall, error }: { toolCall: T; error: { name?: string } }): Promise<T | null> => {
     if (error?.name !== "AI_InvalidToolInputError") return null;
     const schema = tools[toolCall.toolName]?.inputSchema as SafeParser | undefined;
@@ -307,7 +329,19 @@ export function repairInvalidInput(tools: Record<string, { inputSchema?: unknown
       return { cur, r };
     };
     const first = fix(input);
-    if (first.r.success) return { ...toolCall, input: JSON.stringify(first.cur) };
+    if (first.r.success) {
+      lastRefused.delete(toolCall.toolName);
+      return { ...toolCall, input: JSON.stringify(first.cur) };
+    }
+    const prev = lastRefused.get(toolCall.toolName);
+    const missesFields = first.r.error.issues.some((i) => i.code === "invalid_type" && pathValue(input, i.path) === undefined);
+    if (prev !== undefined && missesFields) {
+      const merged = fix(mergePatch(prev, input));
+      if (merged.r.success) {
+        lastRefused.delete(toolCall.toolName);
+        return { ...toolCall, input: JSON.stringify(merged.cur) };
+      }
+    }
     // A broken JSON string can be read more than one way (a missing `]` or a `}` too many look alike at the point
     // where parsing fails): try every reading and keep the first the schema accepts.
     const initial = schema.safeParse(input);
@@ -327,6 +361,7 @@ export function repairInvalidInput(tools: Record<string, { inputSchema?: unknown
     }
     input = first.cur;
     const res = first.r;
+    lastRefused.set(toolCall.toolName, prev !== undefined && missesFields ? mergePatch(prev, input) : input);
     const stringified = stringifiedJsonProblem(input, res.error.issues);
     if (stringified) {
       console.warn(`[toolRepair] ${toolCall.toolName}: ${stringified.slice(2, 600)}`);
@@ -337,8 +372,8 @@ export function repairInvalidInput(tools: Record<string, { inputSchema?: unknown
       } catch {}
     }
     throw new Error(
-      `${toolCall.toolName} input is not valid. Keep everything else the same, fix ONLY these fields and call ` +
-        `${toolCall.toolName} again:\n${stringified ? `${stringified}\n` : ""}` +
+      `${toolCall.toolName} input is not valid. Call ${toolCall.toolName} again with the WHOLE input (every field, ` +
+        `not only the ones below), changing only these fields:\n${stringified ? `${stringified}\n` : ""}` +
         describeIssues(stringified ? res.error.issues.filter((i) => !(i.code === "invalid_type" && typeof pathValue(input, i.path) === "string")) : res.error.issues),
     );
   };

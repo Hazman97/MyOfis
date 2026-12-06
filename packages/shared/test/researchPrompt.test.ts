@@ -302,3 +302,26 @@ describe("explainerFromResearch, checkFactInPageText & explainerBrief (Task 081)
     expect(rev).toContain('format: "story"');
   });
 });
+
+describe("research paste: links without https:// and a clearer reason (2026-12-06)", () => {
+  test("a link written as a bare domain still counts", () => {
+    const r = parseResearchPaste(JSON.stringify({
+      topic: "Enjin 3 silinder turbo",
+      fact_sheet: [{ claim: "Proton X50 guna enjin 1.5 TGDi 3 silinder", value: "1.5 liter", source_url: "www.proton.com/ms/models/x50", quote: "enjin 1.5 TGDi" }],
+    }));
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.data.fact_sheet[0]!.source_url).toBe("https://www.proton.com/ms/models/x50");
+  });
+
+  test("the error says how many facts had no link or no value", () => {
+    const r = parseResearchPaste(JSON.stringify({
+      topic: "Enjin 3 silinder turbo",
+      fact_sheet: [
+        { claim: "Kos selenggara", value: "tiada", source_url: "https://paultan.org/a", quote: "x" },
+        { claim: "Peratus model baharu", value: "40%", source_url: "Laporan MAA", quote: "x" },
+      ],
+      gaps: ["Tiada akses carian web dalam sesi ini."],
+    }));
+    expect(r).toEqual({ ok: false, error: expect.stringContaining("2 fakta: 1 tiada link sumber http, 1 tiada nilai/dakwaan") });
+  });
+});

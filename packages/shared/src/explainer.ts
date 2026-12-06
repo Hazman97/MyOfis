@@ -257,7 +257,7 @@ export const ExplainerScript = z.object({
   hook: z.string().min(5).max(150),
   scenes: z.array(ExplainerScene).min(1).max(16),
   outro: z.string().min(5).max(200),
-  sources: z.array(z.string().min(2).max(150)).min(1).max(6),
+  sources: z.array(z.string().min(2).max(400)).min(1).max(6),
   fact_sheet: z.array(FactSheetItem).optional().default([]),
   pasted: z.boolean().optional().default(false).describe("Set true only when the owner pasted an unverified script directly"),
   /** Task 086/087: Caption style (defaults to "kinetic" at render time). Backward compatible — optional. */

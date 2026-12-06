@@ -51,3 +51,36 @@ test("a run's token limit is its own cap, or today's budget when that is smaller
   expect(runTokenLimit(undefined, 40_000)).toBe(40_000);
   expect(runTokenLimit(undefined, null)).toBeNull();
 });
+
+test("sandbox 2026-12-06 (08-harga-ram): past 60% of the run's tokens the research tools are switched off", async () => {
+  const { wrapUpTools } = await import("../src/runtimes/aiSdk.ts");
+  const names = ["web_search", "web_fetch", "save_script_draft", "skill_view"];
+  expect(wrapUpTools(100_000, 400_000, names)).toBeNull();
+  expect(wrapUpTools(250_000, 400_000, names)).toEqual(["save_script_draft", "skill_view"]);
+  expect(wrapUpTools(900_000, null, names)).toBeNull(); // no limit, nothing to wrap up for
+  expect(wrapUpTools(300_000, 400_000, ["save_script_draft"])).toBeNull(); // no research tools to take away
+});
+
+test("sandbox 2026-12-06 (08-harga-ram): research that keeps failing switches to writing, not a loop stop", async () => {
+  const { researchStalled, wrapUpTools, STALLED_RESEARCH } = await import("../src/runtimes/aiSdk.ts");
+  const ok = { type: "tool-result", toolName: "web_fetch", output: "page text" };
+  const bad = { type: "tool-result", toolName: "web_search", output: { error: "CAPTCHA" } };
+  const thrown = { type: "tool-error", toolName: "web_fetch" };
+  const steps = (parts: object[]) => parts.map((c) => ({ content: [c] })) as never;
+  expect(researchStalled(steps([ok, ...Array(STALLED_RESEARCH).fill(bad)]))).toBe(true);
+  expect(researchStalled(steps([ok, ...Array(STALLED_RESEARCH - 1).fill(bad), thrown]))).toBe(true);
+  expect(researchStalled(steps(Array(STALLED_RESEARCH + 1).fill(bad)))).toBe(false); // nothing found yet: no point writing
+  expect(researchStalled(steps([ok, ...Array(STALLED_RESEARCH - 1).fill(bad), ok]))).toBe(false);
+  expect(wrapUpTools(10_000, 400_000, ["web_search", "save_script_draft"], true)).toEqual(["save_script_draft"]);
+});
+
+test("sandbox 2026-12-06 (08-harga-ram): while wrapping up, the model is made to call the save tool until it has worked", async () => {
+  const { finishToolChoice } = await import("../src/runtimes/aiSdk.ts");
+  const active = ["save_script_draft", "skill_view"];
+  expect(finishToolChoice(active, [])).toBe("save_script_draft");
+  const refused = [{ content: [{ type: "tool-result", toolName: "save_script_draft", output: { error: "Unverified numbers" } }] }];
+  expect(finishToolChoice(active, refused)).toBe("save_script_draft");
+  const saved = [{ content: [{ type: "tool-result", toolName: "save_script_draft", output: "Draf disimpan" }] }];
+  expect(finishToolChoice(active, saved)).toBeNull();
+  expect(finishToolChoice(["skill_view"], [])).toBeNull();
+});
