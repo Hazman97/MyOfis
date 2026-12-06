@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { constants as osConstants, setPriority } from "node:os";
 import { z } from "zod";
 import {
   MotionTemplateId,
@@ -8,7 +9,7 @@ import {
 } from "@agent-office/shared";
 import { scrubbedEnv } from "./safety.ts";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
-import { attachmentFile, ffmpegBin, mediaDir, spawn } from "./video.ts";
+import { attachmentFile, ffmpegBin, killTree, mediaDir, spawn } from "./video.ts";
 
 /**
  * Motion text / kinetic typography rendering tool (`motion_render`) powered by HyperFrames CLI.
@@ -109,12 +110,19 @@ export async function spawnMotion(
       stdout: "pipe",
       stderr: "pipe",
     });
+    // HyperFrames renders are long Chromium jobs: keep them below the owner's games/movies.
+    if (proc.pid) {
+      try {
+        setPriority(proc.pid, osConstants.priority.PRIORITY_LOW);
+      } catch {}
+    }
   } catch (err) {
     throw new ToolDenied(
       `could not start ${argv[0]}: ${(err as Error).message}. Install HyperFrames on the runner PC (scripts/runner-video-setup.sh) and restart the runner.`,
     );
   }
-  const kill = () => proc.kill();
+  // Kill the whole tree on Windows (HyperFrames starts Chromium children).
+  const kill = () => killTree(proc.pid, () => proc.kill());
   const timer = setTimeout(kill, timeoutMs);
   signal.addEventListener("abort", kill, { once: true });
   try {

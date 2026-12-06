@@ -314,7 +314,7 @@ export async function importExplainerResearch(
           length_s: body.length_s,
           style: "2d",
           format: body.format ?? "short",
-          theme: body.theme ?? "glow",
+          theme: body.theme,
           voice: body.voice || undefined,
           project_id: body.project_id || null,
           tiktok_account: body.tiktok_account || null,
@@ -375,7 +375,7 @@ export function startExplainerRequest(hub: Hub, ws: string, rawBody: unknown): {
           length_s: body.length_s,
           style: body.style,
           format: body.format ?? "short",
-          theme: body.theme ?? "glow",
+          theme: body.theme,
           voice: body.voice || undefined,
           project_id: body.project_id || null,
           tiktok_account: body.tiktok_account || null,
@@ -741,6 +741,7 @@ export function listExplainerRequests(hub: Hub, ws: string) {
             publish_error: videoDraft.publish_error,
             video_upload_id: videoDraft.meta?.video_upload_id ?? null,
             render_mode: videoDraft.meta?.render_mode ?? null,
+            has_voice: videoDraft.meta?.has_voice ?? null,
           }
         : null,
     };

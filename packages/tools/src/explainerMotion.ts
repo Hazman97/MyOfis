@@ -102,6 +102,32 @@ function formatAssTs(sec: number): string {
   return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`;
 }
 
+/** Filler words that an `on_screen` phrase may contain but should never be lit up as key words in captions. */
+export const CAPTION_STOPWORDS = new Set([
+  "dan", "dengan", "dari", "daripada", "untuk", "yang", "pada", "kepada", "ini", "itu", "atau", "juga", "pun", "tak", "tidak",
+  "ada", "akan", "sudah", "dah", "boleh", "bila", "jadi", "lagi", "dalam", "oleh", "bagi", "kita", "kamu", "anda", "mereka",
+  "the", "and", "for", "with", "from", "that", "this", "are", "was", "has", "have", "not", "you", "your", "into", "per",
+]);
+
+/**
+ * Turn caption events into Dialogue lines that never overlap: each event ends no later than the next one starts, and
+ * events left with no time (on centisecond ASS timestamps) are dropped. Overlapping events make libass stack lines. Pure.
+ */
+export function sequentialDialogue(events: { s: number; e: number; text: string }[], style: string): string[] {
+  const sorted = [...events].sort((a, b) => a.s - b.s);
+  const lines: string[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const ev = sorted[i]!;
+    const next = sorted[i + 1];
+    const end = next ? Math.min(ev.e, next.s) : ev.e;
+    const startTs = formatAssTs(ev.s);
+    const endTs = formatAssTs(end);
+    if (Math.round(end * 100) <= Math.round(ev.s * 100)) continue;
+    lines.push(`Dialogue: 0,${startTs},${endTs},${style},,0,0,0,,${ev.text}`);
+  }
+  return lines;
+}
+
 export function escapeAssText(text: string): string {
   return text.replace(/[{}]/g, "").replace(/\\/g, "/").replace(/\r?\n/g, " ");
 }
@@ -129,11 +155,11 @@ export function kineticCaptionsAss(
   const kwSet = new Set(
     (opts.keywords ?? [])
       .flatMap((k) => k.toLowerCase().split(/[^\p{L}\p{N}]+/u))
-      .filter((t) => t.length >= 3),
+      .filter((t) => t.length >= 3 && !CAPTION_STOPWORDS.has(t)),
   );
 
   const groups = groupKineticWords(words, { maxWords: opts.maxWords ?? 4 });
-  const events: string[] = [];
+  const events: { s: number; e: number; text: string }[] = [];
 
   for (const g of groups) {
     for (let activeIdx = 0; activeIdx < g.words.length; activeIdx++) {
@@ -157,7 +183,7 @@ export function kineticCaptionsAss(
         })
         .join(" ");
 
-      events.push(`Dialogue: 0,${formatAssTs(evStart)},${formatAssTs(evEnd)},Kinetic,,0,0,0,,{\\an2}${lineText}`);
+      events.push({ s: evStart, e: evEnd, text: `{\\an2}${lineText}` });
     }
   }
 
@@ -174,7 +200,7 @@ export function kineticCaptionsAss(
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ...events,
+    ...sequentialDialogue(events, "Kinetic"),
     "",
   ].join("\n");
 }
@@ -209,11 +235,11 @@ export function revealCaptionsAss(
   const kwSet = new Set(
     (opts.keywords ?? [])
       .flatMap((k) => k.toLowerCase().split(/[^\p{L}\p{N}]+/u))
-      .filter((t) => t.length >= 3),
+      .filter((t) => t.length >= 3 && !CAPTION_STOPWORDS.has(t)),
   );
 
   const groups = groupKineticWords(words, { maxWords: opts.maxWords ?? 4 });
-  const events: string[] = [];
+  const events: { s: number; e: number; text: string }[] = [];
 
   for (const g of groups) {
     for (let activeIdx = 0; activeIdx < g.words.length; activeIdx++) {
@@ -237,7 +263,7 @@ export function revealCaptionsAss(
         })
         .join(" ");
 
-      events.push(`Dialogue: 0,${formatAssTs(evStart)},${formatAssTs(evEnd)},Reveal,,0,0,0,,{\\an2}${lineText}`);
+      events.push({ s: evStart, e: evEnd, text: `{\\an2}${lineText}` });
     }
   }
 
@@ -254,7 +280,7 @@ export function revealCaptionsAss(
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ...events,
+    ...sequentialDialogue(events, "Reveal"),
     "",
   ].join("\n");
 }

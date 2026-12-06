@@ -484,6 +484,7 @@ export interface ExplainerRequestItem {
     publish_error: string | null;
     video_upload_id: string | null;
     render_mode?: "hyperframes" | "frames" | "static" | null;
+    has_voice?: boolean | null;
   } | null;
 }
 
@@ -843,6 +844,7 @@ export const api = {
     request<{ tts: TtsSettings }>("/settings/integrations/tts", { method: "PUT", body }),
   testTts: (body: { text?: string; voice?: string } = {}) =>
     request<{ ok: boolean; bytes?: number; duration_estimate_s?: number; content_type?: string; audio_base64?: string; error?: string }>("/settings/integrations/tts/test", { method: "POST", body }),
+  ttsVoices: () => request<{ voices: { name: string; language: string; gender: string }[]; error?: string }>("/settings/integrations/tts/voices"),
   triggers: (agentId?: string) =>
     request<{ triggers: TriggerPublic[] }>(agentId ? `/triggers?agent_id=${encodeURIComponent(agentId)}` : "/triggers"),
   createTrigger: (body: { agent_id: string; kind: "webhook" | "rss" | "email"; name: string; enabled?: boolean; config?: Record<string, unknown> }) =>

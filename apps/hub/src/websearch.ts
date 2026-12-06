@@ -108,13 +108,68 @@ async function tavily(key: string, query: string, count: number, apiBase: string
 }
 
 /** DuckDuckGo is unofficial: at most this many searches a minute, then the next provider is used. */
-const DDG_PER_MINUTE = 20;
+const DDG_PER_MINUTE = 12;
 const ddgCalls: number[] = [];
 function ddgAllowed(now = Date.now()): boolean {
   while (ddgCalls.length && now - ddgCalls[0]! > 60_000) ddgCalls.shift();
   if (ddgCalls.length >= DDG_PER_MINUTE) return false;
   ddgCalls.push(now);
   return true;
+}
+
+/**
+ * Several agents searching at once trip DuckDuckGo's CAPTCHA (seen 2026-12-06 with 5 explainer jobs).
+ * So searches go one at a time with a gap, a CAPTCHA gets one patient retry, and after that DuckDuckGo
+ * is skipped for a while instead of being hammered. Identical queries are answered from a short cache.
+ */
+const DDG_GAP_MS = 4_000;
+const DDG_CAPTCHA_RETRY_MS = 20_000;
+const DDG_COOLDOWN_MS = 3 * 60_000;
+const CACHE_MS = 10 * 60_000;
+let ddgQueue: Promise<unknown> = Promise.resolve();
+let ddgLastAt = 0;
+let ddgCooldownUntil = 0;
+const cache = new Map<string, { at: number; results: WebResult[] }>();
+let sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Tests: no real waiting, clean state. */
+export function _resetDuckDuckGoPacing(fakeSleep?: (ms: number) => Promise<void>): void {
+  ddgQueue = Promise.resolve();
+  ddgLastAt = 0;
+  ddgCooldownUntil = 0;
+  ddgCalls.length = 0;
+  cache.clear();
+  sleep = fakeSleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+}
+
+async function duckduckgoPaced(query: string, count: number, apiBase: string): Promise<WebResult[]> {
+  const key = `${count}|${query.trim().toLowerCase()}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.results;
+  if (Date.now() < ddgCooldownUntil) throw new Error("DuckDuckGo asked for a CAPTCHA a moment ago; resting it for a few minutes");
+  const run = ddgQueue.then(async () => {
+    const wait = ddgLastAt + DDG_GAP_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    if (!ddgAllowed()) throw new Error(`more than ${DDG_PER_MINUTE} searches this minute`);
+    for (let attempt = 0; ; attempt++) {
+      ddgLastAt = Date.now();
+      try {
+        return await duckduckgo(query, count, apiBase);
+      } catch (err) {
+        const captcha = /captcha/i.test((err as Error).message);
+        if (captcha && attempt === 0) {
+          await sleep(DDG_CAPTCHA_RETRY_MS);
+          continue;
+        }
+        if (captcha) ddgCooldownUntil = Date.now() + DDG_COOLDOWN_MS;
+        throw err;
+      }
+    }
+  });
+  ddgQueue = run.catch(() => undefined);
+  const results = await run;
+  if (results.length) cache.set(key, { at: Date.now(), results });
+  return results;
 }
 
 /** Try each provider in order; the first one with results wins. Throws only when all fail. */
@@ -124,10 +179,8 @@ export async function searchWeb(plan: WebSearchPlan, query: string, count: numbe
   for (const p of plan.order) {
     try {
       let results: WebResult[];
-      if (p === "duckduckgo") {
-        if (!ddgAllowed()) throw new Error(`more than ${DDG_PER_MINUTE} searches this minute`);
-        results = await duckduckgo(query, count, apiBase);
-      } else if (p === "searxng") results = await searxng(plan.searxngUrl, query, count);
+      if (p === "duckduckgo") results = await duckduckgoPaced(query, count, apiBase);
+      else if (p === "searxng") results = await searxng(plan.searxngUrl, query, count);
       else {
         const key = plan.keys[p];
         if (!key) throw new Error("no API key");

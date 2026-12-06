@@ -288,7 +288,8 @@ export function ttsSettings(db: Db, secrets: Secrets) {
     plan(): { base_url: string; key: string | null; model: string; voice: string; speed: number } | null {
       const envBase = process.env.TTS_API_BASE?.trim();
       const s = read();
-      const base = envBase || s.base_url.replace(/\/$/, "");
+      // Callers append "/v1/audio/speech"; accept a base given with or without the "/v1" (docs/edge-tts.md uses it).
+      const base = (envBase || s.base_url).replace(/\/+$/, "").replace(/\/v1$/i, "");
       if (!base) return null;
       return {
         base_url: base,

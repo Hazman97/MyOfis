@@ -16,9 +16,18 @@ export function freshFetch(input: string | URL | Request, init: RequestInit & { 
   } as RequestInit);
 }
 
+/**
+ * LLM calls: Bun's fetch gives up after 5 minutes by itself ("The operation timed out."). A long story script on a
+ * busy local GPU server (several jobs at once) can take longer than that (seen 2026-12-06), so LLM calls switch
+ * Bun's limit off and use this ceiling instead. The run's own stop/abort signal still ends them earlier.
+ */
+export const LLM_FETCH_TIMEOUT_MS = 20 * 60_000;
+const llmInit = (init?: Parameters<typeof fetch>[1]) =>
+  ({ ...(init ?? {}), timeout: false, timeoutMs: LLM_FETCH_TIMEOUT_MS }) as RequestInit & { timeoutMs: number };
+
 /** Same, shaped like `fetch` for libraries that accept a custom fetch (AI SDK providers). */
 export const freshFetchImpl = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-  freshFetch(input as string | URL | Request, init ?? {})) as typeof fetch;
+  freshFetch(input as string | URL | Request, llmInit(init))) as typeof fetch;
 
 /**
  * A JSON body some OpenAI-compatible gateways spoil with stream leftovers (9Router adds
@@ -55,7 +64,7 @@ export function cleanJsonText(text: string): string {
  * gateway's stray "data: [DONE]" does not break non-streaming calls. Streams pass through.
  */
 export const tolerantFetchImpl = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-  const res = await freshFetch(input as string | URL | Request, init ?? {});
+  const res = await freshFetch(input as string | URL | Request, llmInit(init));
   // a streaming request gets the stream as is
   if (typeof init?.body === "string" && /"stream"\s*:\s*true/.test(init.body)) return res;
   // non-streaming: 9Router may answer with JSON + "data: [DONE]" and even a text/event-stream type

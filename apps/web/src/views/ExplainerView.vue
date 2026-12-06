@@ -98,7 +98,7 @@ async function copyPrompt() {
 const pasteText = ref("");
 const importLength = ref<45 | 60 | 75 | 90>(60);
 const importFormat = ref<"short" | "story">("short");
-const importTheme = ref<"glow" | "paper" | "clean">("glow");
+const importTheme = ref<"" | "glow" | "paper" | "clean">("");
 const importVoice = ref("");
 const importProject = ref("");
 const importAccount = ref("");
@@ -123,7 +123,7 @@ async function submitImport() {
       text: pasteText.value,
       length_s: importLength.value,
       format: importFormat.value,
-      theme: importTheme.value,
+      theme: importTheme.value || undefined,
       voice: importVoice.value || undefined,
       project_id: importProject.value || null,
       tiktok_account: importAccount.value || null,
@@ -149,7 +149,7 @@ const autoTopic = ref("");
 const autoTrending = ref(false);
 const autoLength = ref<30 | 60 | 90>(60);
 const autoFormat = ref<"short" | "story">("short");
-const autoTheme = ref<"glow" | "paper" | "clean">("glow");
+const autoTheme = ref<"" | "glow" | "paper" | "clean">("");
 const autoVoice = ref("");
 const autoProject = ref("");
 const autoAccount = ref("");
@@ -171,7 +171,7 @@ async function submitAuto() {
       length_s: autoLength.value,
       style: "2d",
       format: autoFormat.value,
-      theme: autoTheme.value,
+      theme: autoTheme.value || undefined,
       voice: autoVoice.value || undefined,
       project_id: autoProject.value || null,
       tiktok_account: autoAccount.value || null,
@@ -555,6 +555,7 @@ onBeforeUnmount(() => {
             v-model="importTheme"
             class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
           >
+            <option value="">Ikut Brand Kit</option>
             <option value="glow">Gelap bercahaya</option>
             <option value="paper">Kertas arkib</option>
             <option value="clean">Bersih</option>
@@ -730,7 +731,8 @@ onBeforeUnmount(() => {
               v-model="autoTheme"
               class="min-h-10 rounded-lg border border-line bg-surface-2 px-3 text-sm text-fg"
             >
-              <option value="glow">Gelap bercahaya</option>
+              <option value="">Ikut Brand Kit</option>
+            <option value="glow">Gelap bercahaya</option>
               <option value="paper">Kertas arkib</option>
               <option value="clean">Bersih</option>
             </select>
@@ -1090,6 +1092,13 @@ onBeforeUnmount(() => {
               :class="item.video_draft.render_mode === 'static' ? 'bg-signal-soft text-signal' : 'bg-accent-soft text-accent'"
             >
               {{ item.video_draft.render_mode === "static" ? "Tanpa animasi" : "Animasi penuh" }}
+            </span>
+            <span
+              v-if="item.video_draft.has_voice === false"
+              class="rounded-full bg-signal-soft px-2.5 py-0.5 text-[11px] font-medium text-signal"
+              title="Video ini tiada suara latar. Sambung TTS di Tetapan → Integrasi → TTS, kemudian render semula."
+            >
+              Tanpa suara
             </span>
           </div>
           <video

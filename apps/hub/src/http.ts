@@ -915,6 +915,31 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     }
   });
 
+  // Voices for the TTS card's dropdown. openai-edge-tts lists them at /v1/voices/all; other servers may not,
+  // so a failure returns the two Malay Edge voices and the reason (the card then still offers "type your own").
+  api.get("/settings/integrations/tts/voices", async (c) => {
+    const fallback = [
+      { name: "ms-MY-YasminNeural", language: "ms-MY", gender: "Female" },
+      { name: "ms-MY-OsmanNeural", language: "ms-MY", gender: "Male" },
+    ];
+    const plan = integrations.tts.plan();
+    if (!plan) return c.json({ voices: fallback, error: "Set the TTS URL first" });
+    try {
+      const res = await freshFetch(`${plan.base_url}/v1/voices/all`, {
+        timeoutMs: 15_000,
+        headers: plan.key ? { Authorization: `Bearer ${plan.key}` } : {},
+      });
+      if (!res.ok) return c.json({ voices: fallback, error: `TTS server answered ${res.status} for its voice list` });
+      const json = (await res.json()) as { voices?: { name?: unknown; language?: unknown; gender?: unknown }[] };
+      const voices = (json.voices ?? [])
+        .filter((v) => typeof v.name === "string" && v.name.length <= 80)
+        .map((v) => ({ name: String(v.name), language: String(v.language ?? ""), gender: String(v.gender ?? "") }));
+      return c.json({ voices: voices.length ? voices : fallback });
+    } catch (err) {
+      return c.json({ voices: fallback, error: (err as Error).message });
+    }
+  });
+
   api.get("/settings/integrations/public-hd", (c) => c.json({ public_hd: pubHd.get(), stats: hub.publicHd.stats() }));
   api.put("/settings/integrations/public-hd", async (c) => c.json({ public_hd: pubHd.set(await c.req.json()), stats: hub.publicHd.stats() }));
   api.post("/settings/integrations/public-hd/clear", (c) => c.json({ ...hub.publicHd.clearAll(), stats: hub.publicHd.stats() }));

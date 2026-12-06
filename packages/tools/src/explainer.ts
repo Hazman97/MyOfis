@@ -475,6 +475,8 @@ export const explainerRenderTool = defineTool({
         },
       });
 
+      // A frozen tail would also freeze the progress bar (paper theme / story format), so only freeze without one.
+      const hasProgressBar = theme === "paper" || script.format === "story";
       const html = renderInfographicHtml(scene.visual, {
         durationSeconds: sceneDur,
         accentColor: brandAccent,
@@ -485,8 +487,7 @@ export const explainerRenderTool = defineTool({
         factSheet: script.fact_sheet,
         sceneId: scene.id,
         header: headerInfo,
-        progress:
-          theme === "paper" || script.format === "story"
+        progress: hasProgressBar
             ? { sceneStartSec: estOffsets[offsetIdx] ?? 0, totalVideoSec: estTotalSec, sectionStartFractions }
             : undefined,
         fontFaceCss,
@@ -496,7 +497,7 @@ export const explainerRenderTool = defineTool({
       writeFileSync(htmlPath, html, "utf8");
       const lastBeatT = timedBeats.length ? Math.max(...timedBeats.map((b) => b.time)) : 0;
       const staticAfter =
-        theme === "glow"
+        theme === "glow" || hasProgressBar
           ? undefined
           : timedBeats.length
             ? round2(Math.min(sceneDur, Math.max(sceneDur * 0.76, lastBeatT + 0.85)))
@@ -536,8 +537,13 @@ export const explainerRenderTool = defineTool({
       for (const pv of pendingVisuals) {
         if (ctx.signal.aborted) throw ctx.signal.reason ?? new Error("aborted");
         if (existsSync(pv.rawMp4)) {
-          modesUsed.add("frames");
-          continue;
+          // The batch may have died while writing this file: keep it only if it is (nearly) full length.
+          const got = await probe(ctx, pv.rawMp4).catch(() => ({ duration: 0 }));
+          if ((got.duration ?? 0) >= pv.duration - 0.25) {
+            modesUsed.add("frames");
+            continue;
+          }
+          rmSync(pv.rawMp4, { force: true });
         }
         const mode = await renderSceneVisual({
           htmlPath: pv.htmlPath,
@@ -936,6 +942,63 @@ export const explainerRenderTool = defineTool({
   },
 });
 
+/**
+ * Give each script word the timing of the Whisper word it matches (same letters/digits, looking a few words ahead),
+ * and spread unmatched words evenly between their matched neighbours. Captions then show what the script says
+ * instead of Whisper's spelling (seen 2026-12-06: "RM89.64" captioned as "89.64 RM"). Pure; exported for tests.
+ */
+export function alignScriptWords(script: string[], heard: { w: string; s: number; e: number }[]): { w: string; s: number; e: number }[] {
+  if (!script.length) return [];
+  if (!heard.length) return [];
+  const norm = (t: string) => t.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
+  const digits = (t: string) => t.replace(/\D/g, "");
+  const same = (a: string, b: string) => {
+    const na = norm(a);
+    const nb = norm(b);
+    if (na && na === nb) return true;
+    const da = digits(a);
+    return da.length > 0 && da === digits(b);
+  };
+  const times: ({ s: number; e: number } | null)[] = script.map(() => null);
+  let j = 0;
+  for (let i = 0; i < script.length; i++) {
+    for (let k = j; k < Math.min(heard.length, j + 6); k++) {
+      if (same(script[i]!, heard[k]!.w)) {
+        times[i] = { s: heard[k]!.s, e: heard[k]!.e };
+        j = k + 1;
+        break;
+      }
+    }
+  }
+  const start = heard[0]!.s;
+  const end = heard[heard.length - 1]!.e;
+  for (let i = 0; i < script.length; ) {
+    if (times[i]) {
+      i++;
+      continue;
+    }
+    let k = i;
+    while (k < script.length && !times[k]) k++;
+    const from = i > 0 ? times[i - 1]!.e : start;
+    const to = k < script.length ? times[k]!.s : end;
+    const step = Math.max(0, to - from) / (k - i);
+    for (let n = i; n < k; n++) times[n] = { s: from + (n - i) * step, e: from + (n - i + 1) * step };
+    i = k;
+  }
+  // Keep words in order and never sharing an instant: a squeezed gap (a match found a few words ahead) used to give
+  // several words the same start, and libass then stacked their caption lines (seen 2026-12-06, video 04).
+  const MIN_WORD_S = 0.08;
+  const out: { w: string; s: number; e: number }[] = [];
+  let prevEnd = -Infinity;
+  for (let i = 0; i < script.length; i++) {
+    const s = Math.max(times[i]!.s, prevEnd);
+    const e = Math.max(times[i]!.e, s + MIN_WORD_S);
+    out.push({ w: script[i]!, s, e });
+    prevEnd = e;
+  }
+  return out;
+}
+
 /** Transcribe TTS audio with Whisper or evenly distribute words if Whisper is unavailable. */
 async function extractWords(
   ctx: ToolContext,
@@ -965,7 +1028,8 @@ async function extractWords(
         const transcript = parseWhisperJson(JSON.parse(readFileSync(jsonPath, "utf8")), duration, "whisper");
         try { rmSync(jsonPath, { force: true }); rmSync(wav, { force: true }); } catch {}
         if (transcript.words.length > 0) {
-          return transcript.words.map((w) => ({
+          // Show the script's own words (its spelling, "RM89.64"), timed by what Whisper heard ("89.64 RM").
+          return alignScriptWords(wordsRaw, transcript.words).map((w) => ({
             w: w.w,
             s: round2(startOffset + w.s),
             e: round2(startOffset + w.e),

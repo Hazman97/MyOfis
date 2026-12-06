@@ -95,6 +95,49 @@ describe("Hub TTS Integration (Task 029)", () => {
     expect((lastBody as any)?.voice).toBe("ms_speaker");
   });
 
+  test("a base URL ending in /v1 (as docs/edge-tts.md says) still reaches /v1/audio/speech", async () => {
+    env = await createTestEnv();
+    await env.api("/api/settings/integrations/tts", {
+      method: "PUT",
+      body: { base_url: `http://127.0.0.1:${fakeTts.port}/v1/`, api_key: "sk-x-1234", model: "tts-1", voice: "ms-MY-YasminNeural" },
+    });
+    const testRes = await env.api("/api/settings/integrations/tts/test", { method: "POST", body: { text: "Ujian." } });
+    expect(testRes.status).toBe(200);
+    expect(testRes.body.ok).toBe(true);
+  });
+
+  test("voice list for the dropdown: from the server, or the two Malay voices when it has none", async () => {
+    env = await createTestEnv();
+    const none = await env.api("/api/settings/integrations/tts/voices");
+    expect(none.body.voices.map((v: { name: string }) => v.name)).toEqual(["ms-MY-YasminNeural", "ms-MY-OsmanNeural"]);
+    expect(none.body.error).toContain("TTS URL");
+
+    const lister = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/v1/voices/all" && req.headers.get("authorization") === "Bearer sk-v-1") {
+          return Response.json({ voices: [{ name: "ms-MY-OsmanNeural", language: "ms-MY", gender: "Male" }, { name: "id-ID-GadisNeural", language: "id-ID", gender: "Female" }] });
+        }
+        return new Response("no", { status: 404 });
+      },
+    });
+    try {
+      await env.api("/api/settings/integrations/tts", { method: "PUT", body: { base_url: `http://127.0.0.1:${lister.port}/v1`, api_key: "sk-v-1" } });
+      const got = await env.api("/api/settings/integrations/tts/voices");
+      expect(got.body.voices.map((v: { name: string }) => v.name)).toEqual(["ms-MY-OsmanNeural", "id-ID-GadisNeural"]);
+      expect(got.body.error).toBeUndefined();
+
+      // the fake TTS server (no voice list) -> fallback with the reason
+      await env.api("/api/settings/integrations/tts", { method: "PUT", body: { base_url: `http://127.0.0.1:${fakeTts.port}` } });
+      const fb = await env.api("/api/settings/integrations/tts/voices");
+      expect(fb.body.voices).toHaveLength(2);
+      expect(fb.body.error).toContain("404");
+    } finally {
+      lister.stop(true);
+    }
+  });
+
   test("runner route /api/runner/tts requires authentication and gates by agent tool", async () => {
     env = await createTestEnv();
 

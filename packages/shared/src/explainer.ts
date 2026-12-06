@@ -350,8 +350,33 @@ export function validateExplainerScript(script: ExplainerScript): { valid: boole
 /** Extract numbers (with optional technical unit) from prose or labels. Pure. */
 export function extractTextNumbers(text?: string | null): string[] {
   if (!text || typeof text !== "string") return [];
-  const found = text.match(/\b\d+(?:\.\d+)?(?:\s*(?:%|ghz|mhz|khz|gbps|mbps|kbps|ms|s|x|nm|mm|gb|mb|tb|kb)\b)?/gi);
+  // Ordinal labels ("Fakta 2", "Langkah 3", "Tip #1") are structure, not claims.
+  const cleaned = text.replace(ORDINAL_LABEL_RE, " ");
+  // A number starts a word (or follows "RM"/"$"), may use thousands commas ("100,000"), may carry a unit,
+  // and must not run into other letters: "5G"/"4G" are network names, not the numbers 5/4.
+  const re =
+    /(?:(?<=\brm)|(?<=\$)|(?<![\w.,]))(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*%|\s*(?:ghz|mhz|khz|hz|gbps|mbps|kbps|fps|mah|mp|kw|w|ms|s|x|nm|mm|cm|km|kg|gb|mb|tb|kb|k|m|b|j)\b|(?![a-z\d]))/gi;
+  const found = cleaned.match(re);
   return found ? found.map((t) => t.trim()) : [];
+}
+
+const ORDINAL_LABEL_RE = /\b(?:fakta|bahagian|langkah|tip|cara|sebab|babak|bab|step|part)\s*#?\d{1,2}(?![\d.,%])/gi;
+
+/** Small number words in sourced text ("sembilan bulan", "nine months") count as their digits. */
+const NUMBER_WORDS: Record<string, string> = {
+  satu: "1", dua: "2", tiga: "3", empat: "4", lima: "5", enam: "6", tujuh: "7", lapan: "8", sembilan: "9",
+  sepuluh: "10", sebelas: "11", "dua belas": "12",
+  one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9",
+  ten: "10", eleven: "11", twelve: "12",
+};
+
+function numberWordDigits(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.toLowerCase().matchAll(/\b(dua belas|[a-z]+)\b/g)) {
+    const d = NUMBER_WORDS[m[1]!];
+    if (d) out.push(d);
+  }
+  return out;
 }
 
 /** Normalise a numeric/unit token (e.g. "6 GHz" / "6GHz" / "6.0" -> "6ghz" / "6"). Pure. */
@@ -360,7 +385,64 @@ export function normalizeFactToken(tok: string): string {
     .trim()
     .toLowerCase()
     .replace(/\s+/g, "")
-    .replace(/\.0+(?=[a-z%]*$)/, "");
+    .replace(/(\d),(?=\d{3}\b)/g, "$1")
+    // Trailing decimal zeros carry no information: "8.50" -> "8.5", "6.0ghz" -> "6ghz".
+    .replace(/(\.\d*?)0+(?=[a-z%]*$)/, "$1")
+    .replace(/\.(?=[a-z%]*$)/, "");
+}
+
+/**
+ * Import mode: the hub already checked each pasted fact against its page. A script may only cite facts that PASSED
+ * (same source URL, and every number in the cited value/claim is in a verified fact from that URL). Without this the
+ * model could re-use a fact that failed the check (seen 2026-12-06: "214.69 Mbps"). Returns one message per bad fact. Pure.
+ */
+export function factsOutsideVerifiedResearch(
+  scriptFacts: { claim: string; value: string; source_url?: string | null }[],
+  research: { claim: string; value: string; source_url: string; quote?: string | null; title?: string | null; verified?: boolean }[],
+): string[] {
+  const normUrl = (u: string) => u.trim().replace(/#.*$/, "").replace(/\/+$/, "").toLowerCase();
+  const byUrl = new Map<string, Set<string>>();
+  for (const f of research) {
+    if (!f.verified) continue;
+    const set = byUrl.get(normUrl(f.source_url)) ?? new Set<string>();
+    for (const t of extractTextNumbers([f.value, f.claim, f.quote ?? "", f.title ?? ""].join(" "))) {
+      const [norm, num] = factTokenVariants(t);
+      set.add(norm!);
+      if (num) set.add(num);
+    }
+    for (const d of numberWordDigits([f.value, f.claim, f.quote ?? ""].join(" "))) set.add(d);
+    byUrl.set(normUrl(f.source_url), set);
+  }
+  const bad: string[] = [];
+  for (const f of scriptFacts) {
+    const allowed = f.source_url ? byUrl.get(normUrl(f.source_url)) : undefined;
+    if (!allowed) {
+      bad.push(`"${f.value}" (source is not one of the verified research links)`);
+      continue;
+    }
+    const missing = extractTextNumbers(`${f.value} ${f.claim}`).filter((t) => {
+      const [norm, num] = factTokenVariants(t);
+      return !allowed.has(norm!) && !(num && allowed.has(num)) && !isRoundedFrom(num ?? norm!, allowed);
+    });
+    if (missing.length) bad.push(`"${f.value}" (${[...new Set(missing)].join(", ")} not in the verified facts from that link)`);
+  }
+  return bad;
+}
+
+/** True when `x` is `v` rounded or cut to fewer decimals (73 from 73.088, 21.3 or 21.2 from 21.277). */
+function isRoundedFrom(x: string, sourced: Iterable<string>): boolean {
+  const xd = (x.split(".")[1] ?? "").length;
+  const xv = Number(x);
+  if (!Number.isFinite(xv)) return false;
+  const f = 10 ** xd;
+  for (const s of sourced) {
+    const sd = (s.split(".")[1] ?? "").length;
+    if (sd <= xd) continue;
+    const sv = Number(s);
+    if (!Number.isFinite(sv)) continue;
+    if (Math.round(sv * f) / f === xv || Math.trunc(sv * f) / f === xv) return true;
+  }
+  return false;
 }
 
 function factTokenVariants(tok: string): string[] {
@@ -378,7 +460,9 @@ export function extractVisualNumbers(visual: ExplainerVisual): string[] {
   };
 
   if ("title" in visual && typeof visual.title === "string") {
-    scan(visual.title);
+    // "3 tip elak rugi" over exactly 3 cards is a count of the cards, not a sourced claim.
+    const cardCount = visual.template === "cards" ? String(visual.items.length) : null;
+    for (const tok of extractTextNumbers(visual.title)) if (tok !== cardCount) nums.add(tok);
   }
 
   switch (visual.template) {
@@ -441,7 +525,12 @@ export function extractVisualNumbers(visual: ExplainerVisual): string[] {
       break;
     case "cards":
       for (const item of visual.items) scan(item.label);
-      if (visual.count_badge) scan(visual.count_badge);
+      // A "2/3" progress badge counts cards; anything else in the badge is still checked.
+      if (visual.count_badge) {
+        const m = /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(visual.count_badge);
+        const isProgress = !!m && Number(m[2]) === visual.items.length && Number(m[1]) <= visual.items.length;
+        if (!isProgress) scan(visual.count_badge);
+      }
       break;
   }
 
@@ -474,12 +563,16 @@ export function validateNumbersInFactSheet(script: ExplainerScript): {
   const allowedExact = new Set<string>();
   const allowedNumeric = new Set<string>();
   for (const item of validItems) {
-    for (const tok of extractTextNumbers(item.value)) {
+    // The claim and the source title are part of the sourced fact too (e.g. "Bulan Speed Test Selangor 2026"),
+    // so a number the narration repeats from them is not invented.
+    const sourced = [item.value, item.claim, item.title ?? ""].join(" ");
+    for (const tok of extractTextNumbers(sourced)) {
       const variants = factTokenVariants(tok);
       allowedExact.add(variants[0]!);
       if (variants[1]) allowedNumeric.add(variants[1]);
       else allowedNumeric.add(variants[0]!);
     }
+    for (const d of numberWordDigits(sourced)) allowedNumeric.add(d);
   }
 
   const unverified: string[] = [];
@@ -502,9 +595,13 @@ export function validateNumbersInFactSheet(script: ExplainerScript): {
     ]);
     for (const tok of sceneTokens) {
       const [norm, numOnly] = factTokenVariants(tok);
-      const matched = numOnly
-        ? allowedExact.has(norm!) || allowedNumeric.has(norm!)
-        : allowedExact.has(norm!) || allowedNumeric.has(norm!);
+      // "RM5B" / "100k" / "2j" are magnitudes: they match the sourced number ("RM5 bilion") by value.
+      const isMagnitude = !!numOnly && /^[\d.]+[kmbj]$/.test(norm!);
+      const matched =
+        allowedExact.has(norm!) ||
+        allowedNumeric.has(norm!) ||
+        (isMagnitude && allowedNumeric.has(numOnly!)) ||
+        isRoundedFrom(numOnly ?? norm!, allowedNumeric);
       if (!matched) {
         unverified.push(`${tok} in Scene "${scene.id}"`);
       }
@@ -600,7 +697,10 @@ export function validateExplainerFacts(
   // 2. Numbers <-> fact_sheet (existing rule)
   const numCheck = validateNumbersInFactSheet(script);
   if (!numCheck.ok) {
-    errors.push(`Unverified numbers: ${numCheck.unverifiedNumbers.join(", ")}`);
+    errors.push(
+      `Unverified numbers: ${numCheck.unverifiedNumbers.join(", ")}. Every digit on screen or in narration must appear in a fact_sheet value/claim. ` +
+        `Do not compute differences, ratios or percentages yourself: use the sourced numbers as they are, say it in words ("hampir dua kali ganda"), or remove it`,
+    );
   }
 
   const pillar = script.pillar ?? "tech";
@@ -672,6 +772,29 @@ export function validateExplainerFacts(
     errors,
     unverified: numCheck.unverified,
   };
+}
+
+/**
+ * Make a caption end with a "Sumber: …" line. Small models often forget it or put hashtags after it.
+ * An existing "Sumber:" line is moved to the end; when there is none, one is built from the fact sheet's
+ * source domains (at most 4). The result stays within `maxLen` by trimming the body, never the sources line.
+ */
+export function ensureSourcesLine(caption: string, factSheet: readonly FactSheetItem[], maxLen = 2200): string {
+  const lines = caption.split(/\r?\n/);
+  const idx = lines.findIndex((l) => /^\s*sumber\s*:\s*\S+/i.test(l));
+  let sourcesLine: string | null = null;
+  if (idx >= 0) {
+    sourcesLine = lines[idx]!.trim();
+    lines.splice(idx, 1);
+  } else {
+    const domains = [...new Set(factSheet.map((f) => domainOfUrl(f.source_url)).filter((d): d is string => !!d))].slice(0, 4);
+    if (!domains.length) return caption;
+    sourcesLine = `Sumber: ${domains.join(", ")}`;
+  }
+  let body = lines.join("\n").replace(/\s+$/, "");
+  const room = maxLen - sourcesLine.length - 2;
+  if (body.length > room) body = body.slice(0, Math.max(0, room - 1)).replace(/\s+\S*$/, "") + "…";
+  return body ? `${body}\n\n${sourcesLine}` : sourcesLine;
 }
 
 export const PILLAR_LABELS_BM: Record<ExplainerPillar, string> = {

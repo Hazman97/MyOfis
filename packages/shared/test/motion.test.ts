@@ -146,3 +146,22 @@ describe("motion composition builder (Task 024)", () => {
     expect(requiredPrograms({ tools: ["motion_render"] })).toEqual(["ffmpeg", "hyperframes"]);
   });
 });
+
+test("compare table rows with fewer values than headers keep the last headers (sandbox 03-datacentre)", async () => {
+  const { fitCompareTable } = await import("../src/motionExplainer.ts");
+  const fitted = fitCompareTable({
+    template: "compare_table",
+    title: "Caj sambungan beban pusat data",
+    headers: ["Caj", "Kadar Lama", "Kadar Baharu"],
+    rows: [
+      { feature: "Caj sambungan beban", values: ["RM8.50/kW", "RM89.64/kW"], winner_index: 1 },
+      { feature: "Peningkatan", values: ["—", "Lebih 10 kali ganda"] },
+      { feature: "Nota", values: ["a"] },
+      { feature: "Lain", values: ["a", "b", "c", "d"], winner_index: 3 },
+    ],
+  });
+  expect(fitted.headers).toEqual(["Kadar Lama", "Kadar Baharu"]);
+  expect(fitted.rows.map((r) => r.values)).toEqual([["RM8.50/kW", "RM89.64/kW"], ["—", "Lebih 10 kali ganda"], ["a", "—"], ["a", "b"]]);
+  expect(fitted.rows[0]!.winner_index).toBe(1);
+  expect(fitted.rows[3]!.winner_index).toBeUndefined();
+});

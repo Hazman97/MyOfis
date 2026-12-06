@@ -366,13 +366,15 @@ export function buildCardsHtml(v: CardsVisual, spec: ThemeSpec) {
     </div>
     <div class="cards-grid">${cardsHtml}</div>
     <style>
-      .cards-head { position:relative; width:936px; display:flex; justify-content:center; align-items:center; margin-top:40px; }
+      /* The badge sits beside the title in the flow (it used to be absolute and covered long titles, seen 2026-12-06). */
+      .cards-head { width:936px; display:flex; justify-content:center; align-items:center; gap:24px; margin:40px 0 44px 0; }
+      .cards-head .main-title { flex:0 1 auto; min-width:0; margin:0; }
       .cards-count-badge {
-        position:absolute; right:0; top:-10px;
-        width:86px; height:86px; border-radius:50%;
+        flex:none; min-width:86px; height:86px; padding:0 22px; box-sizing:border-box; border-radius:43px;
+        white-space:nowrap;
         background:${spec.accent}; color:${spec.isLight ? "#FAF5E8" : "#0B0D13"};
         display:flex; align-items:center; justify-content:center;
-        font-family:${spec.fontDisplay}; font-size:44px; font-weight:900;
+        font-family:${spec.fontDisplay}; font-size:${(v.count_badge ?? "").length > 3 ? 34 : 44}px; font-weight:900;
         box-shadow: 6px 6px 0 ${shadowColor};
       }
       .cards-grid {
@@ -672,8 +674,9 @@ export function buildBeatsLayerHtml(opts: {
         if (rb.kind === "highlight" && rb.target) {
           var rt = findBeatTarget(rb.target);
           if (rt) {
-            if (!rt.dataset.origBorder) rt.dataset.origBorder = rt.style.borderColor || "";
-            if (!rt.dataset.origShadow) rt.dataset.origShadow = rt.style.boxShadow || "";
+            // "" is a valid saved value (no inline style), so test for "never saved", not falsy.
+            if (rt.dataset.origBorder === undefined) rt.dataset.origBorder = rt.style.borderColor || "";
+            if (rt.dataset.origShadow === undefined) rt.dataset.origShadow = rt.style.boxShadow || "";
             rt.style.borderColor = rt.dataset.origBorder;
             rt.style.boxShadow = rt.dataset.origShadow;
           }

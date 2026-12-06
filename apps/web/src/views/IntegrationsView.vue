@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { Archive, Film, GitBranch, Globe, LoaderCircle, Send, Volume2 } from "lucide-vue-next";
 import ConfirmButton from "../components/ConfirmButton.vue";
 import PageHeader from "../components/PageHeader.vue";
@@ -24,6 +24,49 @@ const ttsMsg = ref("");
 const ttsError = ref("");
 const ttsTesting = ref(false);
 const ttsAudioUrl = ref<string | null>(null);
+// Voice dropdown: list from the TTS server (openai-edge-tts /v1/voices/all), Malay first. "Taip sendiri" keeps any id.
+const CUSTOM_VOICE = "__custom__";
+const ttsVoices = ref<{ name: string; language: string; gender: string }[]>([]);
+const ttsVoicesError = ref("");
+const ttsVoiceCustom = ref(false);
+const voiceLabel = (v: { name: string; gender: string }) =>
+  `${v.name.replace(/^[a-z]{2,3}-[A-Z]{2}-/, "").replace(/Neural$/, "")} (${v.gender === "Female" ? "perempuan" : v.gender === "Male" ? "lelaki" : v.gender || "?"}) · ${v.name}`;
+const ttsVoiceGroups = computed(() => {
+  const all = ttsVoices.value;
+  const take = (label: string, pick: (v: { name: string; language: string }) => boolean) => ({ label, voices: all.filter(pick) });
+  const groups = [
+    take("Bahasa Melayu", (v) => v.language.startsWith("ms-")),
+    take("Bahasa Indonesia (hampir sama)", (v) => v.language.startsWith("id-")),
+    take("Pelbagai bahasa (Multilingual, cuba dengar dulu)", (v) => /Multilingual/i.test(v.name)),
+    take("English", (v) => v.language.startsWith("en-") && !/Multilingual/i.test(v.name)),
+  ];
+  const used = new Set(groups.flatMap((g) => g.voices.map((v) => v.name)));
+  groups.push(take("Bahasa lain", (v) => !used.has(v.name)));
+  return groups.filter((g) => g.voices.length);
+});
+const ttsVoiceSelect = computed({
+  get: () => (ttsVoiceCustom.value ? CUSTOM_VOICE : ttsForm.voice),
+  set: (v: string) => {
+    if (v === CUSTOM_VOICE) {
+      ttsVoiceCustom.value = true;
+      return;
+    }
+    ttsVoiceCustom.value = false;
+    ttsForm.voice = v;
+  },
+});
+async function loadTtsVoices() {
+  ttsVoicesError.value = "";
+  try {
+    const r = await api.ttsVoices();
+    ttsVoices.value = r.voices;
+    ttsVoicesError.value = r.error ?? "";
+  } catch (e) {
+    ttsVoicesError.value = (e as Error).message;
+  }
+  // a saved voice that is not in the list (another TTS server, or typed by hand) stays editable
+  if (ttsForm.voice && !ttsVoices.value.some((v) => v.name === ttsForm.voice)) ttsVoiceCustom.value = true;
+}
 const pubHdForm = reactive({
   enabled: false,
   max_mb: 500,
@@ -60,6 +103,7 @@ onMounted(async () => {
     ttsForm.model = r.tts.model;
     ttsForm.voice = r.tts.voice;
     ttsForm.speed = r.tts.speed;
+    if (r.tts.base_url) void loadTtsVoices();
   }
   fillWebSearch(r.web_search);
   assistant.value = r.assistant ?? null;
@@ -133,6 +177,7 @@ async function saveTts() {
     tts.value = res.tts;
     ttsForm.api_key = "";
     ttsMsg.value = "Saved.";
+    void loadTtsVoices();
   } catch (e) {
     ttsError.value = (e as Error).message;
   }
@@ -457,7 +502,21 @@ const mb = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
           </div>
           <div>
             <label class="label" for="tts-voice">Voice ID (optional)</label>
-            <input id="tts-voice" v-model="ttsForm.voice" class="input font-mono" placeholder="optional voice" />
+            <select id="tts-voice" v-model="ttsVoiceSelect" class="input">
+              <option v-if="!ttsForm.voice && !ttsVoiceCustom" value="">Pilih suara…</option>
+              <optgroup v-for="g in ttsVoiceGroups" :key="g.label" :label="g.label">
+                <option v-for="v in g.voices" :key="v.name" :value="v.name">{{ voiceLabel(v) }}</option>
+              </optgroup>
+              <option :value="CUSTOM_VOICE">Taip sendiri…</option>
+            </select>
+            <input
+              v-if="ttsVoiceCustom"
+              v-model="ttsForm.voice"
+              class="input font-mono mt-1"
+              placeholder="contoh: ms-MY-YasminNeural"
+              aria-label="Voice ID sendiri"
+            />
+            <p v-if="ttsVoicesError" class="mt-1 text-[11px] text-muted">Senarai suara tidak dapat dimuat ({{ ttsVoicesError }}).</p>
           </div>
           <div>
             <label class="label" for="tts-speed">Speed ({{ ttsForm.speed }}x)</label>

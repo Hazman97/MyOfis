@@ -11,8 +11,11 @@ import {
   countWords,
   validateExplainerScript,
   extractVisualNumbers,
+  extractTextNumbers,
   validateNumbersInFactSheet,
   validateExplainerFacts,
+  ensureSourcesLine,
+  factsOutsideVerifiedResearch,
   buildComposition,
 } from "../src/index.ts";
 
@@ -498,3 +501,126 @@ describe("Task 074: validateExplainerFacts (pillars, trend 2-domain/7-day, money
   });
 });
 
+
+describe("Live failure 2026-12-06: numbers from the fact claim, and the Sumber line", () => {
+  const base = (): ExplainerScript =>
+    ExplainerScript.parse({
+      topic: "Internet di Malaysia",
+      pillar: "tech",
+      language: "ms",
+      hook: "Betul ke internet kita laju?",
+      scenes: [
+        {
+          id: "s4",
+          narration: "Bulan Speed Test Selangor 2026 sahaja, hampir 100,000 ujian direkodkan.",
+          on_screen: "~100,000 ujian",
+          visual: { template: "big_stat", number: "100,000", label: "Ujian kelajuan" },
+        },
+      ],
+      outro: "Komen di bawah!",
+      sources: ["https://www.mcmc.gov.my/x"],
+      fact_sheet: [
+        {
+          claim: "Inisiatif Bulan Speed Test Selangor 2026 merekodkan hampir 100,000 ujian",
+          value: "~100,000 ujian",
+          source_url: "https://www.mcmc.gov.my/x",
+        },
+      ],
+    });
+
+  test("a year that is only in the claim is sourced", () => {
+    expect(validateNumbersInFactSheet(base()).ok).toBe(true);
+  });
+
+  test("a number in neither value, claim nor title is still refused", () => {
+    const s = base();
+    s.scenes[0]!.narration = "Lebih 250,000 ujian pada 2026.";
+    const r = validateNumbersInFactSheet(s);
+    expect(r.ok).toBe(false);
+    expect(r.unverifiedNumbers.join(" ")).toContain("250");
+  });
+
+  test("import mode: a fact that failed the source check cannot be cited (sandbox 01-internet)", () => {
+    const research = [
+      { claim: "U Mobile capai lebih 90% liputan 5G", value: ">90%", source_url: "https://a.my/5g", verified: true },
+      { claim: "Kelajuan purata 214.69 Mbps, tangga ke-28", value: "214.69 Mbps", source_url: "https://b.my/speed", verified: false },
+      { claim: "Putrajaya 224 Mbps", value: "224 Mbps", source_url: "https://a.my/5g", verified: false },
+    ];
+    expect(factsOutsideVerifiedResearch([{ claim: "Lebih 90% liputan 5G", value: "lebih 90%", source_url: "https://a.my/5g/" }], research)).toEqual([]);
+    const bad = factsOutsideVerifiedResearch(
+      [
+        { claim: "Purata 214.69 Mbps", value: "214.69 Mbps", source_url: "https://b.my/speed" },
+        { claim: "Putrajaya 224 Mbps", value: "224 Mbps", source_url: "https://a.my/5g" },
+      ],
+      research,
+    );
+    expect(bad).toHaveLength(2);
+    expect(bad[0]).toContain("not one of the verified research links");
+    expect(bad[1]).toContain("224 Mbps");
+  });
+
+  test("ensureSourcesLine appends, moves, and keeps the length cap", () => {
+    const fs = base().fact_sheet;
+    expect(ensureSourcesLine("Caption\n#tech", fs)).toBe("Caption\n#tech\n\nSumber: mcmc.gov.my");
+    expect(ensureSourcesLine("Caption\nSumber: MCMC\n#tech #my", fs)).toBe("Caption\n#tech #my\n\nSumber: MCMC");
+    const long = ensureSourcesLine("x ".repeat(1500), fs, 200);
+    expect(long.length).toBeLessThanOrEqual(200);
+    expect(long.endsWith("Sumber: mcmc.gov.my")).toBe(true);
+    expect(validateExplainerFacts(base(), { extraText: ensureSourcesLine("Caption tanpa sumber", fs) }).ok).toBe(true);
+  });
+
+  test("sandbox run 01-internet: section labels, thousands commas, number words, 5G and RM5B", () => {
+    expect(extractTextNumbers("Fakta 2")).toEqual([]);
+    expect(extractTextNumbers("Langkah 3: 3 GB")).toEqual(["3 GB"]);
+    expect(extractTextNumbers("nombor 60 digit")).toEqual(["60"]); // sandbox 04-whatsapp: a real number, not an ordinal
+    expect(extractTextNumbers("~100,000 ujian, 1,200 lokasi")).toEqual(["100,000", "1,200"]);
+    expect(extractTextNumbers("U Mobile: 5G >90%")).toEqual(["90%"]);
+    expect(extractTextNumbers("4K 120fps")).toEqual(["4K", "120fps"]);
+
+    const s = ExplainerScript.parse({
+      topic: "5G",
+      pillar: "tech",
+      language: "ms",
+      hook: "5G kita dah luas?",
+      scenes: [
+        {
+          id: "s2",
+          section: "Fakta 2",
+          narration: "U Mobile capai lebih 90% liputan 5G, 9 bulan awal. Kerajaan beri RM5 bilion.",
+          on_screen: "5G >90%, 9 bulan awal",
+          visual: { template: "big_stat", number: "RM5B", label: "JENDELA" },
+        },
+        {
+          id: "s4",
+          narration: "Hampir 100,000 ujian dari 1,200 lokasi.",
+          on_screen: "~100,000 ujian",
+          visual: { template: "bar_chart", title: "MCMC", bars: [{ label: "Ujian", value: 100000 }, { label: "Lokasi", value: 1200 }] },
+        },
+      ],
+      outro: "Follow!",
+      sources: ["https://example.my/a"],
+      fact_sheet: [
+        { claim: "Lebih 90% liputan 5G, sembilan bulan lebih awal", value: ">90%", source_url: "https://example.my/a" },
+        { claim: "RM5 bilion untuk JENDELA", value: "RM5 bilion", source_url: "https://example.my/a" },
+        { claim: "Hampir 100,000 ujian dari 1,200 lokasi baharu", value: "~100,000; 1,200", source_url: "https://example.my/a" },
+      ],
+    });
+    expect(validateNumbersInFactSheet(s).unverifiedNumbers).toEqual([]);
+
+    // Cards: "3 tip" over 3 cards and a "1/3" badge are structure, not claims; "5 tip" over 3 cards is not.
+    expect(extractVisualNumbers({ template: "cards", title: "3 tip elak rugi", items: [{ label: "a" }, { label: "b" }, { label: "c" }], count_badge: "1/3" } as never)).toEqual([]);
+    expect(extractVisualNumbers({ template: "cards", title: "5 tip", items: [{ label: "a" }, { label: "b" }, { label: "c" }] } as never)).toEqual(["5"]);
+
+    // Sandbox run 03-datacentre: "8.5" vs sourced "RM8.50", and "73" rounded from "73.088" are the same facts.
+    s.fact_sheet.push({ claim: "Kadar lama RM8.50; dimohon 73.088 juta liter", value: "RM8.50; 73.088", source_url: "https://example.my/a" } as never);
+    s.scenes[1]!.narration = "Dulu RM8.50, kini 8.5 dan dulu minta 73 juta liter, kira-kira 73.1 juta.";
+    expect(validateNumbersInFactSheet(s).unverifiedNumbers).toEqual([]);
+    s.scenes[1]!.narration = "Dalam 7 tahun sahaja."; // derived span of years: still refused
+    expect(validateNumbersInFactSheet(s).unverifiedNumbers.join(" ")).toContain("7");
+    s.scenes[1]!.narration = "Hampir 100,000 ujian dari 1,200 lokasi.";
+
+    // An invented target is still caught.
+    s.scenes[0]!.on_screen = "Sasaran 100%";
+    expect(validateNumbersInFactSheet(s).unverifiedNumbers.join(" ")).toContain("100%");
+  });
+});

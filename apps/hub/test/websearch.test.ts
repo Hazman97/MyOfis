@@ -1,6 +1,6 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { AgentEvent } from "@agent-office/shared";
-import { parseDuckDuckGoLite } from "../src/websearch.ts";
+import { _resetDuckDuckGoPacing, parseDuckDuckGoLite, searchWeb } from "../src/websearch.ts";
 import { createTestEnv, waitFor, type TestEnv } from "./helpers.ts";
 
 /** Shape of DuckDuckGo's lite page: an ad row, then organic results. */
@@ -40,6 +40,13 @@ beforeAll(() => {
   });
 });
 afterAll(() => fake.stop(true));
+const sleeps: number[] = [];
+beforeEach(() => {
+  sleeps.length = 0;
+  _resetDuckDuckGoPacing(async (ms) => {
+    sleeps.push(ms);
+  });
+});
 afterEach(async () => {
   await env?.close();
 });
@@ -100,5 +107,34 @@ describe("web search through the hub", () => {
     expect(result).toMatchObject({ tool: "web_search", ok: true });
     expect(seen.at(-1)).toEqual({ path: "brave", key: "BSA-secret-key-123456", q: "sewa kamera KL" });
     expect(JSON.stringify(env.hub.hub.store.state)).not.toContain("BSA-secret-key-123456");
+  });
+});
+
+describe("DuckDuckGo pacing (several agents at once, 2026-12-06)", () => {
+  const plan = { order: ["duckduckgo" as const], searxngUrl: "", keys: {} };
+  const base = () => `http://127.0.0.1:${fake.port}`;
+
+  test("parallel searches go one at a time with a gap, and repeats come from the cache", async () => {
+    ddgMode = "ok";
+    const before = seen.length;
+    await Promise.all([searchWeb(plan, "a", 3, base()), searchWeb(plan, "b", 3, base()), searchWeb(plan, "c", 3, base())]);
+    expect(seen.length - before).toBe(3);
+    expect(sleeps.filter((ms) => ms > 0).length).toBeGreaterThanOrEqual(2); // 2nd and 3rd waited for the gap
+    await searchWeb(plan, "A ", 3, base()); // same query, cached
+    expect(seen.length - before).toBe(3);
+  });
+
+  test("a CAPTCHA gets one patient retry, then DuckDuckGo rests and the next provider answers", async () => {
+    ddgMode = "captcha";
+    const before = seen.length;
+    const withSx = { order: ["duckduckgo" as const, "searxng" as const], searxngUrl: base(), keys: {} };
+    const r1 = await searchWeb(withSx, "x1", 3, base());
+    expect(r1.provider).toBe("searxng");
+    expect(seen.slice(before).filter((s) => s.path === "ddg").length).toBe(2); // first try + one retry
+    expect(sleeps).toContain(20_000);
+    const r2 = await searchWeb(withSx, "x2", 3, base()); // resting: DuckDuckGo is not called again
+    expect(r2.provider).toBe("searxng");
+    expect(seen.slice(before).filter((s) => s.path === "ddg").length).toBe(2);
+    ddgMode = "ok";
   });
 });

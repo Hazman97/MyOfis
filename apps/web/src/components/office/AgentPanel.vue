@@ -126,7 +126,7 @@ const togglePause = () =>
         <div v-if="job && run" class="card p-3">
           <div class="flex items-start gap-2">
             <p class="min-w-0 flex-1 text-sm font-medium">{{ job.title }}</p>
-            <StatusBadge :status="job.status" />
+            <StatusBadge :status="job.status" :outcome="run.outcome ?? null" />
           </div>
           <div class="mt-1 flex items-center gap-2 text-xs text-muted">
             <span>started {{ fmtTime(run.started_at) }}</span>

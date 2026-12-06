@@ -1496,7 +1496,11 @@ export class Studio {
     const caption = (scriptRow.meta.caption ?? "").trim() || scriptRow.title;
     const noteParts: string[] = [];
     if (parsedOut.voice_synthesized === false) {
-      noteParts.push("TTS tidak tersedia — video dirender tanpa suara (teks atas skrin sahaja).");
+      noteParts.push(
+        this.hub.integrations?.tts.plan()
+          ? "TTS tidak menjawab — video dirender tanpa suara (teks atas skrin sahaja). Semak servis edge-tts di Sistem → Servis, kemudian render semula."
+          : "Suara belum disambung — video dirender tanpa suara. Isi Tetapan → Integrasi → TTS (panduan: docs/edge-tts.md), kemudian render semula.",
+      );
     }
     if (parsedOut.hd_failed) {
       noteParts.push(`Video HD gagal (${parsedOut.hd_failed}) — menggunakan video render asal.`);
@@ -1532,6 +1536,7 @@ export class Studio {
           pillar: scriptRow.meta?.pillar,
           script_draft_id: scriptRow.id,
           ...(parsedOut.render_mode ? { render_mode: parsedOut.render_mode } : {}),
+          ...(typeof parsedOut.voice_synthesized === "boolean" ? { has_voice: parsedOut.voice_synthesized } : {}),
           bulk_when: "queue",
         }),
       }),

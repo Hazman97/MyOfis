@@ -290,7 +290,8 @@ describe("Task 074: Two-step daily infographic videos (script -> approve -> rend
     expect(videoDraft.meta?.script_draft_id).toBe(scriptDraft.id);
     expect(videoDraft.meta?.video_upload_id).toBe("up_rendered_074");
     expect(videoDraft.meta?.bulk_when).toBe("queue");
-    expect(videoDraft.self_check?.notes).toContain("TTS tidak tersedia");
+    expect(videoDraft.self_check?.notes).toContain("tanpa suara");
+    expect(videoDraft.meta?.has_voice).toBe(false);
 
     // Step 2: approving the video draft queues it (0 Zernio posts!)
     const appVideo = await env.api(`/api/drafts/${videoDraft.id}/decide`, { body: { decision: "approve" } });
@@ -723,8 +724,12 @@ describe("Task 074: Two-step daily infographic videos (script -> approve -> rend
     const fakeCtx = {
       projectContext: { projects: [{ id: "prj_1", slug: "info", name: "Info", brief: null, features: [], drafts: [], social: [], publish: null }] },
       projectId: "prj_1",
-      saveDraft: () => ({ ok: true }),
+      saveDraft: (d: unknown) => {
+        saved.push(d);
+        return { ok: true };
+      },
     } as unknown as ToolContext;
+    const saved: unknown[] = [];
 
     // M3: pasted: true with an unsourced number MUST be refused
     const sneakyScript = {
@@ -747,18 +752,21 @@ describe("Task 074: Two-step daily infographic videos (script -> approve -> rend
       ),
     ).rejects.toThrow(/Unverified numbers/i);
 
-    // L3: caption missing Sumber: line MUST be refused
-    await expect(
-      tool.execute(
-        {
-          project: "info",
-          script: SAMPLE_SCRIPT,
-          caption: "WiFi 7 sangat laju tanpa baris sumber",
-          self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
-        },
-        fakeCtx,
-      ),
-    ).rejects.toThrow(/Sumber:/i);
+    // L3 (changed 2026-12-06): a caption without a Sumber: line gets one built from the fact sheet, instead of a refusal
+    // (the small model kept forgetting it and the whole script was thrown away).
+    saved.length = 0;
+    await tool.execute(
+      {
+        project: "info",
+        script: SAMPLE_SCRIPT,
+        caption: "WiFi 7 sangat laju tanpa baris sumber",
+        self_check: { facts_match_brief: true, only_released_features: true, no_overclaims: true, tone_and_language_match: true, notes: "" },
+      },
+      fakeCtx,
+    );
+    const body = String((saved[0] as { meta?: { caption?: string } } | undefined)?.meta?.caption ?? "");
+    expect(body.startsWith("WiFi 7 sangat laju tanpa baris sumber")).toBe(true);
+    expect(body.split("\n").pop()).toMatch(/^Sumber: \S/);
   });
 
   test("10. L1: afterExplainerVideo records hd_failed fallback note on the created video draft", async () => {

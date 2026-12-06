@@ -416,6 +416,13 @@ async function decide(decision: "approve" | "reject") {
         >
           {{ draft.meta.render_mode === "static" ? "Tanpa animasi" : "Animasi penuh" }}
         </span>
+        <span
+          v-if="draft.meta?.has_voice === false"
+          class="rounded-full bg-signal-soft px-2.5 py-0.5 text-[11px] font-medium text-signal"
+          title="Video ini tiada suara latar. Sambung TTS di Tetapan → Integrasi → TTS, kemudian render semula."
+        >
+          Tanpa suara
+        </span>
         <RouterLink :to="{ name: 'studio', params: { id: draft.meta.video_upload_id }, query: draft.status === 'draft' ? { draft: draft.id } : {} }" class="btn btn-sm btn-primary">Open in Video Studio</RouterLink>
         <a :href="api.uploadUrl(draft.meta.video_upload_id, true)" class="btn btn-sm" download>Download video</a>
         <button type="button" class="btn btn-sm" @click="openInOpenCut(draft.meta.video_upload_id, `${draft.title}.mp4`)">Edit in OpenCut</button>

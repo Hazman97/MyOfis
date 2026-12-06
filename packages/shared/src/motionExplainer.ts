@@ -28,8 +28,8 @@ import {
 
 /**
  * Task 029 + Task 086: Standalone HTML/CSS/JS compositions for the 6 technical infographic templates
- * + the opening Hook scene (0.0–1.5s).
- * 1080×1920 (9:16), TikTok safe areas respected, offline only (no external CDN or fonts),
+ * + the opening Hook scene (0.0â€“1.5s).
+ * 1080Ã—1920 (9:16), TikTok safe areas respected, offline only (no external CDN or fonts),
  * deterministic `renderAt(t)` timeline scrubbing (no rAF, no real clock), subtle camera push-in (1.0 -> 1.06),
  * and every entrance animation settles cleanly by 70% of the scene duration. Pure.
  */
@@ -71,8 +71,11 @@ export function easeOutBack(p: number): number {
 }
 
 /**
- * Pure stagger progress: guarantees every item reaches 1.0 by `settleEnd` (70% of scene duration).
+ * Pure stagger progress: guarantees every item reaches 1.0 by `settleEnd` (70% of the scene, at most SETTLE_MAX_S).
  */
+/** Longest time (s) the staggered reveal of a scene's items may take, however long the scene is. */
+export const SETTLE_MAX_S = 6;
+
 export function staggerProgress(sec: number, idx: number, total: number, settleEnd: number): number {
   const count = Math.max(1, total);
   const itemDur = Math.min(0.55, Math.max(0.25, settleEnd / (count * 0.75 + 0.6)));
@@ -265,7 +268,8 @@ function wrapHtmlShell(opts: {
   <script>
     (function() {
       var duration = ${duration};
-      var settleEnd = duration * 0.7;
+      // Items (bars, cards, points) finish appearing within 6 s: in a 23 s scene, 70% left the 2nd bar empty until 15 s.
+      var settleEnd = Math.min(duration * 0.7, ${SETTLE_MAX_S});
       var t = 0;
       ${SHARED_JS_HELPERS}
       ${particles.js}
@@ -306,10 +310,10 @@ function wrapHtmlShell(opts: {
 </html>`;
 }
 
-// ---------------------------------------------------------------- Part D: Hook Opening Scene (0.0–1.5 s)
+// ---------------------------------------------------------------- Part D: Hook Opening Scene (0.0â€“1.5 s)
 
 /**
- * Build the punchy 0.0–1.5 s opening Hook scene from `script.hook`.
+ * Build the punchy 0.0â€“1.5 s opening Hook scene from `script.hook`.
  * Returns `null` when `hook` is empty/whitespace (skipped cleanly). Pure.
  */
 export function buildHookSceneHtml(
@@ -539,7 +543,31 @@ function buildSpectrumHtml(v: SpectrumVisual, pal: MotionPalette, _duration: num
 
 // ---------------------------------------------------------------- Template 2: Compare Table (icons in headers, slide rows, winner highlight)
 
-function buildCompareTableHtml(v: CompareTableVisual, pal: MotionPalette, _duration: number) {
+/**
+ * Make every row carry one value per header. Rows with fewer values than headers (seen 2026-12-06, 03-datacentre:
+ * headers "Caj, Kadar Lama, Kadar Baharu" over rows of old/new values) keep the last headers, since the extra first
+ * one is a heading for the feature column; short rows are padded with "—" and long rows are cut. Pure.
+ */
+export function fitCompareTable(v: CompareTableVisual): CompareTableVisual {
+  // the row length most rows use (ties: the longer one) decides how many value columns there are
+  const counts = new Map<number, number>();
+  for (const r of v.rows) counts.set(r.values.length, (counts.get(r.values.length) ?? 0) + 1);
+  const usual = [...counts].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? v.headers.length;
+  const headers = usual > 0 && usual < v.headers.length ? v.headers.slice(-usual) : v.headers;
+  const n = headers.length;
+  return {
+    ...v,
+    headers,
+    rows: v.rows.map((r) => {
+      const values = r.values.slice(0, n);
+      while (values.length < n) values.push("—");
+      return { ...r, values, winner_index: r.winner_index !== undefined && r.winner_index < n ? r.winner_index : undefined };
+    }),
+  };
+}
+
+function buildCompareTableHtml(raw: CompareTableVisual, pal: MotionPalette, _duration: number) {
+  const v = fitCompareTable(raw);
   const headerHtml = v.headers
     .map((h, i) => {
       const iconName = pickIcon(h, "sparkles");

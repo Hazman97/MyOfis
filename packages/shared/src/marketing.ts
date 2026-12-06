@@ -319,6 +319,8 @@ export const WebPost = z.object({
   explainer_job_id: z.string().max(64).nullable().optional(),
   /** Task 086: How the explainer video was rendered ("hyperframes" | "frames" | "static"). */
   render_mode: z.enum(["hyperframes", "frames", "static"]).optional(),
+  /** false when the explainer was rendered without a voice-over (TTS not set up or not answering). */
+  has_voice: z.boolean().optional(),
   /** Approve-time posting intent: "queue" puts the draft in the account's next queue slot instead of posting now (Task 073/074). */
   bulk_when: z.enum(["queue", "daily", "draft"]).optional(),
   /** True when the video script was pasted without fact-sheet verification. */

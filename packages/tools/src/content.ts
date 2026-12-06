@@ -10,13 +10,15 @@ import {
   formatScriptDraftBody,
   placementCheck,
   validateExplainerFacts,
+  ensureSourcesLine,
+  factsOutsideVerifiedResearch,
   validateExplainerScript,
   type ProjectContext,
 } from "@agent-office/shared";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
 
 /**
- * Marketing's tools (spec §8.4): it reads ONLY the brief, the feature log and
+ * Marketing's tools (spec Â§8.4): it reads ONLY the brief, the feature log and
  * past drafts that the hub put in the run's project context, and it can only
  * write drafts. Plus the Coder's feature note.
  */
@@ -49,7 +51,7 @@ export function validateDraftAgainstBrief(p: Ctx, body: string, selfCheck: z.inf
   const banned = forbiddenPhrases(p).find((f) => lower.includes(f));
   if (banned) throw new ToolDenied(`the draft says "${banned}", which the brief forbids. Rewrite without it.`);
   const copied = kind === "style_guide" ? null : copiedFrom(body, p.brief?.good_examples ?? []);
-  if (copied) throw new ToolDenied(`the draft copies an example post word for word ("${copied}…"). Learn the style; write new sentences.`);
+  if (copied) throw new ToolDenied(`the draft copies an example post word for word ("${copied}â€¦"). Learn the style; write new sentences.`);
 }
 
 function pickProject(ctx: ToolContext, slug: string | undefined): Ctx {
@@ -113,7 +115,7 @@ const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 /** Phrases the brief forbids, taken from quoted text in `do_not` (e.g. guna "terbaik di Malaysia"), plus the spec's example. */
 function forbiddenPhrases(p: Ctx): string[] {
   const out = new Set(["terbaik di malaysia"]);
-  for (const rule of p.brief?.do_not ?? []) for (const m of rule.matchAll(/["“”']([^"“”']{3,80})["“”']/g)) out.add(m[1]!.toLowerCase());
+  for (const rule of p.brief?.do_not ?? []) for (const m of rule.matchAll(/["â€œâ€']([^"â€œâ€']{3,80})["â€œâ€']/g)) out.add(m[1]!.toLowerCase());
   return [...out];
 }
 
@@ -150,7 +152,7 @@ export const saveDraftTool = defineTool({
     images: z.array(z.string().max(64)).max(10).optional().describe("Image upload ids rendered by design_render (or attached), in carousel order"),
     video: z.string().max(64).optional().describe('A video to post with this caption: a video_id from video_edit, "last" (the newest video_edit render), or the id of a video the owner sent'),
     placement: DraftPlacement.optional().describe("Social placement: tiktok, ig_feed, ig_carousel, ig_reels, ig_story, fb_feed, fb_reels, fb_story, threads, yt_shorts"),
-    set_id: z.string().regex(/^[A-Za-z0-9_-]{3,40}$/).optional().describe("Group ID shared across all platform drafts of one post idea (3–40 chars: letters, digits, _, -)"),
+    set_id: z.string().regex(/^[A-Za-z0-9_-]{3,40}$/).optional().describe("Group ID shared across all platform drafts of one post idea (3â€“40 chars: letters, digits, _, -)"),
     proposed_publish_at: z.string().datetime({ offset: true }).max(40).optional().describe("Optional proposed publish ISO timestamp with offset (e.g. from content_week)"),
     first_comment: z.string().trim().max(1000).optional().describe("Optional first comment to post automatically where supported (IG/FB/YouTube/Threads, not TikTok or Stories)"),
   }),
@@ -214,7 +216,7 @@ export const saveDraftTool = defineTool({
 export const draftWebPostTool = defineTool({
   name: "draft_web_post",
   description:
-    "Write a post for a project's own website (news, event, tournament, vlog…). It waits in the owner's Drafts inbox; when the owner approves it, " +
+    "Write a post for a project's own website (news, event, tournament, vlogâ€¦). It waits in the owner's Drafts inbox; when the owner approves it, " +
     "Agent Office publishes it to the site. Use the project's post types (see read_brief: website publishing). Body is Markdown. " +
     "Use the owner's photo as the cover with cover_photo (1 = the first photo they sent with this message). Never invent prices, dates or prizes: ask the owner if a fact is missing.",
   category: "write",
@@ -236,7 +238,7 @@ export const draftWebPostTool = defineTool({
   describe: (i) => `draft a ${i.post_type} post: ${i.title}`,
   async execute(i, ctx) {
     const p = pickProject(ctx, i.project);
-    if (!p.publish) throw new ToolDenied(`${p.name} has no website publishing set up. Tell the owner to set it in Projects → Website publishing, or write the post with save_draft instead.`);
+    if (!p.publish) throw new ToolDenied(`${p.name} has no website publishing set up. Tell the owner to set it in Projects â†’ Website publishing, or write the post with save_draft instead.`);
     if (!p.publish.post_types.includes(i.post_type)) throw new ToolDenied(`post_type must be one of: ${p.publish.post_types.join(", ")}`);
     const failed = (["facts_match_brief", "only_released_features", "no_overclaims", "tone_and_language_match"] as const).filter((k) => !i.self_check[k]);
     if (failed.length) throw new ToolDenied(`self-check failed (${failed.join(", ")}). Fix the post so every check is true, then save it again.`);
@@ -279,7 +281,7 @@ export const readBookingsTool = defineTool({
   describe: (i) => `read bookings ${i.from ?? "today"}${i.to ? ` to ${i.to}` : ""}`,
   async execute(i, ctx) {
     const p = pickProject(ctx, i.project);
-    if (!p.publish) throw new ToolDenied(`${p.name} is not connected to Agent Office (Projects → Website).`);
+    if (!p.publish) throw new ToolDenied(`${p.name} is not connected to Agent Office (Projects â†’ Website).`);
     const params: Record<string, string> = {};
     if (i.from) params.from = i.from;
     if (i.to) params.to = i.to;
@@ -320,8 +322,8 @@ export const updateWebPostTool = defineTool({
   }),
   risk: () => "review",
   describe: (i) => {
-    const changes = (["title", "excerpt", "post_type", "event_date", "event_time", "location"] as const).filter((k) => i[k] !== undefined).map((k) => `${k} → ${i[k]}`);
-    if (i.tags) changes.push(`tags → ${i.tags.join(", ")}`);
+    const changes = (["title", "excerpt", "post_type", "event_date", "event_time", "location"] as const).filter((k) => i[k] !== undefined).map((k) => `${k} â†’ ${i[k]}`);
+    if (i.tags) changes.push(`tags â†’ ${i.tags.join(", ")}`);
     if (i.body) changes.push("new body text");
     return `update the live post ${i.draft_id}: ${changes.join("; ") || "no changes"} (${i.reason})`;
   },
@@ -421,16 +423,29 @@ export const saveScriptDraftTool = defineTool({
     if (!scriptRes.valid) {
       throw new ToolDenied(`Script validation failed: ${scriptRes.errors.join("; ")}`);
     }
-    const factRes = validateExplainerFacts(script, { extraText: i.caption });
+    // The "Sumber:" line is mechanical: build/move it ourselves instead of failing the whole script.
+    const caption = ensureSourcesLine(i.caption, script.fact_sheet ?? []);
+    const factRes = validateExplainerFacts(script, { extraText: caption });
     if (!factRes.ok) {
       throw new ToolDenied(`Fact/policy check failed: ${factRes.errors.join("; ")}`);
     }
-    const body = formatScriptDraftBody(script, i.caption);
+    // Import mode: only facts that passed the hub's source check may be cited.
+    const researchSheet = (ji.research as { fact_sheet?: unknown } | undefined)?.fact_sheet;
+    if (Array.isArray(researchSheet)) {
+      const bad = factsOutsideVerifiedResearch(script.fact_sheet ?? [], researchSheet as Parameters<typeof factsOutsideVerifiedResearch>[1]);
+      if (bad.length) {
+        throw new ToolDenied(
+          `Fact/policy check failed: these facts did not pass the source check and may not be used: ${bad.join("; ")}. ` +
+            "Use only the FAKTA DISAHKAN list from the brief (same source_url), then save again.",
+        );
+      }
+    }
+    const body = formatScriptDraftBody(script, caption);
     const meta = WebPost.parse({
       post_type: "social",
       script,
       fact_sheet: script.fact_sheet,
-      caption: i.caption,
+      caption,
       pillar: script.pillar ?? "tech",
       tiktok_account: i.tiktok_account ?? null,
       social_account: i.tiktok_account ?? null,
