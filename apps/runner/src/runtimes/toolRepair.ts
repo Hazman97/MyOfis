@@ -331,7 +331,7 @@ export function repairInvalidInput(tools: Record<string, { inputSchema?: unknown
     if (stringified) {
       console.warn(`[toolRepair] ${toolCall.toolName}: ${stringified.slice(2, 600)}`);
       // keep the latest unreadable input for diagnosis (agent-written text only, never keys)
-      try {
+      if (process.env.NODE_ENV !== "test") try {
         mkdirSync(join(tmpdir(), "myofis-toolrepair"), { recursive: true });
         writeFileSync(join(tmpdir(), "myofis-toolrepair", `${toolCall.toolName}-last.json`), toolCall.input);
       } catch {}
