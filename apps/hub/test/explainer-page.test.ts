@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { WebPost } from "@agent-office/shared";
 import { agents, contentDrafts, events, jobs, projects, providers, runners, runs } from "../src/db/schema.ts";
-import { importExplainerResearch, listExplainerRequests, startExplainerRequest, verifyResearchSources } from "../src/explainerRequests.ts";
+import { importExplainerResearch, listExplainerRequests, retryExplainerRequest, startExplainerRequest, verifyResearchSources } from "../src/explainerRequests.ts";
 import { createTestEnv, type TestEnv } from "./helpers.ts";
 
 let env: TestEnv;
@@ -91,6 +91,45 @@ beforeAll(async () => {
           "<html><body><p>Kerajaan negeri memperuntukkan dana tambahan bagi projek tebatan banjir segera.</p></body></html>",
           { headers: { "content-type": "text/html" } },
         );
+      }
+      if (path === "/miti-press.pdf") {
+        const pdfText = "MITI mengesahkan pelaburan pusat data bernilai RM20 bilion di Johor.";
+        const escaped = pdfText.replace(/([()\\])/g, "\\$1");
+        const stream = `BT /F1 12 Tf 50 700 Td (${escaped}) Tj ET`;
+        const objs = [
+          "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+          "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+          "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+          `4 0 obj << /Length ${Buffer.byteLength(stream)} >> stream\n${stream}\nendstream endobj\n`,
+          "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        ];
+        let body = "%PDF-1.4\n";
+        const offsets = [0];
+        for (const o of objs) {
+          offsets.push(Buffer.byteLength(body));
+          body += o;
+        }
+        const xrefPos = Buffer.byteLength(body);
+        body += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+        for (let i = 1; i < offsets.length; i++) {
+          body += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+        }
+        body += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+        return new Response(Buffer.from(body, "latin1"), {
+          headers: { "content-type": "application/pdf" },
+        });
+      }
+      if (path === "/bh-article") {
+        const bhHtml = `<!doctype html><html><head>
+          <meta property="og:description" content="YTL Power dan Nvidia membina infrastruktur AI 500 megawatt di Kulai." />
+          <script>window.__NUXT__={"body":"&lt;p&gt;Projek pusat data AI 500 megawatt di Kulai dijangka siap menjelang 2027.&lt;\\/p&gt;"};</script>
+        </head><body><div id="app">Memuatkan artikel...</div></body></html>`;
+        return new Response(bhHtml, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      if (path === "/binary.png") {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+          headers: { "content-type": "image/png" },
+        });
       }
       return new Response("Not Found", { status: 404 });
     },
@@ -555,5 +594,283 @@ describe("Task 081: Video Infografik hub endpoints", () => {
     });
     expect(out.verified).toBe(0);
     expect(out.failed[0]?.reason).toContain("private address refused");
+  });
+
+  test("R1 & R2 & R5: verifies official PDF via unpdf, BH-style script JSON + og:description, refuses binary PNG, and enforces RESEARCH_LENGTHS", async () => {
+    const paste = JSON.stringify({
+      topic: "Pelaburan Nvidia di Malaysia",
+      fact_sheet: [
+        {
+          claim: "Pelaburan MITI RM20 bilion",
+          value: "RM20 bilion",
+          source_url: `${baseUrl}/miti-press.pdf`,
+          title: "Siaran Media MITI",
+          quote: "MITI mengesahkan pelaburan pusat data bernilai RM20 bilion di Johor",
+        },
+        {
+          claim: "Infrastruktur AI 500 megawatt (BH script body)",
+          value: "500 megawatt",
+          source_url: `${baseUrl}/bh-article`,
+          title: "Berita Harian",
+          quote: "Projek pusat data AI 500 megawatt di Kulai dijangka siap menjelang 2027",
+        },
+        {
+          claim: "BH og:description",
+          value: "500 megawatt",
+          source_url: `${baseUrl}/bh-article`,
+          title: "Berita Harian",
+          quote: "YTL Power dan Nvidia membina infrastruktur AI 500 megawatt di Kulai",
+        },
+        {
+          claim: "BH quote tiada",
+          value: "500 megawatt",
+          source_url: `${baseUrl}/bh-article`,
+          title: "Berita Harian",
+          quote: "ayat ini langsung tiada dalam berita harian",
+        },
+        {
+          claim: "Binary PNG refused",
+          value: "100",
+          source_url: `${baseUrl}/binary.png`,
+          title: "PNG",
+          quote: "PNG",
+        },
+      ],
+    });
+
+    // R5: length_s: 30 is refused on /import (only RESEARCH_LENGTHS 45/60/75/90 allowed)
+    await expect(
+      importExplainerResearch(env.hub.hub, "owner", { text: paste, length_s: 30 }, { allowPrivateForTest: true }),
+    ).rejects.toThrow();
+
+    const res = await importExplainerResearch(env.hub.hub, "owner", { text: paste, length_s: 75 }, { allowPrivateForTest: true });
+    expect(res.status).toBe(201);
+    if (res.status !== 201) return;
+    expect(res.body.verified).toBe(3); // PDF + BH script body + BH og:description
+    expect(res.body.failed).toHaveLength(2);
+    expect(res.body.failed.find((f) => f.index === 3)?.reason).toBe("quote not found");
+    expect(res.body.failed.find((f) => f.index === 4)?.reason).toBe("page not reachable");
+  });
+
+  test("R3 & R4: reject-with-comment carries verified research & groups on one card with round 2 (round 3 refusal -> failed); retry copies research & refuses other room", async () => {
+    const db = env.hub.hub.db;
+    const paste = JSON.stringify({
+      topic: "R3 R4 Ujian Rantaian",
+      fact_sheet: [
+        {
+          claim: "Hujan lebat 145 mm",
+          value: "145 mm",
+          source_url: `${baseUrl}/page-ok-1`,
+          quote: "Jabatan Meteorologi merekodkan 145 mm hujan dalam tempoh 24 jam di Klang",
+        },
+        {
+          claim: "Mangsa banjir 3,420",
+          value: "3,420",
+          source_url: `${baseUrl}/page-ok-2`,
+          quote: "seramai 3,420 mangsa banjir dipindahkan di Selangor",
+        },
+        {
+          claim: "Fakta gagal tidak boleh masuk semakan",
+          value: "99999",
+          source_url: `${baseUrl}/page-no-quote`,
+          quote: "tiada langsung",
+        },
+      ],
+    });
+
+    const imp = await importExplainerResearch(env.hub.hub, "owner", { text: paste, length_s: 75 }, { allowPrivateForTest: true });
+    expect(imp.status).toBe(201);
+    if (imp.status !== 201) return;
+    const rootJobId = imp.body.job_id;
+    const now = new Date().toISOString();
+
+    // Seed round 1 script draft produced by rootJobId
+    db.update(jobs).set({ status: "done" }).where(eq(jobs.id, rootJobId)).run();
+    db.insert(runs)
+      .values({ id: "run_r3_1", job_id: rootJobId, agent_id: cikguId, runner_id: "rnr_081", status: "done", started_at: now, ended_at: now })
+      .run();
+    db.insert(contentDrafts)
+      .values({
+        id: "drf_r3_1",
+        workspace_id: "owner",
+        project_id: "prj_081",
+        agent_id: cikguId,
+        run_id: "run_r3_1",
+        platform: "tiktok",
+        kind: "video_script",
+        title: "R3 R4 Ujian Rantaian",
+        body: "Skrip pusingan 1",
+        original_body: "Skrip pusingan 1",
+        status: "draft",
+        meta: WebPost.parse({ post_type: "social", explainer_job_id: rootJobId, script_round: 1 }),
+        created_at: now,
+      })
+      .run();
+
+    // Reject with feedback via existing Drafts API -> triggers reviseExplainerScript
+    const rej1 = await env.api("/api/drafts/drf_r3_1/decide", {
+      method: "POST",
+      body: { decision: "reject", feedback: "Tukar hook supaya lebih pendek" },
+    });
+    expect(rej1.status).toBe(200);
+
+    // Verify revision job carries research, verified-only brief, no-search rule, and explainer_root_job_id
+    const allJobs = db.select().from(jobs).where(eq(jobs.type, "explainer_daily")).all();
+    const revJob = allJobs.find((j) => j.input?.explainer_root_job_id === rootJobId && j.input?.script_round === 2);
+    expect(revJob).toBeDefined();
+    expect(revJob!.input.research).toBeDefined();
+    const revText = String(revJob!.input.text ?? "");
+    expect(revText).toContain("145 mm");
+    expect(revText).toContain("3,420");
+    expect(revText).not.toContain("99999");
+    expect(revText).toContain("JANGAN panggil web_search");
+    expect(revText).toContain("Tukar hook supaya lebih pendek");
+
+    // GET /api/explainer/requests shows ONE card for rootJobId in `research` with round 2
+    const list1 = listExplainerRequests(env.hub.hub, "owner");
+    const matchingCards1 = list1.filter((c) => c.root_job_id === rootJobId);
+    expect(matchingCards1).toHaveLength(1);
+    expect(matchingCards1[0]!.step).toBe("research");
+    expect(matchingCards1[0]!.round).toBe(2);
+    expect(matchingCards1[0]!.revising).toBe(true);
+
+    // Simulate round 3 draft rejected -> refused (no job 4), card becomes `failed` with refusal text
+    const r3JobId = "job_r3_round3";
+    const t3 = new Date(Date.now() + 5000).toISOString();
+    db.insert(jobs)
+      .values({
+        id: r3JobId,
+        workspace_id: "owner",
+        agent_id: cikguId,
+        project_id: "prj_081",
+        type: "explainer_daily",
+        title: "Semakan skrip (3/3): R3 R4 Ujian Rantaian",
+        input: { text: "brief", explainer_root_job_id: rootJobId, script_round: 3 },
+        trigger: "manual",
+        status: "done",
+        created_at: t3,
+      })
+      .run();
+    db.insert(runs)
+      .values({ id: "run_r3_3", job_id: r3JobId, agent_id: cikguId, runner_id: "rnr_081", status: "done", started_at: t3, ended_at: t3 })
+      .run();
+    db.insert(contentDrafts)
+      .values({
+        id: "drf_r3_3",
+        workspace_id: "owner",
+        project_id: "prj_081",
+        agent_id: cikguId,
+        run_id: "run_r3_3",
+        platform: "tiktok",
+        kind: "video_script",
+        title: "R3 R4 Ujian Rantaian",
+        body: "Skrip pusingan 3",
+        original_body: "Skrip pusingan 3",
+        status: "draft",
+        meta: WebPost.parse({ post_type: "social", explainer_job_id: r3JobId, script_round: 3 }),
+        created_at: t3,
+      })
+      .run();
+
+    const rej3 = await env.api("/api/drafts/drf_r3_3/decide", {
+      method: "POST",
+      body: { decision: "reject", feedback: "Masih tak ok" },
+    });
+    expect(rej3.status).toBe(200);
+
+    const list2 = listExplainerRequests(env.hub.hub, "owner");
+    const matchingCards2 = list2.filter((c) => c.root_job_id === rootJobId);
+    expect(matchingCards2).toHaveLength(1);
+    expect(matchingCards2[0]!.step).toBe("failed");
+    expect(matchingCards2[0]!.error).toContain("3 pusingan");
+
+    // R4: Retry from another room -> 404
+    expect(() => retryExplainerRequest(env.hub.hub, "mem_other_room", rootJobId)).toThrow();
+
+    // R4: Retry via HTTP copies root job's research + verified-only brief + stays ONE card
+    const retryResp = await env.api<{ job_id: string }>(`/api/explainer/requests/${rootJobId}/retry`, { method: "POST" });
+    expect(retryResp.status).toBe(201);
+    const retriedJob = db.select().from(jobs).where(eq(jobs.id, retryResp.body.job_id)).get()!;
+    expect(retriedJob.input.explainer_root_job_id).toBe(rootJobId);
+    expect(retriedJob.input.research).toBeDefined();
+    expect(String(retriedJob.input.text)).toContain("145 mm");
+    expect(String(retriedJob.input.text)).not.toContain("99999");
+
+    const list3 = listExplainerRequests(env.hub.hub, "owner");
+    expect(list3.filter((c) => c.root_job_id === rootJobId)).toHaveLength(1);
+    // 081-review-2 L1: retry after round 3 carries highest script_round (3) so 3-round cap cannot be bypassed
+    expect(retriedJob.input.script_round).toBe(3);
+  });
+
+  test("081-review-2 M2: reviseExplainerScript copies format and theme from root job into revision job and brief", async () => {
+    const db = env.hub.hub.db;
+    const paste = JSON.stringify({
+      topic: "M2 Cerita Format & Tema",
+      fact_sheet: [
+        {
+          claim: "Hujan lebat 145 mm",
+          value: "145 mm",
+          source_url: `${baseUrl}/page-ok-1`,
+          quote: "Jabatan Meteorologi merekodkan 145 mm hujan dalam tempoh 24 jam di Klang",
+        },
+        {
+          claim: "Mangsa banjir 3,420",
+          value: "3,420",
+          source_url: `${baseUrl}/page-ok-2`,
+          quote: "seramai 3,420 mangsa banjir dipindahkan di Selangor",
+        },
+      ],
+    });
+
+    const imp = await importExplainerResearch(
+      env.hub.hub,
+      "owner",
+      { text: paste, length_s: 60, format: "story", theme: "paper" },
+      { allowPrivateForTest: true },
+    );
+    expect(imp.status).toBe(201);
+    if (imp.status !== 201) return;
+    const rootJobId = imp.body.job_id;
+    const now = new Date().toISOString();
+
+    db.update(jobs).set({ status: "done" }).where(eq(jobs.id, rootJobId)).run();
+    db.insert(runs)
+      .values({ id: "run_m2_1", job_id: rootJobId, agent_id: cikguId, runner_id: "rnr_081", status: "done", started_at: now, ended_at: now })
+      .run();
+    db.insert(contentDrafts)
+      .values({
+        id: "drf_m2_1",
+        workspace_id: "owner",
+        project_id: "prj_081",
+        agent_id: cikguId,
+        run_id: "run_m2_1",
+        platform: "tiktok",
+        kind: "video_script",
+        title: "M2 Cerita Format & Tema",
+        body: "Skrip cerita pusingan 1",
+        original_body: "Skrip cerita pusingan 1",
+        status: "draft",
+        meta: WebPost.parse({ post_type: "social", explainer_job_id: rootJobId, script_round: 1 }),
+        created_at: now,
+      })
+      .run();
+
+    const rej = await env.api("/api/drafts/drf_m2_1/decide", {
+      method: "POST",
+      body: { decision: "reject", feedback: "Kekalkan gaya cerita" },
+    });
+    expect(rej.status).toBe(200);
+
+    const revJob = db
+      .select()
+      .from(jobs)
+      .where(eq(jobs.type, "explainer_daily"))
+      .all()
+      .find((j) => j.input?.explainer_root_job_id === rootJobId && j.input?.script_round === 2);
+    expect(revJob).toBeDefined();
+    expect(revJob!.input.format).toBe("story");
+    expect(revJob!.input.theme).toBe("paper");
+    expect(String(revJob!.input.text)).toContain("FORMAT: story");
+    expect(String(revJob!.input.text)).toContain("TEMA VISUAL: paper");
   });
 });

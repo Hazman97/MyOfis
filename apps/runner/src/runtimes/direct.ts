@@ -83,12 +83,29 @@ export const directRuntime: AgentRuntime = {
       if (!out.ok) throw new Error(out.summary);
       msg.push(out.summary);
     } else if (tool === "explainer_render") {
-      // Task 074: direct explainer_video job (0 LLM tokens) -> explainer_render(script) -> video_hd(vertical)
-      const renderOut = await runTool(def, job.input.script, toolCtx);
+      // Task 074 + 087-review H1: direct explainer_video job (0 LLM tokens) -> explainer_render(script) -> video_hd(vertical)
+      const rawScript =
+        job.input.script && typeof job.input.script === "object"
+          ? { ...(job.input.script as Record<string, unknown>) }
+          : job.input.script;
+      if (rawScript && typeof rawScript === "object") {
+        if (!("format" in rawScript) && (job.input.format === "short" || job.input.format === "story")) {
+          (rawScript as Record<string, unknown>).format = job.input.format;
+        }
+        if (!("theme" in rawScript) && (job.input.theme === "glow" || job.input.theme === "paper" || job.input.theme === "clean")) {
+          (rawScript as Record<string, unknown>).theme = job.input.theme;
+        }
+      }
+      const renderOut = await runTool(def, rawScript, toolCtx);
       if (!renderOut.ok) throw new Error(renderOut.summary);
-      const rObj = (renderOut.output ?? {}) as { video_id?: string; voice_synthesized?: boolean };
+      const rObj = (renderOut.output ?? {}) as {
+        video_id?: string;
+        voice_synthesized?: boolean;
+        render_mode?: "hyperframes" | "frames" | "static";
+      };
       let finalVideoId = rObj.video_id ?? toolCtx.renders.at(-1)?.id ?? "";
       const voiceSynthesized = Boolean(rObj.voice_synthesized);
+      const renderMode = rObj.render_mode ?? toolCtx.renders.at(-1)?.render_mode;
       const hdDef = TOOL_REGISTRY["video_hd"];
       let hdFailed: string | undefined;
       if (finalVideoId && hdDef && agent.tools.includes("video_hd")) {
@@ -111,7 +128,14 @@ export const directRuntime: AgentRuntime = {
           hdFailed = (hdOut.summary || "video_hd failed").slice(0, 200);
         }
       }
-      msg.push(JSON.stringify({ video_id: finalVideoId, voice_synthesized: voiceSynthesized, ...(hdFailed ? { hd_failed: hdFailed } : {}) }));
+      msg.push(
+        JSON.stringify({
+          video_id: finalVideoId,
+          voice_synthesized: voiceSynthesized,
+          ...(renderMode ? { render_mode: renderMode } : {}),
+          ...(hdFailed ? { hd_failed: hdFailed } : {}),
+        }),
+      );
     } else {
       const out = await runTool(def, job.input.plan, toolCtx);
       if (!out.ok) throw new Error(out.summary);

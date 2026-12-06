@@ -333,6 +333,35 @@ interface Proc {
   log: string;
 }
 
+export function killTree(pid: number | undefined, fallbackKill?: () => void): void {
+  if (!pid) {
+    try {
+      fallbackKill?.();
+    } catch {}
+    return;
+  }
+  if (process.platform === "win32") {
+    try {
+      const tk = Bun.spawn(["taskkill", "/PID", String(pid), "/T", "/F"], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      tk.unref?.();
+      return;
+    } catch {
+      /* fall through to fallbackKill */
+    }
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    try {
+      fallbackKill?.();
+    } catch {}
+  }
+}
+
 export async function spawn(
   argv: string[],
   cwd: string,
@@ -354,7 +383,7 @@ export async function spawn(
   } catch (err) {
     throw new ToolDenied(`could not start ${argv[0]}: ${(err as Error).message}. Install ffmpeg on the runner PC (ffmpeg.org) and restart the runner.`);
   }
-  const kill = () => proc.kill();
+  const kill = () => killTree(proc.pid, () => proc.kill());
   const timer = setTimeout(kill, timeoutMs);
   signal.addEventListener("abort", kill, { once: true });
   try {

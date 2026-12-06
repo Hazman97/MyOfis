@@ -1,4 +1,4 @@
-import { TIMEZONE, type JobStatus, type JobTrigger, type RiskLevel, type RunStatus, type ToolCategory } from "./entities.ts";
+import { TIMEZONE, type JobStatus, type JobTrigger, type RiskLevel, type RunOutcome, type RunStatus, type ToolCategory } from "./entities.ts";
 import type { AgentEvent } from "./events.ts";
 
 /**
@@ -105,6 +105,7 @@ export interface RunView {
   agent_id: string;
   runner_id: string;
   status: RunStatus;
+  outcome?: RunOutcome | null;
   started_at: string;
   ended_at: string | null;
   tokens_in: number;
@@ -243,6 +244,7 @@ export function apply(s: OfficeState, event: AgentEvent): boolean {
         agent_id: p.agent_id,
         runner_id: p.runner_id,
         status: "running",
+        outcome: null,
         started_at: event.ts,
         ended_at: null,
         tokens_in: 0,
@@ -276,6 +278,7 @@ export function apply(s: OfficeState, event: AgentEvent): boolean {
       const status: RunStatus = event.type === "run.failed" ? "failed" : event.payload.status;
       if (r) {
         r.status = status;
+        r.outcome = p.outcome ?? (event.type === "run.failed" ? "failed" : status === "cancelled" ? "cancelled" : null);
         r.ended_at = event.ts;
         r.tokens_in = p.tokens_in;
         r.tokens_out = p.tokens_out;

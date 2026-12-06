@@ -122,7 +122,7 @@ describe("Task 083: Kutipan payment accounts, QR, LID-safe replies & member edit
         amount_sen: 600,
         due_day: 5,
         batch_minutes: 0,
-        options: { group_pin_list: false },
+        options: { group_pin_list: false, test_mode: false, intro_sent_at: "2026-11-01T00:00:00Z" },
       },
     });
     const colId = created.body.collection.id as string;
@@ -420,5 +420,131 @@ describe("Task 083: Kutipan payment accounts, QR, LID-safe replies & member edit
     expect(patchMem.status).toBe(200);
     expect(patchMem.body.member.name).toBe("Ahmad Kamil");
     expect(patchMem.body.member.phone).toBe("60135556666");
+  });
+
+  test("Review 083 fixes: M1 preserves other placeholder payments, M2 preserves existing target LID, L1 room-scoped QR PATCH, L2 send_qr:false omits QR line, and list_due_at", async () => {
+    const { formatPayeeLine } = await import("@agent-office/shared");
+    const { uploads } = await import("../src/db/schema.ts");
+
+    // L2: formatPayeeLine omits QR line when send_qr is false
+    const lineWithQr = formatPayeeLine({
+      payee_line: "",
+      options: {
+        pay_accounts: [{ id: "a1", label: "Maybank", bank: "Maybank", account_no: "1234", holder: "Hazman", qr_upload_id: "upl_qr_1" }],
+        send_qr: true,
+      },
+    });
+    expect(lineWithQr).toContain("📷 QR: lihat gambar di bawah");
+
+    const lineNoQr = formatPayeeLine({
+      payee_line: "",
+      options: {
+        pay_accounts: [{ id: "a1", label: "Maybank", bank: "Maybank", account_no: "1234", holder: "Hazman", qr_upload_id: "upl_qr_1" }],
+        send_qr: false,
+      },
+    });
+    expect(lineNoQr).not.toContain("📷 QR: lihat gambar di bawah");
+
+    env = await createTestEnv();
+    const fake = makeFakeTransport();
+    env.hub.hub.kutipan.transport = fake.transport;
+
+    const created = await env.api("/api/kutipan/collections", {
+      body: { name: "Netflix", group_jid: "120363099@g.us", amount_sen: 1500, due_day: 5, batch_minutes: 15 },
+    });
+    const colId = created.body.collection.id as string;
+
+    // L1: PATCH with a QR upload belonging to another workspace is refused (400)
+    env.hub.hub.db
+      .insert(uploads)
+      .values({
+        id: "upl_foreign_qr",
+        workspace_id: "rm_other_ws",
+        name: "foreign-qr.png",
+        content_type: "image/png",
+        size: 100,
+        path: "uploads/foreign-qr.png",
+        created_at: new Date().toISOString(),
+      })
+      .run();
+    const badPatch = await env.api(`/api/kutipan/collections/${colId}`, {
+      method: "PATCH",
+      body: {
+        options: {
+          pay_accounts: [{ id: "a1", label: "Maybank", bank: "Maybank", account_no: "1234", holder: "Hazman", qr_upload_id: "upl_foreign_qr" }],
+        },
+      },
+    });
+    expect(badPatch.status).toBe(400);
+
+    // M1 & M2: target member already has stored LID; inactive placeholder has 2 pending payments
+    const targetRes = await env.api(`/api/kutipan/collections/${colId}/members`, {
+      body: { name: "Siti", phone: "60123334444", lid: "existing111@lid" },
+    });
+    const targetId = targetRes.body.member.id as string;
+
+    const placeholderRes = await env.api(`/api/kutipan/collections/${colId}/members`, {
+      body: { name: "Unknown WA", phone: "", lid: "new222@lid", active: false },
+    });
+    const placeholderId = placeholderRes.body.member.id as string;
+
+    const period = env.hub.hub.kutipan.ensureCurrentPeriod(colId, new Date());
+    env.hub.hub.db
+      .insert(collectionPayments)
+      .values([
+        {
+          id: "kpy_m1_first",
+          period_id: period.id,
+          member_id: placeholderId,
+          status: "pending_review",
+          amount_sen: 1500,
+          decided_by: "ai",
+          created_at: new Date().toISOString(),
+        },
+        {
+          id: "kpy_m1_second",
+          period_id: period.id,
+          member_id: placeholderId,
+          status: "pending_review",
+          amount_sen: 1500,
+          decided_by: "ai",
+          created_at: new Date().toISOString(),
+        },
+      ])
+      .run();
+
+    // Link first payment to Siti via page decide endpoint
+    const linkRes = await env.api(`/api/kutipan/collections/${colId}/payments/kpy_m1_first/decide`, {
+      body: { status: "paid", link_member_id: targetId },
+    });
+    expect(linkRes.status).toBe(200);
+
+    // M1: Second pending payment was moved to Siti (NOT cascade-deleted!)
+    const secondAfter = env.hub.hub.db
+      .select()
+      .from(collectionPayments)
+      .where(eq(collectionPayments.id, "kpy_m1_second"))
+      .get();
+    expect(secondAfter).toBeDefined();
+    expect(secondAfter!.member_id).toBe(targetId);
+
+    // M2: Siti's existing LID was NOT overwritten by new222@lid
+    const sitiAfter = env.hub.hub.db
+      .select()
+      .from(collectionMembers)
+      .where(eq(collectionMembers.id, targetId))
+      .get()!;
+    expect(sitiAfter.lid).toBe("existing111@lid");
+
+    // List update timing: scheduleStatusList exposes list_due_at in GET /api/kutipan, flush clears it
+    const listBeforeFlush = await env.api("/api/kutipan");
+    const colView = (listBeforeFlush.body.collections as Array<{ id: string; list_due_at?: string | null; batch_minutes: number }>).find((c) => c.id === colId)!;
+    expect(colView.batch_minutes).toBe(15);
+    expect(colView.list_due_at).toBeTruthy();
+
+    await env.hub.hub.kutipan.flushStatusList(colId);
+    const listAfterFlush = await env.api("/api/kutipan");
+    const colViewAfter = (listAfterFlush.body.collections as Array<{ id: string; list_due_at?: string | null }>).find((c) => c.id === colId)!;
+    expect(colViewAfter.list_due_at).toBeNull();
   });
 });

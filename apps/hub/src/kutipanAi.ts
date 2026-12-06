@@ -69,7 +69,8 @@ interface ResolvedLlm {
 
 function resolveWorkspaceLlm(hub: Hub, workspaceId: string): ResolvedLlm | null {
   // N2: Only pick providers from `aiWorkspace(db, workspaceId)` — never fall back to another room's provider.
-  const provWs = aiWorkspace(hub.db, workspaceId);
+  // Internal canary workspace (`ws_canary`) uses owner's provider while recording tokens under `ws_canary`.
+  const provWs = workspaceId === "ws_canary" ? "owner" : aiWorkspace(hub.db, workspaceId);
   const provRows = hub.db
     .select()
     .from(providers)
@@ -84,10 +85,12 @@ function resolveWorkspaceLlm(hub: Hub, workspaceId: string): ResolvedLlm | null 
   const apiKey = prov.api_key_enc ? hub.secrets.decrypt(prov.api_key_enc) : "";
   if (!apiKey) return null;
 
-  const fallbackModel = prov.kind === "anthropic" ? "claude-3-5-sonnet-latest" : "gpt-4o-mini";
   const rawModel = preferredAgent?.model || prov.models[0] || "auto";
   const candidates = modelCandidates(rawModel, prov.models);
-  const model = candidates[0] || prov.models[0] || fallbackModel;
+  const model = candidates[0] || prov.models[0] || (rawModel !== "auto" ? rawModel : "");
+  if (!model) {
+    throw new Error("Set model untuk provider ini dalam Settings");
+  }
   const baseUrl =
     (prov.base_url || "").replace(/\/$/, "") ||
     (prov.kind === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com/v1");

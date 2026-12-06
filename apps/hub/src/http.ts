@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { BIO_CSP_HEADER } from "./bio.ts";
+import { loadFlowHealth } from "./flowHealth.ts";
 import { and, desc, eq, inArray, like, lt, ne } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { serveStatic } from "hono/bun";
@@ -63,7 +64,8 @@ import { agents, approvals, contentDrafts, jobs, pairingCodes, projects, provide
 import { assertValidCron, type Scheduler } from "./scheduler.ts";
 import { browserWorker, installScript, pairingCodeIsLive, requestBaseUrl, runnerBundle } from "./installer.ts";
 import { searchWeb } from "./websearch.ts";
-import { importExplainerResearch, listExplainerRequests, startExplainerRequest } from "./explainerRequests.ts";
+import { importExplainerResearch, listExplainerRequests, previewExplainerMotion, retryExplainerRequest, startExplainerRequest } from "./explainerRequests.ts";
+import { listPhotoFolders, listPhotoRequests, openPhotoRequestFolder, startPhotoPickRequest } from "./photoRequests.ts";
 import { fileResponse } from "./uploads.ts";
 import { imageGenSettings, publicHdSettings } from "./integrations.ts";
 import { PublicHdError } from "./publicHd.ts";
@@ -1587,6 +1589,31 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.get("/explainer/requests", (c) => {
     return c.json({ requests: listExplainerRequests(hub, W(c)) });
   });
+  api.post("/explainer/requests/:job_id/retry", (c) => {
+    const res = retryExplainerRequest(hub, W(c), c.req.param("job_id"));
+    return c.json(res, 201);
+  });
+  api.post("/explainer/drafts/:id/preview-motion", async (c) => {
+    const res = await previewExplainerMotion(hub, W(c), c.req.param("id"), { signal: c.req.raw.signal });
+    return c.json(res, 201);
+  });
+
+  // Task 082: "Pilih Gambar" page (/photos)
+  api.get("/photos/folders", async (c) => {
+    const res = await listPhotoFolders(hub, W(c));
+    return c.json(res);
+  });
+  api.post("/photos/pick", async (c) => {
+    const res = startPhotoPickRequest(hub, W(c), await c.req.json());
+    return c.json(res, 201);
+  });
+  api.get("/photos/requests", (c) => {
+    return c.json({ requests: listPhotoRequests(hub, W(c)) });
+  });
+  api.post("/photos/requests/:id/open-folder", async (c) => {
+    const res = await openPhotoRequestFolder(hub, W(c), c.req.param("id"));
+    return c.json(res);
+  });
 
   // chat with an agent (each message is a "chat" job; replies are the run's text)
   api.post("/chat", async (c) => {
@@ -1724,6 +1751,28 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const items = body.placements?.length ? hdOutputsFor(body.placements) : (body.targets ?? ["tiktok"]);
     return c.json({ jobs: hub.studio.videoHd(c.req.param("id"), items, body.mode, W(c), { brand: body.brand, project_id: body.project_id ?? null }) }, 201);
   });
+  // ---- Task 085: Flow health & daily real-model canary (owner room only)
+  api.get("/health/flows", ownerOnly, (c) =>
+    c.json({
+      ...loadFlowHealth(hub),
+      canaries: hub.canary.grid(),
+    }),
+  );
+  api.post("/health/flows/canary/run", ownerOnly, async (c) => {
+    const sync = c.req.query("sync") === "1";
+    if (sync) {
+      const results = await hub.canary.runAll({ force: true });
+      return c.json({ ok: true, results });
+    }
+    void hub.canary.runAll({ force: true }).catch((err: Error) => console.error(`[hub] manual canary failed: ${err.message}`));
+    return c.json({ ok: true, started: true }, 202);
+  });
+  api.put("/health/flows/canary/settings", ownerOnly, async (c) => {
+    const body = z.object({ enabled: z.boolean() }).parse(await c.req.json());
+    const enabled = hub.canary.setEnabled(body.enabled);
+    return c.json({ enabled });
+  });
+
   // ---- Task 071: the owner's own WhatsApp (bot number → owner's phone; owner only, never groups or Status)
   api.get("/whatsapp", ownerOnly, (c) => c.json(hub.whatsapp.view()));
   api.put("/whatsapp/settings", ownerOnly, async (c) => {
@@ -1819,9 +1868,15 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         months: z.number().int().min(1).max(24).optional(),
         for_next_month: z.boolean().optional(),
         note: z.string().max(300).optional(),
+        link_member_id: z.string().min(1).max(64).optional(),
       })
       .parse(await c.req.json());
     return c.json({ payment: hub.kutipan.decidePayment(W(c), c.req.param("id"), c.req.param("paymentId"), body) });
+  });
+  api.post("/kutipan/collections/:id/intro", async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const body = z.object({ force: z.boolean().optional() }).parse(raw ?? {});
+    return c.json(await hub.kutipan.sendIntro(W(c), c.req.param("id"), new Date(), { force: body.force }));
   });
   api.post("/kutipan/collections/:id/send-list", async (c) => {
     const col = hub.kutipan.list(W(c)).collections.find((x) => x.id === c.req.param("id"));
@@ -2221,13 +2276,13 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ ok: true });
   });
 
-  // Task 057: Runner -> Hub Kutipan incoming message & worker state bridge (guarded by runner token + active WA runner)
+  // Task 057: Runner -> Hub Kutipan incoming message & worker state bridge
   app.post("/api/runner/kutipan/incoming", async (c) => {
     const header = c.req.header("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
     if (!runner) throw new HttpError(401, "unauthorized");
-    if (!hub.isKutipanRunner(runner.id)) throw new HttpError(403, "runner does not hold the WhatsApp session");
+    if (!hub.isOpenWaRunner(runner.id)) throw new HttpError(403, "runner WhatsApp session is not open");
     const body = z
       .object({
         chat_jid: z.string().min(1).max(200),
@@ -2250,10 +2305,8 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
         ts: z.number().default(() => Date.now()),
       })
       .parse(await c.req.json());
-    // N11: Return 202 immediately and process in background so slow vision/PDF reads never time out the runner
-    void hub.kutipan.handleIncoming(body).catch((err) => {
-      console.error(`[hub] kutipan incoming failed: ${(err as Error).message}`);
-    });
+    // N11 + 057-review-3 #3: Return 202 immediately and process in a serial queue so order & budgets are preserved
+    void hub.kutipan.enqueueIncoming(body);
     return c.json({ ok: true }, 202);
   });
 
@@ -2262,7 +2315,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const runner = token ? db.select().from(runners).where(eq(runners.token_hash, hashToken(token))).get() : undefined;
     if (!runner) throw new HttpError(401, "unauthorized");
-    if (!hub.isKutipanRunner(runner.id)) throw new HttpError(403, "runner does not hold the WhatsApp session");
+    if (!hub.isWaCapableRunner(runner.id)) throw new HttpError(403, "runner does not have whatsapp capability");
     const body = z.object({ state: z.string().max(40), deliberate: z.boolean().optional() }).parse(await c.req.json());
     hub.reportWaRunnerState(runner.id, body.state);
     if (body.state === "logged_out" && !body.deliberate && hub.kutipan.telegramNotify) {

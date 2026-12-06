@@ -205,6 +205,8 @@ export const runs = sqliteTable(
     started_at: text("started_at").notNull().default(now),
     ended_at: text("ended_at"),
     status: text("status", { enum: ["running", "done", "failed", "cancelled"] }).notNull(),
+    /** Task 085: Honest reason the run ended (null for pre-085 runs). */
+    outcome: text("outcome", { enum: ["completed", "step_limit", "token_limit", "time_limit", "stuck", "failed", "cancelled"] }),
     tokens_in: integer("tokens_in").notNull().default(0),
     tokens_out: integer("tokens_out").notNull().default(0),
     cost_usd: real("cost_usd").notNull().default(0),
@@ -559,6 +561,8 @@ export const collectionMembers = sqliteTable(
     active: bool("active").notNull().default(true),
     paid_until: text("paid_until"),
     paused_period: text("paused_period"),
+    dm_opt_out: bool("dm_opt_out").notNull().default(false),
+    dm_seen_at: text("dm_seen_at"),
     created_at: text("created_at").notNull().default(now),
   },
   (t) => [index("collection_members_col_idx").on(t.collection_id)],
@@ -614,3 +618,19 @@ export const kutipanProcessedMessages = sqliteTable("kutipan_processed_messages"
   message_id: text("message_id").primaryKey(),
   processed_at: text("processed_at").notNull().default(now),
 });
+
+/** Task 085: Daily real-model canary check results (C1 explainer script, C2 marketing draft, C3 receipt reader). */
+export const canaryResults = sqliteTable(
+  "canary_results",
+  {
+    id: text("id").primaryKey(),
+    canary_id: text("canary_id").notNull(),
+    status: text("status", { enum: ["pass", "fail", "skipped"] }).notNull(),
+    reason: text("reason").notNull().default(""),
+    run_id: text("run_id"),
+    duration_ms: integer("duration_ms").notNull().default(0),
+    tokens: integer("tokens").notNull().default(0),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("canary_results_id_created_idx").on(t.canary_id, t.created_at)],
+);

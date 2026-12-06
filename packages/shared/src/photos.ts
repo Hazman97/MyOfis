@@ -357,3 +357,51 @@ export function parseVisionSheetJson(raw: string): VisionTileRating[] | null {
 
   return out.length > 0 ? out : null;
 }
+
+export interface PhotoPickBriefOptions {
+  subfolder: string;
+  count?: number;
+  notes?: string;
+}
+
+/**
+ * Fixed Malay prompt template for `POST /api/photos/pick` (Task 082 Part A.2).
+ * Instructs `photo-picker` to run `photo_pick` with exact parameters, read `ig-caption-santai`,
+ * save 3 captions with `photo_caption_save`, and use only facts from `notes`. Pure.
+ */
+export function photoPickBrief(opts: PhotoPickBriefOptions): string {
+  const subfolder = opts.subfolder.trim();
+  const count = Math.max(5, Math.min(10, Math.round(opts.count ?? 8)));
+  const notes = (opts.notes ?? "").trim().slice(0, 500);
+  const subArg = JSON.stringify(subfolder);
+  const notesArg = notes ? `, notes: ${JSON.stringify(notes)}` : "";
+
+  return [
+    `Pilih ${count} gambar terbaik daripada folder ${subfolder ? `"${subfolder}"` : "(root photo_folder)"}.`,
+    "",
+    "LANGKAH WAJIB (ikut urutan tepat):",
+    `1. Panggil \`photo_pick({ subfolder: ${subArg}, count: ${count}${notesArg} })\` dengan nilai tepat ini.`,
+    `2. Panggil \`skill_view("ig-caption-santai")\` sebelum menulis kapsyen.`,
+    `3. Tulis 3 pilihan kapsyen Instagram santai (Pilihan 1 = 1 baris, Pilihan 2 = 2 baris, Pilihan 3 = 3 baris) dan simpan dengan \`photo_caption_save({ folder, captions: [opt1, opt2, opt3] })\` menggunakan \`folder\` tepat dari \`photo_pick\`.`,
+    notes
+      ? `4. Guna HANYA fakta daripada nota pemilik ini (jangan reka tarikh, tempat atau nama lain): ${notes}`
+      : "4. Tiada nota pemilik — JANGAN reka tarikh, tempat, nama dewan/masjid atau nama orang dalam kapsyen.",
+    "5. Jangan ubah, alih atau padam gambar asal, dan jangan post ke mana-mana.",
+  ].join("\n");
+}
+
+/**
+ * Parse `caption.txt` saved by `photo_caption_save` into the 3 caption strings.
+ * Returns `null` if the file does not contain all 3 options. Pure.
+ */
+export function parseCaptionFile(content: string): [string, string, string] | null {
+  const m1 = content.match(/Pilihan 1 \(1 baris\)\r?\n([\s\S]*?)(?:\r?\n\r?\nPilihan 2 \(2 baris\)\r?\n)/);
+  const m2 = content.match(/Pilihan 2 \(2 baris\)\r?\n([\s\S]*?)(?:\r?\n\r?\nPilihan 3 \(3 baris\)\r?\n)/);
+  const m3 = content.match(/Pilihan 3 \(3 baris\)\r?\n([\s\S]*)$/);
+  if (!m1 || !m2 || !m3) return null;
+  const c1 = m1[1]!.trim();
+  const c2 = m2[1]!.trim();
+  const c3 = m3[1]!.trim();
+  if (!c1 || !c2 || !c3) return null;
+  return [c1, c2, c3];
+}

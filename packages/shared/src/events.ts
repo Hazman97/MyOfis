@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { JobTrigger, RiskLevel, ToolCategory } from "./entities.ts";
+import { JobTrigger, RiskLevel, RunOutcome, ToolCategory } from "./entities.ts";
 
 /**
  * Event bodies: `{ type, payload }`. The hub wraps each body in an envelope
@@ -38,6 +38,7 @@ export const EVENT_BODIES = [
     run_id: z.string(),
     job_id: z.string(),
     status: z.enum(["done", "cancelled"]),
+    outcome: RunOutcome.optional(),
     ...tokens,
     /** True when the model has no known price, so cost_usd is 0 but not actually free. */
     cost_unknown: z.boolean().default(false),
@@ -46,6 +47,7 @@ export const EVENT_BODIES = [
     run_id: z.string(),
     job_id: z.string(),
     error: z.string(),
+    outcome: RunOutcome.optional(),
     ...tokens,
     cost_unknown: z.boolean().default(false),
   }),
@@ -60,7 +62,13 @@ export const EVENT_BODIES = [
     category: ToolCategory,
     args: z.record(z.string(), z.unknown()),
   }),
-  body("agent.tool_result", { call_id: z.string(), tool: z.string(), ok: z.boolean(), summary: z.string() }),
+  body("agent.tool_result", {
+    call_id: z.string(),
+    tool: z.string(),
+    ok: z.boolean(),
+    summary: z.string(),
+    data: z.record(z.string(), z.unknown()).optional(),
+  }),
   body("agent.needs_approval", { approval_id: z.string(), action: z.string(), risk_level: RiskLevel }),
   body("approval.decided", {
     approval_id: z.string(),

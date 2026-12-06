@@ -33,6 +33,7 @@ import { ServicesManager } from "./services.ts";
 import { OffsiteBackup } from "./offsiteBackup.ts";
 import { WhatsAppService } from "./whatsapp.ts";
 import { KutipanService } from "./kutipan.ts";
+import { CANARY_CRON, CanaryService } from "./canary.ts";
 import { createAdminCommandParser, createReceiptReader, createRunnerKutipanTransport } from "./kutipanAi.ts";
 import { Scheduler } from "./scheduler.ts";
 import { seed } from "./seed.ts";
@@ -95,6 +96,7 @@ export function startHub(
   hub.services = new ServicesManager(hub);
   hub.whatsapp = new WhatsAppService(hub);
   hub.kutipan = new KutipanService(hub);
+  hub.canary = new CanaryService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
   hub.offsiteBackup = new OffsiteBackup(hub, secrets);
   hub.boot();
@@ -107,6 +109,7 @@ export function startHub(
   telegram.start();
   hub.whatsapp.telegramFile = (path, name, caption) => telegram.sendFile(path, name, caption);
   hub.kutipan.telegramNotify = (text) => telegram.notify(text).then(() => {});
+  hub.canary.telegramNotify = (text) => telegram.notify(text).then(() => {});
   hub.kutipan.transport = createRunnerKutipanTransport(hub);
   hub.kutipan.readReceipt = createReceiptReader(hub);
   hub.kutipan.parseAdminCommand = createAdminCommandParser(hub);
@@ -369,6 +372,11 @@ export function startHub(
       console.error(`[hub] kutipan purge failed: ${(err as Error).message}`);
     }
   });
+  // Daily real-model canary at 04:30 Asia/Kuala_Lumpur (Task 085)
+  const canaryCron = new Cron(CANARY_CRON, { timezone: TIMEZONE, protect: true }, () => {
+    void hub.canary.runAll().catch((err: Error) => console.error(`[hub] daily canary failed: ${err.message}`));
+  });
+  hub.canary.nextRunAt = () => canaryCron.nextRun()?.toISOString() ?? null;
 
   return {
     url: `http://${config.host}:${server.port}`,
@@ -391,6 +399,7 @@ export function startHub(
       kutipanRemindCron.stop();
       kutipanMonthlyCron.stop();
       kutipanPurgeCron.stop();
+      canaryCron.stop();
       scheduler.stop();
       releases.stop();
       telegram.stop();

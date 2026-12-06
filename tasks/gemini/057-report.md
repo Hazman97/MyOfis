@@ -339,3 +339,56 @@ Ran 675 tests across 122 files. [471.58s]
 | build | 0 | 4 s | ok |
 
 - Grep check on full `bun test` output: **`[wa-worker]` matches: 0** (real WhatsApp worker never started).
+
+## Fixes after re-review 3
+- **Must #1 (`/state` deadlock + runner retry):** `apps/hub/src/core.ts` (`isWaCapableRunner`, `isOpenWaRunner`), `apps/hub/src/http.ts` (`/api/runner/kutipan/state` gated by `isWaCapableRunner`, `/incoming` gated by `isOpenWaRunner`), `apps/runner/src/client.ts` (logs non-OK, retries 5xx/network 3× with backoff, no 4xx retry, reports open on attach). Test: `Must #1: two WA runners (A first, B open) -> B's /state is recorded, B's /incoming is 202, A's /incoming is 403` (`apps/hub/test/kutipan-rereview-3.test.ts`).
+- **Must #2 (N9 duplicate race):** `apps/hub/src/kutipan.ts` (`handleIncoming` atomic `onConflictDoNothing().returning()` claim first, delete claim on throw). Test: `Must #2: concurrent duplicate handleIncoming creates 1 payment & 1 reply; throw releases claim, retry succeeds, 3rd is ignored`.
+- **Must #3 (Serial incoming queue):** `apps/hub/src/kutipan.ts` (`enqueueIncoming`), `apps/hub/src/http.ts` (`/incoming` enqueues + returns 202). Test: `Must #3: enqueueIncoming processes back-to-back messages strictly in order (2nd sees 1st's effect)`.
+- **Must #4 (N1 summary backlog):** `apps/hub/src/kutipan.ts` (`runMonthlySummaries` sends only latest unsent past period, marks older ones sent without sending). Test: `Must #4: three old unsent periods -> runMonthlySummaries sends exactly 1 summary (latest) and marks all 3`.
+- **Must #5 (N12 deliberate unlink):** `packages/tools/whatsapp/workerLogic.mjs` (`createLogoutGuard`) + `packages/tools/whatsapp/worker.mjs`. Test: `Must #5: deliberate logout with fake socket emitting loggedOut close only emits deliberate: true`.
+- **Must #6 (N8 restored dirty flush):** `apps/hub/src/kutipan.ts` (`constructor` calls `scheduleStatusList` for restored dirty IDs). Test: `Must #6: restored dirty collection id schedules and flushes status list after batch delay`.
+- **Should-fixes (all 6):** shared `createWaRateLimiter` (`workerLogic.mjs`) with 30/hr react bucket, N2 member own provider test, M9 real file delete test, `"auto"` no-models error (`apps/hub/src/kutipanAi.ts`), unsupported file reply (`apps/hub/src/kutipan.ts`). Full details in `tasks/gemini/057-review-3-report.md`.
+
+## Verify (auto, 2026-12-05 14:42 KL, git 1cf0f72 + 22 changed files)
+| check | exit | time | result |
+| --- | --- | --- | --- |
+| typecheck | 2 | 12 s | fail |
+| test | 0 | 519 s | 718 pass / 1 skip / 0 fail (Ran 719 tests across 131 files) |
+| build | 0 | 6 s | ok |
+
+<details>
+<summary>Failed check output (last 40 lines)</summary>
+
+### typecheck (exit 2)
+```text
+$ tsc -p packages/shared && tsc -p packages/agents && tsc -p packages/tools && tsc -p apps/hub && tsc -p apps/runner && tsc -p apps/watchdog && bun run --cwd apps/web typecheck
+packages/tools/src/whatsapp.ts(9,37): error TS7016: Could not find a declaration file for module '../whatsapp/workerLogic.mjs'. 'C:/Users/Hazman/Documents/GitHub/MyOfis/packages/tools/whatsapp/workerLogic.mjs' implicitly has an 'any' type.
+```
+
+</details>
+
+## Verify (auto, 2026-12-05 14:43 KL, git 1cf0f72 + 23 changed files)
+| check | exit | time | result |
+| --- | --- | --- | --- |
+| typecheck | 2 | 23 s | fail |
+| build | 0 | 3 s | ok |
+
+<details>
+<summary>Failed check output (last 40 lines)</summary>
+
+### typecheck (exit 2)
+```text
+$ tsc -p packages/shared && tsc -p packages/agents && tsc -p packages/tools && tsc -p apps/hub && tsc -p apps/runner && tsc -p apps/watchdog && bun run --cwd apps/web typecheck
+apps/hub/test/kutipan-rereview-3.test.ts(66,57): error TS2353: Object literal may only specify known properties, and 'ws' does not exist in type 'RunnerConn'.
+apps/hub/test/kutipan-rereview-3.test.ts(67,57): error TS2353: Object literal may only specify known properties, and 'ws' does not exist in type 'RunnerConn'.
+```
+
+</details>
+
+## Verify (auto, 2026-12-05 14:44 KL, git 1cf0f72 + 23 changed files)
+| check | exit | time | result |
+| --- | --- | --- | --- |
+| typecheck | 0 | 37 s | ok |
+| build | 0 | 3 s | ok |
+
+- **`[wa-worker]` grep count** across the full 719-test output: **0**. Full details also in `tasks/gemini/057-review-3-report.md`.

@@ -5,7 +5,9 @@
 // Result:  { ok, status, final_url, title, load_ms, console_errors, failed_requests, text_found, screenshot_path,
 //            diff: { ratio, changed, baseline_existed } | null, error? }
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { spawn as spawnChild } from "node:child_process";
+import { constants as osConstants, setPriority } from "node:os";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 import pixelmatch from "pixelmatch";
@@ -94,10 +96,186 @@ async function detectFacesMode(req) {
   }
 }
 
+function lowerPidPriority(pid) {
+  if (!pid) return;
+  try {
+    setPriority(pid, osConstants.priority.PRIORITY_LOW);
+  } catch {
+    // ignore if OS/container disallows priority change
+  }
+}
+
+async function captureFramesMode(req) {
+  const started = Date.now();
+  lowerPidPriority(process.pid);
+  const width = Number(req.width) || 1080;
+  const height = Number(req.height) || 1920;
+  const fps = Math.max(1, Math.min(60, Number(req.fps) || 30));
+  const isBatch = Array.isArray(req.scenes) && req.scenes.length > 0;
+  const scenes = isBatch
+    ? req.scenes
+    : [{ html_path: req.html_path, out_mp4: req.out_mp4, duration: req.duration }];
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--disable-background-networking", "--disable-extensions", "--disable-sync"],
+  });
+
+  let ff = null;
+  const killFf = () => {
+    if (!ff || ff.killed) return;
+    try {
+      if (process.platform === "win32" && ff.pid) {
+        spawnChild("taskkill", ["/pid", String(ff.pid), "/t", "/f"], { stdio: "ignore" });
+      } else {
+        ff.kill("SIGKILL");
+      }
+    } catch {}
+  };
+  process.once("SIGTERM", killFf);
+  process.once("SIGINT", killFf);
+
+  try {
+    const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    await page.route("**/*", (route) => {
+      const u = route.request().url();
+      if (u.startsWith("data:") || u.startsWith("file:")) return route.continue();
+      return route.abort();
+    });
+
+    const ffmpegBin = req.ffmpeg || "ffmpeg";
+    const results = [];
+
+    for (const sc of scenes) {
+      const duration = Math.max(0.2, Math.min(180, Number(sc.duration) || 5));
+      const targetUrl = pathToFileURL(sc.html_path).href;
+      await page.goto(targetUrl, { waitUntil: "load", timeout: Math.min(30_000, Number(req.timeout_ms) || 30_000) });
+      await page.evaluate(() => (document.fonts ? document.fonts.ready : Promise.resolve())).catch(() => {});
+
+      // Optional sample-only mode (for unit tests checking that different seek times produce different frame bytes)
+      if (!isBatch && Array.isArray(req.sample_times) && req.sample_times.length > 0 && req.sample_dir) {
+        mkdirSync(req.sample_dir, { recursive: true });
+        const paths = [];
+        for (let i = 0; i < req.sample_times.length; i++) {
+          const sec = Number(req.sample_times[i]) || 0;
+          await page.evaluate((s) => {
+            if (window.__timelines && window.__timelines.main) window.__timelines.main.seek(s);
+            else if (typeof window.renderAt === "function") window.renderAt(s);
+          }, sec);
+          const outP = join(req.sample_dir, `frame-${i}.jpg`);
+          const { data } = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 88 });
+          writeFileSync(outP, Buffer.from(data, "base64"));
+          paths.push(outP);
+        }
+        return { ok: true, mode: "frames", sample_paths: paths, elapsed_ms: Date.now() - started };
+      }
+
+      mkdirSync(dirname(sc.out_mp4), { recursive: true });
+      const totalFrames = Math.max(1, Math.round(duration * fps));
+      const ffArgs = [
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-r",
+        String(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "21",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        sc.out_mp4,
+      ];
+      ff = spawnChild(ffmpegBin, ffArgs, { stdio: ["pipe", "ignore", "pipe"] });
+      lowerPidPriority(ff.pid);
+      let ffErr = "";
+      let ffClosed = false;
+      ff.stderr.on("data", (chunk) => {
+        ffErr = (ffErr + chunk.toString()).slice(-2000);
+      });
+      ff.stdin.on("error", () => {
+        ffClosed = true;
+      });
+      const ffDone = new Promise((resolve) => {
+        ff.on("close", (code) => {
+          ffClosed = true;
+          resolve(code);
+        });
+        ff.on("error", (err) => {
+          ffClosed = true;
+          ffErr += String(err?.message ?? err);
+          resolve(1);
+        });
+      });
+
+      const staticAfter = typeof sc.static_after === "number" && sc.static_after > 0 ? sc.static_after : null;
+      let lastBuf = null;
+      for (let i = 0; i < totalFrames; i++) {
+        if (ffClosed) break;
+        const sec = i / fps;
+        let buf;
+        if (staticAfter !== null && sec > staticAfter && lastBuf) {
+          buf = lastBuf;
+        } else {
+          await page.evaluate((s) => {
+            if (window.__timelines && window.__timelines.main) window.__timelines.main.seek(s);
+            else if (typeof window.renderAt === "function") window.renderAt(s);
+          }, sec);
+          const { data } = await cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 82 });
+          buf = Buffer.from(data, "base64");
+          lastBuf = buf;
+        }
+        if (ffClosed) break;
+        const okWrite = ff.stdin.write(buf);
+        if (!okWrite) {
+          await Promise.race([
+            new Promise((r) => ff.stdin.once("drain", r)),
+            ffDone,
+          ]);
+        }
+      }
+      try {
+        ff.stdin.end();
+      } catch {}
+      const code = await ffDone;
+      ff = null;
+      if (code !== 0 || !existsSync(sc.out_mp4)) {
+        return { ok: false, mode: "frames", error: `ffmpeg exit ${code}: ${ffErr.slice(-400)}` };
+      }
+      results.push({ out_mp4: sc.out_mp4, frames: totalFrames, fps });
+    }
+
+    if (isBatch) {
+      return { ok: true, mode: "frames", scenes: results, elapsed_ms: Date.now() - started };
+    }
+    return { ok: true, mode: "frames", out_mp4: results[0].out_mp4, frames: results[0].frames, fps, elapsed_ms: Date.now() - started };
+  } finally {
+    process.off("SIGTERM", killFf);
+    process.off("SIGINT", killFf);
+    killFf();
+    await browser.close();
+  }
+}
+
 async function main() {
   const req = JSON.parse(process.argv[2] ?? "{}");
   if (req.mode === "faces") {
     return await detectFacesMode(req);
+  }
+  if (req.mode === "frames") {
+    return await captureFramesMode(req);
   }
   const consoleErrors = [];
   const failed = [];

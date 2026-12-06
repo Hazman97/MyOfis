@@ -27,6 +27,10 @@ const copied = ref(false);
 const showOriginal = ref(false);
 
 const agent = computed(() => office.agentById[props.draft.agent_id]);
+const runOutcome = computed(() => (props.draft.run_id ? office.state.runs[props.draft.run_id]?.outcome ?? null : null));
+const runStopped = computed(() =>
+  runOutcome.value !== null && ["step_limit", "token_limit", "time_limit", "stuck", "cancelled"].includes(runOutcome.value),
+);
 const pending = computed(() => props.draft.status === "draft");
 const isVideoScript = computed(() => props.draft.kind === "video_script");
 // Task 074: editable scenes & caption for `video_script` drafts before approving
@@ -321,6 +325,7 @@ async function decide(decision: "approve" | "reject") {
         Repost{{ draft.meta.repost_original_views ? ` · asal ${draft.meta.repost_original_views.toLocaleString()} views` : "" }}
       </RouterLink>
       <span v-if="projectName" class="text-xs font-medium text-muted">· {{ projectName }}</span>
+      <StatusBadge v-if="runStopped" status="done" :outcome="runOutcome" />
       <span class="ml-auto font-mono text-[11px] text-faint">{{ fmtDateTime(draft.created_at) }}</span>
     </header>
     <div v-if="placementProblems.length" class="mx-4 mt-3 rounded-lg border border-signal/40 bg-signal-soft px-3 py-2 text-xs text-fg space-y-0.5" role="alert">
@@ -403,7 +408,14 @@ async function decide(decision: "approve" | "reject") {
     </div>
     <div v-if="!isWebPost && draft.meta?.video_upload_id" class="px-4 pt-2.5 space-y-1.5">
       <video :src="api.uploadUrl(draft.meta.video_upload_id)" controls preload="metadata" playsinline class="max-h-96 w-auto max-w-full rounded-lg border border-line bg-black shadow-sm" aria-label="Video for this caption" />
-      <div class="flex flex-wrap gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          v-if="draft.meta?.render_mode"
+          class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+          :class="draft.meta.render_mode === 'static' ? 'bg-signal-soft text-signal' : 'bg-accent-soft text-accent'"
+        >
+          {{ draft.meta.render_mode === "static" ? "Tanpa animasi" : "Animasi penuh" }}
+        </span>
         <RouterLink :to="{ name: 'studio', params: { id: draft.meta.video_upload_id }, query: draft.status === 'draft' ? { draft: draft.id } : {} }" class="btn btn-sm btn-primary">Open in Video Studio</RouterLink>
         <a :href="api.uploadUrl(draft.meta.video_upload_id, true)" class="btn btn-sm" download>Download video</a>
         <button type="button" class="btn btn-sm" @click="openInOpenCut(draft.meta.video_upload_id, `${draft.title}.mp4`)">Edit in OpenCut</button>

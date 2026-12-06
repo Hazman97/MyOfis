@@ -52,6 +52,8 @@ export function makeToolContext(ctx: RunContext): ToolContext {
     gmail: (action, params) => ctx.gmail(action, params),
     whatsappReport: ctx.whatsappReport ? (u) => ctx.whatsappReport!(u) : undefined,
     tts: (text, voice) => ctx.tts(text, voice),
+    jobType: ctx.assignment.job.type,
+    jobInput: ctx.assignment.job.input,
   };
 }
 

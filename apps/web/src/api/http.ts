@@ -394,12 +394,60 @@ export interface ExplainerImportResult {
 
 export type ExplainerStep = "research" | "script_review" | "rendering" | "video_review" | "done" | "failed" | "stopped";
 
+export interface PhotoFoldersResponse {
+  configured: boolean;
+  agent_id: string | null;
+  agent_name: string | null;
+  runner_online: boolean;
+  error?: string;
+  root_count: number;
+  folders: { name: string; count: number }[];
+}
+
+export interface PhotoPickedItem {
+  index: number;
+  file: string;
+  original: string;
+  moment: string;
+  why: string;
+  score: number | null;
+  thumbnail_upload_id: string | null;
+}
+
+export interface PhotoRequestItem {
+  job_id: string;
+  run_id: string | null;
+  created_at: string;
+  subfolder: string;
+  count: number;
+  notes: string;
+  status: "running" | "done" | "failed" | "stopped";
+  message: string | null;
+  output_folder: string | null;
+  provider: string | null;
+  total_scanned: number;
+  picks: PhotoPickedItem[];
+  skipped: {
+    total: number;
+    blurry: number;
+    dark_or_bright: number;
+    duplicate: number;
+    heic: number;
+    heic_note?: string;
+  };
+  captions: [string, string, string] | null;
+}
+
 export interface ExplainerRequestItem {
   job_id: string;
+  root_job_id?: string;
+  round?: number;
+  revising?: boolean;
   topic: string;
   created_at: string;
   step: ExplainerStep;
   run_id: string | null;
+  run_outcome?: string | null;
   script_run_id: string | null;
   render_run_id: string | null;
   error: string | null;
@@ -409,6 +457,8 @@ export interface ExplainerRequestItem {
     trending?: boolean;
     length_s?: number;
     style?: "2d";
+    format?: "short" | "story";
+    theme?: "glow" | "paper" | "clean";
     voice?: string;
     project_id?: string | null;
     tiktok_account?: string | null;
@@ -433,6 +483,7 @@ export interface ExplainerRequestItem {
     published_url: string | null;
     publish_error: string | null;
     video_upload_id: string | null;
+    render_mode?: "hyperframes" | "frames" | "static" | null;
   } | null;
 }
 
@@ -531,6 +582,9 @@ export const api = {
 
   tools: () => request<{ tools: ToolInfo[] }>("/tools"),
   system: () => request<SystemInfo>("/system"),
+  flowHealth: () => request<FlowHealthView>("/health/flows"),
+  runCanaryNow: () => request<{ ok: true; started?: boolean }>("/health/flows/canary/run", { method: "POST" }),
+  setCanaryEnabled: (enabled: boolean) => request<{ enabled: boolean }>("/health/flows/canary/settings", { method: "PUT", body: { enabled } }),
   docs: (projectId?: string) => request<{ docs: ProjectDoc[] }>(`/docs${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   addDoc: (uploadId: string, projectId: string | null) => request<{ doc: ProjectDoc }>("/docs", { body: { upload_id: uploadId, project_id: projectId } }),
   searchDocs: (q: string, projectId?: string) => request<{ hits: DocHit[] }>(`/docs/search?q=${encodeURIComponent(q)}${projectId ? `&project_id=${encodeURIComponent(projectId)}` : ""}`),
@@ -607,11 +661,26 @@ export const api = {
   retryRenderDraft: (draftId: string) =>
     request<{ job_id: string; draft: ContentDraft }>(`/drafts/${encodeURIComponent(draftId)}/retry-render`, { method: "POST" }),
   explainerRequests: () => request<{ requests: ExplainerRequestItem[] }>("/explainer/requests"),
+  explainerRetry: (jobId: string) =>
+    request<{ job_id: string }>(`/explainer/requests/${encodeURIComponent(jobId)}/retry`, { method: "POST" }),
+  explainerPreviewMotion: (draftId: string) =>
+    request<{ upload_id: string; render_mode: "hyperframes" | "frames" | "static"; duration: number }>(
+      `/explainer/drafts/${encodeURIComponent(draftId)}/preview-motion`,
+      { method: "POST" },
+    ),
+  photoFolders: () => request<PhotoFoldersResponse>("/photos/folders"),
+  photoPick: (body: { subfolder: string; count: number; notes?: string }) =>
+    request<{ job_id: string }>("/photos/pick", { body }),
+  photoRequests: () => request<{ requests: PhotoRequestItem[] }>("/photos/requests"),
+  photoOpenFolder: (jobId: string) =>
+    request<{ ok: true; opened: string }>(`/photos/requests/${encodeURIComponent(jobId)}/open-folder`, { method: "POST" }),
   explainerStart: (body: {
     topic?: string;
     trending?: boolean;
     length_s: 30 | 60 | 90;
     style: "2d";
+    format?: "short" | "story";
+    theme?: "glow" | "paper" | "clean";
     voice?: string;
     project_id?: string | null;
     tiktok_account?: string | null;
@@ -619,7 +688,9 @@ export const api = {
   }) => request<{ job_id: string }>("/explainer/start", { body }),
   explainerImport: async (body: {
     text: string;
-    length_s: 30 | 45 | 60 | 75 | 90;
+    length_s: 45 | 60 | 75 | 90;
+    format?: "short" | "story";
+    theme?: "glow" | "paper" | "clean";
     voice?: string;
     project_id?: string | null;
     tiktok_account?: string | null;
@@ -948,8 +1019,14 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, data.error ?? res.statusText);
     return { upload_id: data.upload_id! };
   },
-  decideKutipanPayment: (colId: string, paymentId: string, body: { status: "paid" | "rejected" | "waived"; months?: number; note?: string }) =>
+  decideKutipanPayment: (
+    colId: string,
+    paymentId: string,
+    body: { status: "paid" | "rejected" | "waived"; months?: number; note?: string; link_member_id?: string },
+  ) =>
     request<{ payment: KutipanPaymentItem }>(`/kutipan/collections/${encodeURIComponent(colId)}/payments/${encodeURIComponent(paymentId)}/decide`, { body }),
+  sendKutipanIntro: (colId: string) =>
+    request<{ ok: true; intro_sent_at: string; message_id: string | null }>(`/kutipan/collections/${encodeURIComponent(colId)}/intro`, { method: "POST" }),
   sendKutipanList: (colId: string) =>
     request<{ action: string; message_id?: string | null }>(`/kutipan/collections/${encodeURIComponent(colId)}/send-list`, { method: "POST" }),
   kutipanHistory: (colId: string) =>
@@ -1078,6 +1155,20 @@ export interface KutipanMemberItem {
   lid: string | null;
   active: boolean;
   paid_until: string | null;
+  dm_opt_out?: boolean;
+  dm_seen_at?: string | null;
+}
+
+export interface KutipanPendingReviewItem {
+  id: string;
+  member_id: string;
+  sender_label: string;
+  is_unknown_sender: boolean;
+  amount_sen: number;
+  created_at: string;
+  ref_no: string | null;
+  receipt_upload_id: string | null;
+  note: string;
 }
 
 export interface KutipanPaymentItem {
@@ -1112,11 +1203,84 @@ export interface KutipanCollectionItem {
   enabled: boolean;
   paused: boolean;
   last_list_at?: string | null;
+  list_due_at?: string | null;
   current_period: { id: string; period: string; due_date: string };
   members: KutipanMemberItem[];
   payments: KutipanPaymentItem[];
+  pending_reviews?: KutipanPendingReviewItem[];
   paid_count: number;
   member_count: number;
   pending_review_count: number;
   preview_text: string;
+}
+
+export interface FlowHealthAgentItem {
+  agent_id: string;
+  slug: string;
+  name: string;
+  role: string;
+  total: number;
+  completed: number;
+  stopped: {
+    step_limit: number;
+    token_limit: number;
+    time_limit: number;
+    stuck: number;
+    cancelled: number;
+    total: number;
+  };
+  failed: number;
+  drafts: number;
+  red_dot: boolean;
+}
+
+export interface FlowProblemRun {
+  id: string;
+  job_id: string;
+  agent_id: string;
+  agent_name: string;
+  title: string;
+  status: string;
+  outcome: string | null;
+  started_at: string;
+  ended_at: string | null;
+  tokens: number;
+}
+
+export interface CanaryGridCell {
+  day: string;
+  status: "pass" | "fail" | "skipped" | null;
+  reason: string | null;
+  run_id: string | null;
+  duration_ms: number;
+  tokens: number;
+}
+
+export interface CanaryGridItem {
+  id: string;
+  short_id: string;
+  label: string;
+  latest: {
+    id: string;
+    status: "pass" | "fail" | "skipped";
+    reason: string;
+    run_id: string | null;
+    duration_ms: number;
+    tokens: number;
+    created_at: string;
+  } | null;
+  cells: CanaryGridCell[];
+}
+
+export interface FlowHealthView {
+  days: number;
+  agents: FlowHealthAgentItem[];
+  problem_runs: FlowProblemRun[];
+  canaries: {
+    enabled: boolean;
+    running: boolean;
+    next_run_at: string | null;
+    days: string[];
+    items: CanaryGridItem[];
+  };
 }

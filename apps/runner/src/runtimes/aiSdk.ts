@@ -6,13 +6,14 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { visionUsage } from "./vision.ts";
 import { generateText, isStepCount, streamText, tool, type LanguageModel, type ModelMessage, type StopCondition, type ToolSet } from "ai";
-import { AUTO_MODEL, AUTO_TRIES, MARKETING_JOB_TYPES, accountError, modelGroup, MEMORY_LIMITS, freshFetchImpl, modelCandidates, tolerantFetchImpl, memoryPromptSection, preferencesPrompt, type ProviderRuntimeConfig } from "@agent-office/shared";
+import { AUTO_MODEL, AUTO_TRIES, MARKETING_JOB_TYPES, accountError, modelGroup, MEMORY_LIMITS, freshFetchImpl, modelCandidates, tolerantFetchImpl, memoryPromptSection, preferencesPrompt, type ProviderRuntimeConfig, type RunOutcome } from "@agent-office/shared";
 import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY, buildMcpTools, runTool } from "@agent-office/tools";
 import { Script, scriptedModel } from "./scripted.ts";
 import { DEFAULT_CHARS_PER_TOKEN, contextTokensFor, fitToContext, inputCharBudget, messagesChars, outputTokenCap, toolsChars } from "./contextBudget.ts";
 import { MessageStreamer, jobText } from "./text.ts";
 import { attachmentsOf, makeToolContext } from "./toolContext.ts";
-import type { AgentRuntime, RunContext, RunResult } from "./types.ts";
+import { repairInvalidInput, stripValueEcho } from "./toolRepair.ts";
+import { RunError, type AgentRuntime, type RunContext, type RunResult } from "./types.ts";
 
 /** Appended to every agent's system prompt (spec §7.6). */
 export const SAFETY_PREAMBLE = `
@@ -154,7 +155,7 @@ export const stuckStop =
 export function toolErrors(step: StepLike): string[] {
   return step.content
     .filter((c) => c.type === "tool-error")
-    .map((c) => `${c.toolName ?? "?"}: ${c.error instanceof Error ? c.error.message : String(c.error)}`.slice(0, 200));
+    .map((c) => `${c.toolName ?? "?"}: ${stripValueEcho(c.error instanceof Error ? c.error.message : String(c.error))}`.slice(0, 300));
 }
 
 /** The model a run is using now ("auto" resolves to one); vision and the review pass use it too. */
@@ -281,7 +282,9 @@ export const aiSdkRuntime: AgentRuntime = {
         ...input,
         tools,
         stopWhen: [isStepCount(agent.config.max_steps), budgetStop(runTokenLimit(agent.config.max_run_tokens, ctx.assignment.budget_left_tokens)), stuckStop(), repeatStop()],
-        repairToolCall: repairForBridge(agent.tools) as never,
+        // bridge mix-ups first (openchatcut), then over-long fields / a short list of wrong fields (toolRepair.ts)
+        repairToolCall: (async (args: Parameters<ReturnType<typeof repairForBridge>>[0]) =>
+          (await repairForBridge(agent.tools)(args)) ?? (await repairInvalidInput(tools as Record<string, { inputSchema?: unknown }>)(args))) as never,
         abortSignal: ctx.signal,
         maxOutputTokens,
         // long tool loops: shorten old messages so small-context models (32k) keep working (contextBudget.ts)
@@ -356,30 +359,51 @@ export const aiSdkRuntime: AgentRuntime = {
     if (streamError) throw streamError instanceof Error ? streamError : new Error(String(streamError));
     // the model went round in circles: fail clearly instead of finishing with an empty answer
     if (stuckRun >= STUCK_STEPS && !full.trim()) {
-      throw new Error(`the model (${model}) got stuck: ${STUCK_STEPS} steps in a row without an answer or a working tool call. Try a stronger model for this agent, or a simpler request.`);
+      const stuckUsage = await Promise.resolve(result.totalUsage).catch(() => ({ inputTokens: 0, outputTokens: 0 }));
+      throw new RunError(
+        `the model (${model}) got stuck: ${STUCK_STEPS} steps in a row without an answer or a working tool call. Try a stronger model for this agent, or a simpler request.`,
+        { tokens_in: stuckUsage.inputTokens ?? 0, tokens_out: stuckUsage.outputTokens ?? 0, outcome: "stuck" },
+      );
     }
     const allSteps = (await result.steps) as unknown as StepCalls[];
     const usage = await result.totalUsage;
+    const finishReason = await Promise.resolve(result.finishReason).catch(() => "stop");
     const used = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
     const runLimit = runTokenLimit(agent.config.max_run_tokens, ctx.assignment.budget_left_tokens);
     const overLimit = runLimit !== null && used >= runLimit;
     const left = ctx.assignment.budget_left_tokens;
     // a run cut short says so in the reply itself, not only in a passing status line (owner: "kenapa dia senyap")
     let stopped = "";
+    let outcome: RunOutcome = "completed";
     if (repeating(allSteps)) {
       const what = allSteps.at(-1)!.toolCalls.map((c) => c.toolName).join(", ");
-      if (!full.trim()) throw new Error(`stopped a loop: the model made the same call (${what}) ${REPEAT_CALLS} times in a row. Try a stronger model, or rephrase the request.`);
+      if (!full.trim()) {
+        throw new RunError(
+          `stopped a loop: the model made the same call (${what}) ${REPEAT_CALLS} times in a row. Try a stronger model, or rephrase the request.`,
+          { tokens_in: usage.inputTokens ?? 0, tokens_out: usage.outputTokens ?? 0, outcome: "stuck" },
+        );
+      }
+      outcome = "stuck";
       ctx.emit({ type: "agent.thinking", payload: { summary: `Stopped a loop: the same call (${what}) ${REPEAT_CALLS} times in a row` } });
       stopped = `Stopped a loop: the same call (${what}) ${REPEAT_CALLS} times in a row.`;
+    } else if (stuckRun >= STUCK_STEPS) {
+      outcome = "stuck";
+      ctx.emit({ type: "agent.thinking", payload: { summary: `Stopped: ${STUCK_STEPS} steps in a row without a working tool call.` } });
+      stopped = `Stopped: ${STUCK_STEPS} steps in a row without an answer or a working tool call.`;
     } else if (left !== null && used >= left) {
+      outcome = "token_limit";
       ctx.emit({ type: "agent.thinking", payload: { summary: "Stopped early: today's token budget is used up." } });
       stopped = "Stopped: today's token budget for this agent is used up. Raise it in Agents, or continue tomorrow.";
     } else if (overLimit) {
+      outcome = "token_limit";
       ctx.emit({ type: "agent.thinking", payload: { summary: `Stopped early: this run used its token limit (${agent.config.max_run_tokens.toLocaleString()} tokens). Raise "Max tokens per run" in Agents if this job needs more.` } });
       stopped = `Stopped: this run reached its token limit (${agent.config.max_run_tokens.toLocaleString("en")} tokens). Reply "continue" to carry on, or raise "Max tokens per run" in Agents.`;
     } else if (allSteps.length >= agent.config.max_steps) {
+      outcome = "step_limit";
       ctx.emit({ type: "agent.thinking", payload: { summary: `Stopped at the step limit (${agent.config.max_steps} steps). Raise "Max steps" in Agents if this job needs more.` } });
       stopped = `Stopped: this run reached its step limit (${agent.config.max_steps} steps). Reply "continue" to carry on, or raise "Max steps" in Agents.`;
+    } else if (finishReason === "length") {
+      outcome = "token_limit";
     }
     if (stopped) {
       const text = `${full.trim() ? "\n\n" : ""}⏸ ${stopped}`;
@@ -420,7 +444,11 @@ export const aiSdkRuntime: AgentRuntime = {
       }
     }
     const seen = visionUsage.get(ctx) ?? { in: 0, out: 0 };
-    return { tokens_in: (usage.inputTokens ?? 0) + extraIn + seen.in, tokens_out: (usage.outputTokens ?? 0) + extraOut + seen.out };
+    return {
+      tokens_in: (usage.inputTokens ?? 0) + extraIn + seen.in,
+      tokens_out: (usage.outputTokens ?? 0) + extraOut + seen.out,
+      outcome,
+    };
   },
 };
 

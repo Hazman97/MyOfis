@@ -60,6 +60,10 @@ export const CollectionOptions = z.object({
   auto_approve: z.boolean().default(true),
   pay_accounts: z.array(PayAccount).max(3).default([]),
   send_qr: z.boolean().default(true),
+  /** Task 084: ISO timestamp when bot intro message was sent to the group. */
+  intro_sent_at: z.string().max(40).nullable().optional(),
+  /** Task 084: Test mode routes DMs to owner's WhatsApp and prefixes [UJIAN]. Defaults false for existing collections, true on create. */
+  test_mode: z.boolean().default(false),
 });
 export type CollectionOptions = z.infer<typeof CollectionOptions>;
 
@@ -144,6 +148,8 @@ export interface KutipanMemberView {
   lid: string | null;
   active: boolean;
   paid_until: string | null;
+  dm_opt_out?: boolean;
+  dm_seen_at?: string | null;
 }
 
 export interface KutipanPeriodView {
@@ -233,7 +239,7 @@ export function formatPayeeLine(
       if (holder) return `🏦 ${acc.label.trim()} (${holder})`;
       return `🏦 ${acc.label.trim()}`;
     });
-    if (accounts.some((a) => Boolean(a.qr_upload_id))) {
+    if (collection.options?.send_qr !== false && accounts.some((a) => Boolean(a.qr_upload_id))) {
       lines.push("📷 QR: lihat gambar di bawah");
     }
     return lines.join("\n");
@@ -777,4 +783,41 @@ export function maskPhonesInText(text: string): string {
     const norm = normalizeMsisdn(m);
     return norm ? maskMsisdn(norm) : "•••";
   });
+}
+
+/** Task 084: Pure group intro message template explaining the bot, saving the number, receipts in group, and STOP in DM. */
+export function introMessage(opts: { collectionName: string; ownerName?: string | null }): string {
+  const who = opts.ownerName?.trim() || "admin";
+  return [
+    `Hai semua 👋 Nombor ini ialah bot kutipan *${opts.collectionName}* milik ${who}.`,
+    "• Sila simpan (save) nombor ini supaya mesej tak dianggap spam.",
+    "• Hantar screenshot atau PDF resit bayaran di dalam group ini sahaja.",
+    "• Kalau tak nak terima peringatan melalui DM, balas *STOP* secara DM ke nombor ini bila-bila masa.",
+  ].join("\n");
+}
+
+/** Task 084: Parse STOP / berhenti / START DM consent command. Pure. */
+export function parseConsentCommand(text: string): "stop" | "start" | null {
+  const t = text.trim();
+  if (/^(stop|berhenti)$/i.test(t)) return "stop";
+  if (/^start$/i.test(t)) return "start";
+  return null;
+}
+
+/** Task 084: Member gets DM reminders / thank-you DMs only when not opted out AND (intro sent OR member has written to bot before). Pure. */
+export function canDmMember(
+  member: { dm_opt_out?: boolean; dm_seen_at?: string | null },
+  options: { intro_sent_at?: string | null },
+): boolean {
+  if (member.dm_opt_out) return false;
+  return Boolean(options.intro_sent_at || member.dm_seen_at);
+}
+
+/** Task 084: True for 7 days after `intro_sent_at` (first-week 20 DM/day cap across all collections). Pure. */
+export function isInFirstWeek(introSentAt: string | null | undefined, nowMs = Date.now()): boolean {
+  if (!introSentAt) return false;
+  const ts = Date.parse(introSentAt);
+  if (Number.isNaN(ts)) return false;
+  const elapsed = nowMs - ts;
+  return elapsed >= 0 && elapsed < 7 * 86_400_000;
 }

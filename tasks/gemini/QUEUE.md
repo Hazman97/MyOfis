@@ -44,7 +44,15 @@ the selling/customer items move to the end. Do the items **in this order**, one 
   3c3d. **`083`** Kutipan payment accounts (2+ accounts, QR images) + polish before real users (owner test 2026-12-05) → **stop**.
   3c3e. **`084`** Kutipan go-live safety: bot intro + STOP, test mode, no go-live without an account, "Perlu semak" list (owner 2026-12-05) → **stop**.
   3c3f. **`085`** Honest run outcomes (step/token limit visible) + `/health/flows` + daily real-model canary (owner 2026-12-05) → **stop**.
+  3c3g. **`086`** Infographic videos really move: seek-capture render, template entrance animations, kinetic captions, hook, xfade transitions, icons, music/SFX folder, camera push-ins (owner 2026-12-05: "nak kesemua") → **stop**.
+  3c3h. **`087`** Story-style explainers: beats synced to narration, punch word, section titles, source pill, callout, `stage` scenes from a fixed parts library, long "story" format (owner reference video 2026-12-05) → **stop**.
   3c4. **`082`** "Pilih Gambar" page for the 079 photo picker → **stop**.
+  3c5. **Review fixes (Claude review 2026-12-05), in this order, one at a time:** `057-review-4.md` → `084-review.md`
+     (both block inviting real Kutipan members) → `083-review.md` → `085-review.md` →
+     (`089` is done by **Claude**, not Gemini — skip it) → `081-review-2.md` →
+     `082-review.md` → `086-review.md` → `087-review.md` → **stop**.
+  3c6. **`088`** archive-story explainers: real photos with credits, annotations, Malaysia map (owner reference
+     2026-12-05) → **stop**.
   3d. **FROZEN (owner 2026-12-05: fix what exists first; ask the owner before starting)** **`080`** 3D low-poly scenes for explainer videos, Phase A (owner request 2026-12-05) → **stop**. Big task:
      build it in the order of its sections (schema → director → props → renderer → assembly → quality gate) and
      write progress into `080-report.md` after each section, so a review can start part-way if needed.

@@ -6,6 +6,7 @@ import type { Identity } from "./auth.ts";
 import type { Hub } from "./core.ts";
 import { agents, contentDrafts, projects, roomMembers, schedules, users, workspaces } from "./db/schema.ts";
 import { HttpError, newId } from "./repo.ts";
+import { CANARY_WORKSPACE } from "./canary.ts";
 import { OWNER_WORKSPACE, roomBudgetLeft } from "./scope.ts";
 
 /**
@@ -36,10 +37,10 @@ export interface RoomView {
 export class Rooms {
   constructor(private readonly hub: Hub) {}
 
-  /** Rooms this person may enter (the owner: all of them). */
+  /** Rooms this person may enter (the owner: all of them, except internal hidden rooms like canary). */
   list(me: Identity): RoomView[] {
     const db = this.hub.db;
-    let rows = db.select().from(workspaces).orderBy(workspaces.created_at).all();
+    let rows = db.select().from(workspaces).orderBy(workspaces.created_at).all().filter((r) => r.id !== CANARY_WORKSPACE);
     if (me.role !== "owner") {
       const mine = new Set([me.home_workspace_id, ...db.select({ w: roomMembers.workspace_id }).from(roomMembers).where(eq(roomMembers.user_id, me.user_id)).all().map((r) => r.w)]);
       rows = rows.filter((r) => mine.has(r.id));

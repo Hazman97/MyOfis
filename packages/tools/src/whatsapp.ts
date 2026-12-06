@@ -6,6 +6,7 @@ import { z } from "zod";
 import { WaSendInput, isUserJid, waGapMs } from "@agent-office/shared";
 import { scrubbedEnv } from "./safety.ts";
 import { ToolDenied, defineTool, type ToolContext } from "./types.ts";
+import { createWaRateLimiter } from "../whatsapp/workerLogic.mjs";
 import { mediaDir } from "./video.ts";
 
 /**
@@ -279,67 +280,18 @@ function idleLater() {
   idleTimer.unref?.();
 }
 
-/** Persistent per-number/per-target rate limiter (survives worker/runner restarts). */
-export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20) {
-  const load = (): { global: number[]; selfSend: number[]; byTarget: Record<string, number[]> } => {
-    try {
-      if (existsSync(filePath)) {
-        const raw = JSON.parse(readFileSync(filePath, "utf8"));
-        if (raw && typeof raw === "object") {
-          return {
-            global: Array.isArray(raw.global) ? raw.global.filter((n: unknown) => typeof n === "number") : [],
-            selfSend: Array.isArray(raw.selfSend) ? raw.selfSend.filter((n: unknown) => typeof n === "number") : [],
-            byTarget: raw.byTarget && typeof raw.byTarget === "object" ? raw.byTarget : {},
-          };
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    return { global: [], selfSend: [], byTarget: {} };
-  };
-
-  const prune = (st: { global: number[]; selfSend: number[]; byTarget: Record<string, number[]> }, nowMs: number) => {
-    const cutoff = nowMs - 3_600_000;
-    st.global = st.global.filter((t) => t > cutoff);
-    st.selfSend = st.selfSend.filter((t) => t > cutoff);
-    for (const k of Object.keys(st.byTarget)) {
-      const kept = (st.byTarget[k] ?? []).filter((t) => t > cutoff);
-      if (kept.length) st.byTarget[k] = kept;
-      else delete st.byTarget[k];
-    }
-  };
-
+/** Persistent per-number/per-target rate limiter (shared with `worker.mjs`; survives restarts). */
+export function createPersistentWaRateLimiter(filePath: string, maxPerHour = 20, maxReactsPerHour = 30) {
   return {
     checkAndRecord(
       target: string,
       nowMs = Date.now(),
       kind: "kutipan" | "self_send" | "react" = "kutipan",
     ): { ok: boolean; error?: string } {
-      if (kind === "react") return { ok: true };
-      const st = load();
-      prune(st, nowMs);
-      if (kind === "self_send") {
-        if (st.selfSend.length >= maxPerHour) {
-          return { ok: false, error: `self-send rate limit reached (${maxPerHour}/hour)` };
-        }
-        st.selfSend.push(nowMs);
-        mkdirSync(dirname(filePath), { recursive: true });
-        writeFileSync(filePath, JSON.stringify(st), "utf8");
-        return { ok: true };
-      }
-      if (st.global.length >= maxPerHour) {
-        return { ok: false, error: `rate limit reached (${maxPerHour}/hour)` };
-      }
-      const key = target.trim() || "global";
-      const hits = st.byTarget[key] ?? [];
-      if (hits.length >= maxPerHour) {
-        return { ok: false, error: `per-number rate limit reached (${maxPerHour}/hour)` };
-      }
-      st.global.push(nowMs);
-      st.byTarget[key] = [...hits, nowMs];
-      mkdirSync(dirname(filePath), { recursive: true });
-      writeFileSync(filePath, JSON.stringify(st), "utf8");
+      const limiter = createWaRateLimiter({ filePath, maxPerHour, maxReactsPerHour });
+      const res = limiter.check(target, kind, nowMs);
+      if (!res.ok) return res;
+      limiter.record(target, kind, nowMs);
       return { ok: true };
     },
   };

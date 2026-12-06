@@ -4,15 +4,19 @@ import {
   DEFAULT_STATUS_TEMPLATE,
   addMonthsToDueDate,
   buildReminderText,
+  canDmMember,
   effectivePayeeNames,
   formatPayeeLine,
+  introMessage,
   isCollectionAdmin,
+  isInFirstWeek,
   isQuietHours,
   isReminderDay,
   maskPhonesInText,
   matchCollectionForReceipt,
   matchMemberBySender,
   matchReceipt,
+  parseConsentCommand,
   planReminderDms,
   shouldEditStatusList,
   statusText,
@@ -318,5 +322,28 @@ describe("Task 057 Pure Kutipan Logic", () => {
       { usedRefNos: new Set(), usedHashes: new Set(), periodPayments: [], allMembers: [member] },
     );
     expect(res.decision).toBe("paid");
+  });
+
+  test("Task 084: introMessage, parseConsentCommand, canDmMember, isInFirstWeek", () => {
+    const intro = introMessage({ collectionName: "Netflix Family", ownerName: "Siti Ahmad" });
+    expect(intro).toContain("Netflix Family");
+    expect(intro).toContain("Siti Ahmad");
+    expect(intro).toContain("STOP");
+
+    expect(parseConsentCommand("STOP")).toBe("stop");
+    expect(parseConsentCommand("  berhenti ")).toBe("stop");
+    expect(parseConsentCommand("START")).toBe("start");
+    expect(parseConsentCommand("  start ")).toBe("start");
+    expect(parseConsentCommand("siapa belum bayar?")).toBeNull();
+
+    expect(canDmMember({ dm_opt_out: false, dm_seen_at: null }, { intro_sent_at: null })).toBe(false);
+    expect(canDmMember({ dm_opt_out: false, dm_seen_at: "2026-12-01T00:00:00Z" }, { intro_sent_at: null })).toBe(true);
+    expect(canDmMember({ dm_opt_out: false, dm_seen_at: null }, { intro_sent_at: "2026-12-01T00:00:00Z" })).toBe(true);
+    expect(canDmMember({ dm_opt_out: true, dm_seen_at: "2026-12-01T00:00:00Z" }, { intro_sent_at: "2026-12-01T00:00:00Z" })).toBe(false);
+
+    const introAt = "2026-12-01T00:00:00Z";
+    expect(isInFirstWeek(introAt, Date.parse("2026-12-05T00:00:00Z"))).toBe(true);
+    expect(isInFirstWeek(introAt, Date.parse("2026-12-08T00:00:00Z"))).toBe(false);
+    expect(isInFirstWeek(null, Date.parse("2026-12-05T00:00:00Z"))).toBe(false);
   });
 });

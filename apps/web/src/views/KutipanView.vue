@@ -37,6 +37,82 @@ const uploadingQrKey = ref<string | null>(null);
 const editingMemberKey = ref<string | null>(null);
 const editMemberForm = reactive({ name: "", phone: "" });
 
+// Task 084: go-live confirmation, intro button, and "Perlu semak" member-linking state
+const goLiveConfirmId = ref<string | null>(null);
+const goLiveBusyId = ref<string | null>(null);
+const introBusyId = ref<string | null>(null);
+const linkPickerOpen = ref<string | null>(null);
+const linkMemberChoice = reactive<Record<string, string>>({});
+
+function hasPaymentAccount(c: KutipanCollectionItem): boolean {
+  const accounts = Array.isArray(c.options.pay_accounts) ? c.options.pay_accounts : [];
+  return accounts.length > 0 || Boolean(c.payee_line?.trim());
+}
+
+function activeDmMembers(c: KutipanCollectionItem): KutipanMemberItem[] {
+  return c.members.filter((m) => m.active && !m.dm_opt_out);
+}
+
+async function confirmGoLive(c: KutipanCollectionItem) {
+  goLiveBusyId.value = c.id;
+  error.value = "";
+  notice.value = "";
+  try {
+    await api.updateKutipan(c.id, { enabled: true, options: { ...c.options, test_mode: false } });
+    goLiveConfirmId.value = null;
+    notice.value = `Kutipan ${c.name} kini dibuka untuk ahli sebenar.`;
+    await load();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    goLiveBusyId.value = null;
+  }
+}
+
+async function sendIntroNow(colId: string) {
+  introBusyId.value = colId;
+  error.value = "";
+  notice.value = "";
+  try {
+    await api.sendKutipanIntro(colId);
+    notice.value = "Mesej pengenalan bot telah dihantar ke group.";
+    await load();
+  } catch (e) {
+    error.value = (e as Error).message;
+  } finally {
+    introBusyId.value = null;
+  }
+}
+
+async function linkAndApprove(colId: string, paymentId: string) {
+  const memberId = linkMemberChoice[paymentId];
+  if (!memberId) return;
+  error.value = "";
+  notice.value = "";
+  try {
+    await api.decideKutipanPayment(colId, paymentId, { status: "paid", link_member_id: memberId });
+    linkPickerOpen.value = null;
+    delete linkMemberChoice[paymentId];
+    notice.value = "Pengirim dipautkan kepada ahli dan bayaran disahkan.";
+    await load();
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+}
+
+function fmtShortDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+  return new Intl.DateTimeFormat("ms-MY", {
+    timeZone: "Asia/Kuala_Lumpur",
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
+
 const BOT_OPTION_LABELS: { key: string; label: string; desc: string }[] = [
   { key: "dm_reminders", label: "Peringatan DM ahli belum bayar", desc: "Hantar DM peringatan sebelum & selepas tarikh akhir (luar waktu senyap)." },
   { key: "merge_reminders", label: "Gabung peringatan pelbagai kutipan", desc: "Satukan beberapa kutipan belum bayar ke dalam 1 DM sehari." },
@@ -306,6 +382,23 @@ async function decidePayment(colId: string, paymentId: string, status: "paid" | 
   }
 }
 
+async function updateBatchMinutes(c: KutipanCollectionItem, minutes: number) {
+  try {
+    await api.updateKutipan(c.id, { batch_minutes: minutes });
+    notice.value = minutes <= 0 ? "Senarai akan dikemas kini serta-merta." : `Senarai akan dikemas kini selepas ${minutes} minit.`;
+    await load();
+  } catch (e) {
+    error.value = (e as Error).message;
+  }
+}
+
+function fmtDueTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("ms-MY", { timeZone: "Asia/Kuala_Lumpur", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 async function sendListNow(colId: string) {
   try {
     await api.sendKutipanList(colId);
@@ -437,41 +530,220 @@ onMounted(load);
     </div>
 
     <!-- Collection Cards -->
-    <div v-for="c in collections" :key="c.id" class="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+    <div v-for="c in collections" :key="c.id" class="space-y-3 rounded-xl border border-line bg-surface p-4">
+      <!-- Task 084: Test-mode yellow banner + go-live confirmation -->
+      <div
+        v-if="c.options.test_mode"
+        class="space-y-2.5 rounded-lg border border-signal/40 bg-signal-soft px-3.5 py-2.5 text-xs text-signal"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-medium">
+            Mod ujian: DM pergi ke kamu sahaja
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span v-if="!hasPaymentAccount(c)" class="text-[11px] opacity-90">
+              Tetapkan akaun bayaran dulu
+            </span>
+            <button
+              type="button"
+              class="min-h-10 rounded-lg border border-signal/50 bg-surface px-3 py-1.5 text-xs font-medium text-fg disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="!hasPaymentAccount(c)"
+              :title="!hasPaymentAccount(c) ? 'Tetapkan akaun bayaran dulu' : 'Buka kutipan untuk ahli sebenar'"
+              @click="goLiveConfirmId = goLiveConfirmId === c.id ? null : c.id"
+            >
+              Buka untuk ahli sebenar
+            </button>
+          </div>
+        </div>
+
+        <!-- Inline confirm dialog listing members who will start getting DMs -->
+        <div
+          v-if="goLiveConfirmId === c.id"
+          class="space-y-2 rounded-lg border border-signal/40 bg-surface p-3 text-fg"
+        >
+          <div class="text-xs font-semibold">
+            Sahkan buka mod sebenar untuk {{ c.name }}?
+          </div>
+          <p class="text-xs text-muted">
+            Selepas ini, peringatan DM akan dihantar terus kepada ahli berikut ({{ activeDmMembers(c).length }} ahli aktif):
+          </p>
+          <div v-if="activeDmMembers(c).length" class="flex flex-wrap gap-1.5">
+            <span
+              v-for="m in activeDmMembers(c)"
+              :key="m.id"
+              class="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-xs text-fg"
+            >
+              {{ m.name }}<span v-if="m.masked_phone || m.phone" class="text-muted"> ({{ m.masked_phone || m.phone }})</span>
+            </span>
+          </div>
+          <div v-else class="text-xs text-muted">Belum ada ahli aktif lagi.</div>
+          <div class="flex flex-wrap justify-end gap-2 pt-1">
+            <button
+              type="button"
+              class="min-h-10 rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-xs text-fg"
+              @click="goLiveConfirmId = null"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              class="min-h-10 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink disabled:opacity-50"
+              :disabled="goLiveBusyId === c.id"
+              @click="confirmGoLive(c)"
+            >
+              {{ goLiveBusyId === c.id ? "Membuka…" : "Sahkan & buka" }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-base font-semibold">{{ c.name }}</h2>
-            <span class="rounded-full bg-[var(--bg)] px-2 py-0.5 text-xs font-medium">
+            <span class="rounded-full bg-surface-2 px-2 py-0.5 text-xs font-medium">
               {{ c.paid_count }}/{{ c.member_count }} dah bayar
             </span>
-            <span v-if="c.paused" class="rounded-full bg-amber-500/15 px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300">Dijeda</span>
-            <span v-if="c.pending_review_count > 0" class="rounded-full bg-blue-500/15 px-2 py-0.5 text-xs text-blue-700 dark:text-blue-300">
+            <span v-if="c.paused" class="rounded-full bg-signal-soft px-2 py-0.5 text-xs text-signal">Dijeda</span>
+            <span v-if="c.options.intro_sent_at" class="rounded-full bg-accent-soft px-2 py-0.5 text-xs text-accent">
+              Pengenalan dihantar ✓
+            </span>
+            <span v-if="c.pending_review_count > 0" class="rounded-full bg-signal-soft px-2 py-0.5 text-xs font-medium text-signal">
               {{ c.pending_review_count }} perlu semak
             </span>
           </div>
-          <div class="mt-0.5 text-xs text-[var(--muted)]">
+          <div class="mt-0.5 text-xs text-muted">
             {{ fmtRm(c.amount_sen, c.currency) }} seorang · Tarikh akhir: {{ c.current_period.due_date }}
             <span v-if="c.group_jid"> · Group: {{ c.group_jid }}</span>
           </div>
         </div>
         <div class="flex flex-wrap gap-1.5">
-          <button class="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs" @click="sendListNow(c.id)">Hantar senarai</button>
-          <button class="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs" @click="togglePause(c)">
+          <button
+            v-if="!c.options.intro_sent_at && c.group_jid"
+            type="button"
+            class="min-h-10 rounded-lg border border-accent/40 bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent disabled:opacity-50"
+            :disabled="introBusyId === c.id"
+            @click="sendIntroNow(c.id)"
+          >
+            {{ introBusyId === c.id ? "Menghantar…" : "Hantar pengenalan bot" }}
+          </button>
+          <button class="min-h-10 rounded-lg border border-line px-2.5 py-1 text-xs" @click="sendListNow(c.id)">Hantar senarai</button>
+          <button class="min-h-10 rounded-lg border border-line px-2.5 py-1 text-xs" @click="togglePause(c)">
             {{ c.paused ? "Sambung" : "Jeda" }}
           </button>
           <a
             :href="`/api/kutipan/collections/${encodeURIComponent(c.id)}/export.csv`"
-            class="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs"
+            class="inline-flex min-h-10 items-center rounded-lg border border-line px-2.5 py-1 text-xs"
           >
             CSV
           </a>
           <button
-            class="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-medium"
+            class="min-h-10 rounded-lg border border-line px-2.5 py-1 text-xs font-medium"
             @click="expandedId = expandedId === c.id ? null : c.id"
           >
             {{ expandedId === c.id ? "Tutup" : "Urus" }}
           </button>
+        </div>
+      </div>
+
+      <!-- Task 084: "Perlu semak" review queue (newest first) -->
+      <div
+        v-if="c.pending_reviews?.length"
+        class="space-y-2 rounded-lg border border-line bg-surface-2 p-3"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-signal">
+            Perlu semak ({{ c.pending_reviews.length }})
+          </h3>
+          <span class="text-[11px] text-muted">Terbaru di atas</span>
+        </div>
+        <div class="space-y-2">
+          <div
+            v-for="p in c.pending_reviews"
+            :key="p.id"
+            class="flex flex-col gap-2.5 rounded-lg border border-line bg-surface p-2.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="flex min-w-0 items-start gap-3">
+              <a
+                v-if="p.receipt_upload_id"
+                :href="api.uploadUrl(p.receipt_upload_id)"
+                target="_blank"
+                rel="noopener"
+                class="shrink-0 overflow-hidden rounded-lg border border-line bg-surface-2"
+                title="Ketik untuk lihat resit saiz penuh"
+              >
+                <img
+                  :src="api.uploadUrl(p.receipt_upload_id)"
+                  alt="Resit bayaran"
+                  class="h-14 w-14 object-cover"
+                />
+              </a>
+              <div
+                v-else
+                class="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-2 text-xs text-muted"
+              >
+                Resit
+              </div>
+              <div class="min-w-0 space-y-0.5">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                  <strong class="text-fg">{{ fmtRm(p.amount_sen, c.currency) }}</strong>
+                  <span class="text-muted">·</span>
+                  <span class="font-medium text-fg">{{ p.sender_label }}</span>
+                  <span v-if="p.created_at" class="text-[11px] text-muted">· {{ fmtShortDate(p.created_at) }}</span>
+                </div>
+                <div class="text-xs text-signal wrap-break-word">{{ p.note }}</div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+              <button
+                type="button"
+                class="min-h-10 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink"
+                @click="decidePayment(c.id, p.id, 'paid')"
+              >
+                Sah
+              </button>
+              <button
+                type="button"
+                class="min-h-10 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger"
+                @click="decidePayment(c.id, p.id, 'rejected')"
+              >
+                Tolak
+              </button>
+              <button
+                v-if="p.is_unknown_sender"
+                type="button"
+                class="min-h-10 rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-xs font-medium text-fg"
+                @click="linkPickerOpen = linkPickerOpen === p.id ? null : p.id"
+              >
+                Ini ahli…
+              </button>
+            </div>
+
+            <!-- Unknown sender -> pick an active member to link LID/phone & approve -->
+            <div
+              v-if="p.is_unknown_sender && linkPickerOpen === p.id"
+              class="flex w-full flex-col gap-2 border-t border-line pt-2 sm:flex-row sm:items-center"
+            >
+              <select
+                v-model="linkMemberChoice[p.id]"
+                class="min-h-10 flex-1 rounded-lg border border-line bg-surface-2 px-2.5 py-1.5 text-xs text-fg"
+              >
+                <option value="">Pilih ahli aktif…</option>
+                <option v-for="m in c.members.filter((x) => x.active)" :key="m.id" :value="m.id">
+                  {{ m.name }}
+                </option>
+              </select>
+              <button
+                type="button"
+                class="min-h-10 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink disabled:opacity-50"
+                :disabled="!linkMemberChoice[p.id]"
+                @click="linkAndApprove(c.id, p.id)"
+              >
+                Paut &amp; sahkan
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -765,8 +1037,28 @@ onMounted(load);
         </div>
 
         <!-- Tetapan bot checklist (Update 2026-12-05) -->
-        <div class="space-y-1.5">
+        <div class="space-y-2">
           <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Tetapan bot</h3>
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs">
+            <label class="flex flex-wrap items-center gap-2 font-medium" :for="`batch-${c.id}`">
+              <span>Kemas kini senarai selepas</span>
+              <select
+                :id="`batch-${c.id}`"
+                class="min-h-9 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--fg)]"
+                :value="c.batch_minutes"
+                @change="updateBatchMinutes(c, Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option :value="0">Segera (0 minit)</option>
+                <option :value="5">5 minit</option>
+                <option :value="15">15 minit</option>
+                <option :value="30">30 minit</option>
+                <option :value="60">1 jam</option>
+              </select>
+            </label>
+            <span v-if="c.list_due_at" class="text-xs font-medium text-[var(--accent)]">
+              Senarai group akan dikemas kini ~{{ fmtDueTime(c.list_due_at) }}
+            </span>
+          </div>
           <div class="grid gap-1.5 sm:grid-cols-2">
             <label
               v-for="opt in BOT_OPTION_LABELS"

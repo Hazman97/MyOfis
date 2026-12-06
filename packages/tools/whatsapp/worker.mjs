@@ -14,6 +14,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { createLogoutGuard, createWaRateLimiter, normJid } from "./workerLogic.mjs";
 import makeWASocket, {
   Browsers,
   BufferJSON,
@@ -38,7 +39,8 @@ const GROUP_JID = /^[0-9-]+@g\.us$/;
 const LID_JID = /^[^@\s]+@lid$/;
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB receipt limit (Task 057 Part A)
 
-const out = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+let outSink = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
+const out = (obj) => outSink(obj);
 const log = (msg) => process.stderr.write(`[wa-worker] ${msg}\n`);
 const mask = (jid) => String(jid ?? "").replace(/^(\d{4})\d+(\d{3})@.*/, "$1•••$2");
 
@@ -163,37 +165,15 @@ const allowedGroups = new Set();
 const allowedDms = new Set(); // normalized user JIDs (6012...@s.whatsapp.net) and LIDs (... @lid)
 const RATE_LIMIT_FILE = join(AUTH_DIR, "rate-limit.json");
 const RATE_LIMIT_PER_HOUR = Math.max(1, Number(process.env.WA_RATE_LIMIT_PER_HOUR || "20") || 20);
+const REACT_LIMIT_PER_HOUR = Math.max(1, Number(process.env.WA_REACT_LIMIT_PER_HOUR || "30") || 30);
 const MIN_GAP_MS = 3_000;
 let lastSendAt = 0;
 
-function loadRateState() {
-  try {
-    if (existsSync(RATE_LIMIT_FILE)) {
-      const parsed = JSON.parse(readFileSync(RATE_LIMIT_FILE, "utf8"));
-      if (parsed && typeof parsed === "object") {
-        return {
-          global: Array.isArray(parsed.global) ? parsed.global.filter((n) => typeof n === "number") : [],
-          selfSend: Array.isArray(parsed.selfSend) ? parsed.selfSend.filter((n) => typeof n === "number") : [],
-          byTarget: parsed.byTarget && typeof parsed.byTarget === "object" ? parsed.byTarget : {},
-        };
-      }
-    }
-  } catch {
-    /* ignore corrupt file */
-  }
-  return { global: [], selfSend: [], byTarget: {} };
-}
-
-let rateState = loadRateState();
-
-function saveRateState() {
-  try {
-    mkdirSync(AUTH_DIR, { recursive: true });
-    writeFileSync(RATE_LIMIT_FILE, JSON.stringify(rateState), "utf8");
-  } catch {
-    /* best effort */
-  }
-}
+const rateLimiter = createWaRateLimiter({
+  filePath: RATE_LIMIT_FILE,
+  maxPerHour: RATE_LIMIT_PER_HOUR,
+  maxReactsPerHour: REACT_LIMIT_PER_HOUR,
+});
 
 function clearAuthKeepRateLimit() {
   if (!existsSync(AUTH_DIR)) return;
@@ -212,61 +192,20 @@ function setState(next, extra = {}) {
   out({ event: "state", state, me: me ? mask(me) : null, ...extra });
 }
 
-function normJid(j) {
-  if (!j || typeof j !== "string") return "";
-  return j.trim().replace(/:\d+@/, "@");
-}
+const logoutGuard = createLogoutGuard({
+  onLoggedOut(deliberate) {
+    me = null;
+    clearAuthKeepRateLimit();
+    setState("logged_out", { deliberate });
+  },
+});
 
-function pruneRate(now) {
-  const cutoff = now - 3_600_000;
-  rateState.global = rateState.global.filter((t) => t > cutoff);
-  rateState.selfSend = (rateState.selfSend || []).filter((t) => t > cutoff);
-  for (const k of Object.keys(rateState.byTarget)) {
-    const kept = (rateState.byTarget[k] || []).filter((t) => t > cutoff);
-    if (kept.length) rateState.byTarget[k] = kept;
-    else delete rateState.byTarget[k];
-  }
-}
-
-// N5: 071 `send` uses its own `selfSend` budget; `react` does not consume `global` or `selfSend` budget.
 function checkRateLimit(target, kind = "kutipan") {
-  const now = Date.now();
-  pruneRate(now);
-  if (kind === "self_send") {
-    if (rateState.selfSend.length >= RATE_LIMIT_PER_HOUR) {
-      return { ok: false, error: `self-send rate limit reached (${RATE_LIMIT_PER_HOUR}/hour)` };
-    }
-    return { ok: true };
-  }
-  if (kind === "react") {
-    return { ok: true };
-  }
-  if (rateState.global.length >= RATE_LIMIT_PER_HOUR) {
-    return { ok: false, error: `rate limit reached (${RATE_LIMIT_PER_HOUR}/hour)` };
-  }
-  const key = normJid(target) || "global";
-  const targetHits = rateState.byTarget[key] || [];
-  if (targetHits.length >= RATE_LIMIT_PER_HOUR) {
-    return { ok: false, error: `per-number rate limit reached (${RATE_LIMIT_PER_HOUR}/hour)` };
-  }
-  return { ok: true };
+  return rateLimiter.check(target, kind, Date.now());
 }
 
 function recordRateHit(target, kind = "kutipan", now = Date.now()) {
-  pruneRate(now);
-  if (kind === "self_send") {
-    rateState.selfSend.push(now);
-    saveRateState();
-    return;
-  }
-  if (kind === "react") {
-    return;
-  }
-  rateState.global.push(now);
-  const key = normJid(target) || "global";
-  if (!rateState.byTarget[key]) rateState.byTarget[key] = [];
-  rateState.byTarget[key].push(now);
-  saveRateState();
+  rateLimiter.record(target, kind, now);
 }
 
 async function waitSendGap(target) {
@@ -382,6 +321,7 @@ async function handleIncoming(m) {
 }
 
 async function connect() {
+  logoutGuard.onStart();
   mkdirSync(AUTH_DIR, { recursive: true });
   const { state: auth, saveCreds } = await useEncryptedMultiFileAuthState(AUTH_DIR);
   const s = makeWASocket({
@@ -415,9 +355,7 @@ async function connect() {
     if (u.connection === "close") {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        me = null;
-        clearAuthKeepRateLimit();
-        setState("logged_out", { deliberate: false });
+        logoutGuard.onCloseLoggedOut();
         return;
       }
       if (stopping) return setState("closed");
@@ -575,16 +513,16 @@ async function handle(req) {
     }
     case "logout":
       stopping = true;
+      logoutGuard.beginDeliberateLogout();
       try {
         if (sock && state === "open") await sock.logout();
       } catch (e) {
         log(`logout: ${e.message}`);
       }
+      sock?.ev?.removeAllListeners?.("connection.update");
       sock?.end(undefined);
       sock = null;
-      me = null;
-      clearAuthKeepRateLimit();
-      setState("logged_out", { deliberate: true });
+      logoutGuard.finishDeliberateLogout();
       stopping = false;
       return { ok: true };
     case "stop":
@@ -597,23 +535,34 @@ async function handle(req) {
   }
 }
 
-const rl = createInterface({ input: process.stdin });
-rl.on("line", async (line) => {
-  let req;
-  try {
-    req = JSON.parse(line);
-  } catch {
-    return;
-  }
-  try {
-    out({ id: req.id, ...(await handle(req)) });
-  } catch (e) {
-    out({ id: req.id, ok: false, error: e?.message ?? String(e) });
-  }
-});
-// the runner went away: close cleanly
-rl.on("close", () => {
-  stopping = true;
-  sock?.end(undefined);
-  setTimeout(() => process.exit(0), 200);
-});
+/** Test-only seam to exercise `handle("logout")` wiring with an injected fake socket. */
+export function __testBindWorker(opts) {
+  if ("sock" in opts) sock = opts.sock;
+  if ("state" in opts) state = opts.state;
+  if ("me" in opts) me = opts.me;
+  if ("outSink" in opts && typeof opts.outSink === "function") outSink = opts.outSink;
+}
+export { handle, logoutGuard };
+
+if (process.env.WA_WORKER_NO_MAIN !== "1") {
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", async (line) => {
+    let req;
+    try {
+      req = JSON.parse(line);
+    } catch {
+      return;
+    }
+    try {
+      out({ id: req.id, ...(await handle(req)) });
+    } catch (e) {
+      out({ id: req.id, ok: false, error: e?.message ?? String(e) });
+    }
+  });
+  // the runner went away: close cleanly
+  rl.on("close", () => {
+    stopping = true;
+    sock?.end(undefined);
+    setTimeout(() => process.exit(0), 200);
+  });
+}

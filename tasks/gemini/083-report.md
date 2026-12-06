@@ -77,3 +77,23 @@ apps/hub/src/http.ts(1785,43): error TS2358: The left-hand side of an 'instanceo
 ## `[wa-worker]` grep count
 - Full test run (`bun run verify --task 083`, 707 tests across 129 files): **`[wa-worker]` count = 0**.
 - After the 1-line `isFile` type-guard fix in `apps/hub/src/http.ts`, `bun run verify --task 083 --only typecheck,build` exited 0 (`typecheck` 37 s ok, `build` 3 s ok) and `bun test apps/hub/test/kutipan-accounts.test.ts apps/hub/test/kutipan-lid.test.ts` passed **5 pass / 0 fail** (54 expect() calls, 2.90 s).
+
+## Fixes after review
+
+- **Part B "List update timing" (`batch_minutes` select + `list_due_at` note):**
+  - `apps/hub/src/kutipan.ts`: tracked scheduled batch due time in `#listDueAt` (`scheduleStatusList` sets `nowMs + batch_minutes * 60_000`; cleared in `flushStatusList`, timer callback, and `remove`) and exposed `list_due_at: string | null` on every collection returned by `listCollections`.
+  - `apps/web/src/api/http.ts` & `apps/web/src/views/KutipanView.vue`: added `list_due_at` to `KutipanCollectionItem`, added the **"Kemas kini senarai selepas"** `<select>` (`0 / 5 / 15 / 30 / 60` minit) under "Tetapan bot", and rendered `"Senarai group akan dikemas kini ~HH:MM"` when `c.list_due_at` is set.
+- **M1 (Linking moves all placeholder payments before deleting placeholder):**
+  - `apps/hub/src/kutipan.ts` (`decidePayment` and WhatsApp `3 n`): moved all remaining `collection_payments` rows from the inactive placeholder member to `target.id` before deleting the placeholder, preventing cascade deletion of other pending receipts from the same unknown sender.
+- **M2 (Linking never overwrites target's stored LID):**
+  - `apps/hub/src/kutipan.ts` (`decidePayment` and WhatsApp `3 n`): only writes `lid` when `!target.lid` (matching `#rememberMemberLid`), skipping the member update cleanly when both `lid` and `phone` are already set.
+- **L1 (Room-scoped QR lookup in reminders + PATCH validation):**
+  - `apps/hub/src/kutipan.ts`: validated every `options.pay_accounts[].qr_upload_id` against `uploads.workspace_id === ws` inside `update()` (HTTP 400 on foreign/unknown upload), tracked `workspace_id` on `DeferredReminder`, and passed `wsByColId` / `d.workspace_id` into `#resolveQrImagePath` in `runReminders`.
+- **L2 (Omit QR footer line when `send_qr: false`):**
+  - `packages/shared/src/kutipan.ts` (`formatPayeeLine`): only appends `"📷 QR: lihat gambar di bawah"` when `collection.options?.send_qr !== false` and at least one account has `qr_upload_id`.
+
+### Verification (after review)
+- Added regression test `Review 083 fixes: M1 preserves other placeholder payments, M2 preserves existing target LID, L1 room-scoped QR PATCH, L2 send_qr:false omits QR line, and list_due_at` in `apps/hub/test/kutipan-accounts.test.ts`.
+- 8 Kutipan/WA test files (`kutipan*.test.ts` + `wa-worker-guard.test.ts`): **35 pass / 0 fail**.
+- `bun run verify --only typecheck,build` (2026-12-05 18:47 KL): `typecheck` **exit 0** (`37 s`), `build` **exit 0** (`4 s`).
+- Not run: full repo test suite, new UI screenshots for the timing row, no real WhatsApp session, no `git commit`.

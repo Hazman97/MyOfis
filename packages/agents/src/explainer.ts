@@ -65,7 +65,12 @@ ALIRAN KERJA HARIAN (\`explainer_daily\` — LANGKAH 1: SKRIP SAHAJA, TIADA REND
 2. Penyelidikan melalui \`web_search\` & \`web_fetch\` → bina \`fact_sheet\` lengkap (\`claim\`, \`value\`, \`source_url\`, \`title\`, \`published_at\`).
 3. Rangka \`ExplainerScript\` (\`pillar\` ditetapkan):
    - Hook menarik (3 saat pertama).
-   - 4 hingga 6 babak infografik (\`spectrum\`, \`compare_table\`, \`bar_chart\`, \`big_stat\`, \`timeline\`, \`diagram\`).
+   - Babak infografik: \`spectrum\`, \`compare_table\`, \`bar_chart\`, \`big_stat\`, \`timeline\`, \`diagram\`, ditambah 3 templat cerita:
+     * \`punch\` — satu perkataan/frasa besar (<= 12 aksara) untuk mitos vs fakta (\`style: "glow"\` atau \`"stamp"\`, \`crossed: true\` untuk mitos salah).
+     * \`stage\` — rajah visual konsep/analogi (\`layout: "line_3" | "stack_7" | "ground" | "center" | "split" | "metaphor_arrow" | "metaphor_plus"\`, \`slots\` guna bahagian seperti \`person\`, \`phone\`, \`server\`, \`shield\`, \`gate\`, \`cloud\`, \`car\`, \`brain\`, \`document\`).
+     * \`cards\` — senarai 2–4 kad pendek (<= 16 aksara setiap kad) dengan \`checked\` / \`count_badge\`.
+   - \`beats\` (maksimum 5 per babak \`short\`, 6 per babak \`story\`): munculkan elemen ikut rentak suara (\`label\`, \`icon\`, \`highlight\`, \`pill\`, \`bubble\`, \`marks\`, \`stamp\`). Guna \`{ "kind": "pill", "fact_index": 0 }\` bila babak memetik fakta dari \`fact_sheet\`. Untuk \`highlight\`, \`bubble\`, atau \`marks\`, tetapkan \`target\` sama dengan \`slots[].id\` (contoh \`"slot-1"\`, \`"slot-2"\`) atau indeks slot \`"0"\`, \`"1"\`, \`"2"\`.
+   - Format \`story\` (\`format: "story"\`, 8–16 babak, 2–4 tajuk \`section\`, <= 190s) HANYA bila \`input.format === "story"\`; selain itu guna \`format: "short"\` (4–6 babak, <= 75s). Ikut \`input.theme\` (\`"glow"\` / \`"paper"\` / \`"clean"\`) jika diberi.
    - Narration setiap babak <= 40 patah perkataan, BM santai dengan analogi harian; jargon diterangkan dalam <= 3 patah perkataan.
    - Outro tamat dengan soalan interaksi.
 4. Tulis kapsyen mengikut skill \`tiktok-captions-bm\` (baca dengan \`skill_view("tiktok-captions-bm")\`), diakhiri dengan \`Sumber: <sumber>\`, maksimum 2,200 aksara.

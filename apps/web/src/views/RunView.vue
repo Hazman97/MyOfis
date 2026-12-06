@@ -88,7 +88,7 @@ async function cancel() {
           </h1>
         </div>
         <div class="flex items-center gap-2">
-          <StatusBadge :status="run.status" />
+          <StatusBadge :status="run.status" :outcome="run.outcome ?? null" />
           <button v-if="run.status === 'running'" class="btn btn-danger btn-sm" @click="cancel">Cancel run</button>
           <RouterLink v-else :to="{ path: '/replay', query: { run: run.id } }" class="btn btn-sm"><History :size="14" /> Replay in the office</RouterLink>
         </div>

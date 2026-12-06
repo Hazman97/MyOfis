@@ -96,7 +96,9 @@ async function copyPrompt() {
 
 // ---------- Card 2: Tampal hasil research ----------
 const pasteText = ref("");
-const importLength = ref<30 | 45 | 60 | 75 | 90>(60);
+const importLength = ref<45 | 60 | 75 | 90>(60);
+const importFormat = ref<"short" | "story">("short");
+const importTheme = ref<"glow" | "paper" | "clean">("glow");
 const importVoice = ref("");
 const importProject = ref("");
 const importAccount = ref("");
@@ -120,6 +122,8 @@ async function submitImport() {
     const res = await api.explainerImport({
       text: pasteText.value,
       length_s: importLength.value,
+      format: importFormat.value,
+      theme: importTheme.value,
       voice: importVoice.value || undefined,
       project_id: importProject.value || null,
       tiktok_account: importAccount.value || null,
@@ -144,6 +148,8 @@ const autoOpen = ref(false);
 const autoTopic = ref("");
 const autoTrending = ref(false);
 const autoLength = ref<30 | 60 | 90>(60);
+const autoFormat = ref<"short" | "story">("short");
+const autoTheme = ref<"glow" | "paper" | "clean">("glow");
 const autoVoice = ref("");
 const autoProject = ref("");
 const autoAccount = ref("");
@@ -164,6 +170,8 @@ async function submitAuto() {
       trending: autoTrending.value || undefined,
       length_s: autoLength.value,
       style: "2d",
+      format: autoFormat.value,
+      theme: autoTheme.value,
       voice: autoVoice.value || undefined,
       project_id: autoProject.value || null,
       tiktok_account: autoAccount.value || null,
@@ -212,6 +220,21 @@ const requests = ref<ExplainerRequestItem[]>([]);
 const loadingList = ref(true);
 const errorBanner = ref("");
 const busyId = ref<string | null>(null);
+const previewBusyId = ref<string | null>(null);
+const motionPreviews = ref<Record<string, { upload_id: string; render_mode: string; duration: number }>>({});
+
+async function previewMotion(draftId: string) {
+  errorBanner.value = "";
+  previewBusyId.value = draftId;
+  try {
+    const res = await api.explainerPreviewMotion(draftId);
+    motionPreviews.value = { ...motionPreviews.value, [draftId]: res };
+  } catch (err) {
+    errorBanner.value = err instanceof ApiError ? err.message : (err as Error).message;
+  } finally {
+    previewBusyId.value = null;
+  }
+}
 
 // Inline script edit & reject state keyed by draft id
 const editingDraftId = ref<string | null>(null);
@@ -310,18 +333,8 @@ async function retryRequest(item: ExplainerRequestItem) {
       await loadRequests();
       return;
     }
-    const req = item.request;
-    const len = req?.length_s === 30 || req?.length_s === 90 ? req.length_s : 60;
-    await api.explainerStart({
-      topic: req?.trending ? undefined : (req?.topic || item.topic).slice(0, 200),
-      trending: req?.trending || undefined,
-      length_s: len,
-      style: "2d",
-      voice: req?.voice || undefined,
-      project_id: req?.project_id || null,
-      tiktok_account: req?.tiktok_account || null,
-      notes: req?.notes || undefined,
-    });
+    // R4 (081-review): Retry via hub endpoint so imported research + brief + length_s stay intact on the same card
+    await api.explainerRetry(item.root_job_id || item.job_id);
     await loadRequests();
   } catch (err) {
     errorBanner.value = err instanceof ApiError ? err.message : (err as Error).message;
@@ -330,9 +343,21 @@ async function retryRequest(item: ExplainerRequestItem) {
   }
 }
 
-function stepBadge(step: ExplainerStep): { label: string; cls: string } {
-  switch (step) {
+function fmtVerifyReason(reason: string | null | undefined): string {
+  if (!reason) return "";
+  const r = reason.toLowerCase();
+  if (r.startsWith("page not reachable")) return "Link tak dapat dibuka";
+  if (r === "quote not found") return "Petikan tiada dalam artikel";
+  if (r === "number not found") return "Nombor tiada dalam artikel";
+  return reason;
+}
+
+function stepBadge(item: ExplainerRequestItem): { label: string; cls: string } {
+  switch (item.step) {
     case "research":
+      if (item.revising || (item.round && item.round > 1)) {
+        return { label: `Cikgu tengah baiki skrip (pusingan ${item.round ?? 2}/3)`, cls: "bg-accent-soft text-accent" };
+      }
       return { label: "Sedang research", cls: "bg-accent-soft text-accent" };
     case "script_review":
       return { label: "Tunggu lulus skrip", cls: "bg-signal-soft text-signal" };
@@ -342,8 +367,19 @@ function stepBadge(step: ExplainerStep): { label: string; cls: string } {
       return { label: "Tunggu lulus video", cls: "bg-signal-soft text-signal" };
     case "done":
       return { label: "Siap", cls: "bg-accent-soft text-accent" };
-    case "stopped":
-      return { label: "Dihentikan", cls: "bg-signal-soft text-signal" };
+    case "stopped": {
+      const reason =
+        item.run_outcome === "step_limit"
+          ? "had langkah"
+          : item.run_outcome === "token_limit"
+            ? "had token"
+            : item.run_outcome === "time_limit"
+              ? "had masa"
+              : item.run_outcome === "stuck"
+                ? "tersangkut"
+                : null;
+      return { label: reason ? `Berhenti: ${reason}` : "Berhenti", cls: "bg-signal-soft text-signal" };
+    }
     case "failed":
       return { label: "Gagal", cls: "bg-danger-soft text-danger" };
   }
@@ -380,7 +416,7 @@ onBeforeUnmount(() => {
       </div>
       <button
         type="button"
-        class="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface-2 transition-colors"
+        class="inline-flex min-h-10.5 items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface-2 transition-colors"
         :disabled="loadingList"
         @click="loadRequests()"
       >
@@ -393,7 +429,7 @@ onBeforeUnmount(() => {
       v-if="errorBanner"
       class="flex items-start justify-between gap-3 rounded-xl border border-danger/40 bg-danger-soft px-4 py-3 text-sm text-danger"
     >
-      <span class="break-words">{{ errorBanner }}</span>
+      <span class="wrap-break-word">{{ errorBanner }}</span>
       <button type="button" class="shrink-0 p-1 hover:opacity-75" @click="errorBanner = ''">
         <X class="h-4 w-4" />
       </button>
@@ -415,7 +451,7 @@ onBeforeUnmount(() => {
             type="text"
             maxlength="200"
             placeholder="Contoh: Kenapa Selangor selalu banjir?"
-            class="w-full min-h-[44px] rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+            class="w-full min-h-11 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>
 
@@ -427,7 +463,7 @@ onBeforeUnmount(() => {
                 v-for="k in RESEARCH_KINDS"
                 :key="k"
                 type="button"
-                class="min-h-[40px] rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-colors"
+                class="min-h-10 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-colors"
                 :class="
                   promptKind === k
                     ? 'border-accent bg-accent text-accent-ink'
@@ -447,7 +483,7 @@ onBeforeUnmount(() => {
                 v-for="sec in RESEARCH_LENGTHS"
                 :key="sec"
                 type="button"
-                class="min-h-[40px] rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors"
+                class="min-h-10 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors"
                 :class="
                   promptSeconds === sec
                     ? 'border-accent bg-accent text-accent-ink'
@@ -464,14 +500,14 @@ onBeforeUnmount(() => {
         <div>
           <div class="text-xs font-medium text-muted mb-1.5">Pratonton prompt (baca sahaja)</div>
           <pre
-            class="max-h-56 overflow-auto rounded-xl border border-line bg-surface-2 p-3 text-xs leading-relaxed text-fg whitespace-pre-wrap break-words font-mono"
+            class="max-h-56 overflow-auto rounded-xl border border-line bg-surface-2 p-3 text-xs leading-relaxed text-fg whitespace-pre-wrap wrap-break-word font-mono"
           >{{ generatedPrompt }}</pre>
         </div>
 
         <div class="flex flex-col sm:flex-row sm:items-center gap-3">
           <button
             type="button"
-            class="inline-flex min-h-[46px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 transition-opacity"
+            class="inline-flex min-h-11.5 w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 transition-opacity"
             @click="copyPrompt"
           >
             <Check v-if="copiedPrompt" class="h-4 w-4" />
@@ -500,13 +536,36 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-muted mb-1" for="exp-imp-format">Format</label>
+          <select
+            id="exp-imp-format"
+            v-model="importFormat"
+            class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+          >
+            <option value="short">Pendek (≤75s)</option>
+            <option value="story">Cerita (≤3 min)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-muted mb-1" for="exp-imp-theme">Gaya</label>
+          <select
+            id="exp-imp-theme"
+            v-model="importTheme"
+            class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+          >
+            <option value="glow">Gelap bercahaya</option>
+            <option value="paper">Kertas arkib</option>
+            <option value="clean">Bersih</option>
+          </select>
+        </div>
         <div v-if="ttsVoices.length">
           <label class="block text-xs font-medium text-muted mb-1" for="exp-imp-voice">Suara (TTS)</label>
           <select
             id="exp-imp-voice"
             v-model="importVoice"
-            class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+            class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
           >
             <option value="">Lalai</option>
             <option v-for="v in ttsVoices" :key="v" :value="v">{{ v }}</option>
@@ -517,7 +576,7 @@ onBeforeUnmount(() => {
           <select
             id="exp-imp-proj"
             v-model="importProject"
-            class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+            class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
           >
             <option value="">Umum</option>
             <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -528,7 +587,7 @@ onBeforeUnmount(() => {
           <select
             id="exp-imp-acc"
             v-model="importAccount"
-            class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+            class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
           >
             <option value="">Lalai ejen</option>
             <option v-for="a in tiktokAccounts" :key="a.id" :value="a.id">{{ a.label }}</option>
@@ -539,7 +598,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-col sm:flex-row sm:items-center gap-3">
         <button
           type="button"
-          class="inline-flex min-h-[46px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50 transition-opacity"
+          class="inline-flex min-h-11.5 w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50 transition-opacity"
           :disabled="importing"
           @click="submitImport"
         >
@@ -551,7 +610,7 @@ onBeforeUnmount(() => {
 
       <div
         v-if="importError"
-        class="rounded-xl border border-danger/40 bg-danger-soft px-3.5 py-2.5 text-sm text-danger break-words"
+        class="rounded-xl border border-danger/40 bg-danger-soft px-3.5 py-2.5 text-sm text-danger wrap-break-word"
       >
         {{ importError }}
       </div>
@@ -574,10 +633,10 @@ onBeforeUnmount(() => {
               {{ f.verified ? "✅" : "❓" }}
             </span>
             <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="font-medium text-fg break-words">
+              <div class="font-medium text-fg wrap-break-word">
                 {{ f.claim }} <span class="text-muted">({{ f.value }})</span>
               </div>
-              <div v-if="!f.verified && f.reason" class="text-signal">{{ f.reason }}</div>
+              <div v-if="!f.verified && f.reason" class="text-signal">{{ fmtVerifyReason(f.reason) }}</div>
               <a
                 :href="f.source_url"
                 target="_blank"
@@ -597,7 +656,7 @@ onBeforeUnmount(() => {
     <section class="rounded-2xl border border-line bg-surface overflow-hidden">
       <button
         type="button"
-        class="flex min-h-[52px] w-full items-center justify-between gap-3 px-4 sm:px-5 py-3.5 text-left hover:bg-surface-2/60 transition-colors"
+        class="flex min-h-13 w-full items-center justify-between gap-3 px-4 sm:px-5 py-3.5 text-left hover:bg-surface-2/60 transition-colors"
         :aria-expanded="autoOpen"
         @click="autoOpen = !autoOpen"
       >
@@ -610,7 +669,7 @@ onBeforeUnmount(() => {
       </button>
 
       <div v-if="autoOpen" class="border-t border-line p-4 sm:p-5 space-y-4">
-        <label class="inline-flex min-h-[40px] items-center gap-2.5 cursor-pointer select-none">
+        <label class="inline-flex min-h-10 items-center gap-2.5 cursor-pointer select-none">
           <input
             v-model="autoTrending"
             type="checkbox"
@@ -627,7 +686,7 @@ onBeforeUnmount(() => {
             type="text"
             maxlength="200"
             placeholder="Contoh: Kenapa Selangor selalu banjir?"
-            class="w-full min-h-[44px] rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+            class="w-full min-h-11 rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-sm text-fg placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>
 
@@ -639,7 +698,7 @@ onBeforeUnmount(() => {
                 v-for="sec in ([30, 60, 90] as const)"
                 :key="sec"
                 type="button"
-                class="min-h-[40px] rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-colors"
+                class="min-h-10 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-colors"
                 :class="
                   autoLength === sec
                     ? 'border-accent bg-accent text-accent-ink'
@@ -653,22 +712,28 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="space-y-1.5">
-            <div class="text-xs font-medium text-muted">Gaya</div>
-            <div class="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                class="min-h-[40px] rounded-lg border border-accent bg-accent px-3.5 py-1.5 text-sm font-medium text-accent-ink"
-              >
-                2D
-              </button>
-              <button
-                type="button"
-                disabled
-                class="min-h-[40px] rounded-lg border border-line bg-surface-2 px-3.5 py-1.5 text-sm font-medium text-muted opacity-60 cursor-not-allowed"
-              >
-                3D (lepas task 080)
-              </button>
-            </div>
+            <label class="block text-xs font-medium text-muted" for="exp-auto-format">Format</label>
+            <select
+              id="exp-auto-format"
+              v-model="autoFormat"
+              class="min-h-10 rounded-lg border border-line bg-surface-2 px-3 text-sm text-fg"
+            >
+              <option value="short">Pendek (≤75s)</option>
+              <option value="story">Cerita (≤3 min)</option>
+            </select>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-muted" for="exp-auto-theme">Gaya</label>
+            <select
+              id="exp-auto-theme"
+              v-model="autoTheme"
+              class="min-h-10 rounded-lg border border-line bg-surface-2 px-3 text-sm text-fg"
+            >
+              <option value="glow">Gelap bercahaya</option>
+              <option value="paper">Kertas arkib</option>
+              <option value="clean">Bersih</option>
+            </select>
           </div>
         </div>
 
@@ -678,7 +743,7 @@ onBeforeUnmount(() => {
             <select
               id="exp-auto-voice"
               v-model="autoVoice"
-              class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+              class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
             >
               <option value="">Lalai</option>
               <option v-for="v in ttsVoices" :key="v" :value="v">{{ v }}</option>
@@ -689,7 +754,7 @@ onBeforeUnmount(() => {
             <select
               id="exp-auto-proj"
               v-model="autoProject"
-              class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+              class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
             >
               <option value="">Umum</option>
               <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -700,7 +765,7 @@ onBeforeUnmount(() => {
             <select
               id="exp-auto-acc"
               v-model="autoAccount"
-              class="w-full min-h-[42px] rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
+              class="w-full min-h-10.5 rounded-xl border border-line bg-surface-2 px-3 text-sm text-fg"
             >
               <option value="">Lalai ejen</option>
               <option v-for="a in tiktokAccounts" :key="a.id" :value="a.id">{{ a.label }}</option>
@@ -726,7 +791,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="inline-flex min-h-[46px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-6 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
+          class="inline-flex min-h-11.5 w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-accent px-6 py-2.5 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
           :disabled="startingAuto"
           @click="submitAuto"
         >
@@ -761,7 +826,7 @@ onBeforeUnmount(() => {
         <!-- Card header -->
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div class="min-w-0 flex-1">
-            <h3 class="text-base font-semibold text-fg break-words">{{ item.topic }}</h3>
+            <h3 class="text-base font-semibold text-fg wrap-break-word">{{ item.topic }}</h3>
             <div class="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
               <span>{{ fmtTime(item.created_at) }}</span>
               <RouterLink
@@ -775,9 +840,9 @@ onBeforeUnmount(() => {
           </div>
           <span
             class="shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold"
-            :class="stepBadge(item.step).cls"
+            :class="stepBadge(item).cls"
           >
-            {{ stepBadge(item.step).label }}
+            {{ stepBadge(item).label }}
           </span>
         </div>
 
@@ -819,7 +884,7 @@ onBeforeUnmount(() => {
           <div v-if="item.script_draft.meta?.script" class="space-y-2 text-sm">
             <div v-if="item.script_draft.meta.script.hook" class="rounded-lg bg-surface p-2.5 border border-line/60">
               <div class="text-[11px] font-semibold uppercase text-accent">Hook (3s pertama)</div>
-              <p class="mt-0.5 text-fg break-words">{{ item.script_draft.meta.script.hook }}</p>
+              <p class="mt-0.5 text-fg wrap-break-word">{{ item.script_draft.meta.script.hook }}</p>
             </div>
 
             <div
@@ -831,19 +896,19 @@ onBeforeUnmount(() => {
                 <span>Babak {{ sIdx + 1 }}</span>
                 <span v-if="sc.on_screen" class="text-accent">{{ sc.on_screen }}</span>
               </div>
-              <p class="text-fg break-words">{{ sc.narration }}</p>
+              <p class="text-fg wrap-break-word">{{ sc.narration }}</p>
             </div>
 
             <div v-if="item.script_draft.meta.script.outro" class="rounded-lg bg-surface p-2.5 border border-line/60">
               <div class="text-[11px] font-semibold uppercase text-muted">Penutup</div>
-              <p class="mt-0.5 text-fg break-words">{{ item.script_draft.meta.script.outro }}</p>
+              <p class="mt-0.5 text-fg wrap-break-word">{{ item.script_draft.meta.script.outro }}</p>
             </div>
           </div>
 
           <!-- Caption -->
           <div class="rounded-lg bg-surface p-2.5 border border-line/60 text-xs space-y-1">
             <div class="font-semibold text-muted">Kapsyen</div>
-            <p class="whitespace-pre-wrap text-fg break-words">
+            <p class="whitespace-pre-wrap text-fg wrap-break-word">
               {{ item.script_draft.meta?.caption || item.script_draft.body }}
             </p>
           </div>
@@ -858,7 +923,7 @@ onBeforeUnmount(() => {
               <li
                 v-for="(fs, fIdx) in item.script_draft.meta?.fact_sheet ?? []"
                 :key="fIdx"
-                class="text-muted break-words"
+                class="text-muted wrap-break-word"
               >
                 • <span class="text-fg">{{ fs.claim }}</span> ({{ fs.value }}) —
                 <a
@@ -876,7 +941,7 @@ onBeforeUnmount(() => {
                   ? (item.script_draft.meta?.script?.sources ?? [])
                   : []"
                 :key="'s' + srcIdx"
-                class="text-muted break-words"
+                class="text-muted wrap-break-word"
               >
                 • {{ src }}
               </li>
@@ -888,7 +953,7 @@ onBeforeUnmount(() => {
             <input
               v-model="editTitle"
               type="text"
-              class="w-full min-h-[42px] rounded-xl border border-line bg-surface px-3 text-sm text-fg"
+              class="w-full min-h-10.5 rounded-xl border border-line bg-surface px-3 text-sm text-fg"
               placeholder="Tajuk"
             />
             <textarea
@@ -900,7 +965,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap gap-2">
               <button
                 type="button"
-                class="min-h-[42px] rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink disabled:opacity-50"
+                class="min-h-10.5 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink disabled:opacity-50"
                 :disabled="busyId === item.script_draft.id"
                 @click="approveDraft(item.script_draft.id, { title: editTitle, body: editBody })"
               >
@@ -908,7 +973,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="min-h-[42px] rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg"
+                class="min-h-10.5 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg"
                 @click="editingDraftId = null"
               >
                 Batal
@@ -927,7 +992,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap gap-2">
               <button
                 type="button"
-                class="min-h-[42px] rounded-xl bg-danger px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                class="min-h-10.5 rounded-xl bg-danger px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
                 :disabled="busyId === item.script_draft.id"
                 @click="rejectDraft(item.script_draft.id, rejectFeedback)"
               >
@@ -935,7 +1000,7 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
-                class="min-h-[42px] rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg"
+                class="min-h-10.5 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg"
                 @click="rejectingDraftId = null"
               >
                 Batal
@@ -947,7 +1012,7 @@ onBeforeUnmount(() => {
           <div v-else class="flex flex-wrap gap-2 pt-1">
             <button
               type="button"
-              class="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
               :disabled="busyId === item.script_draft.id"
               @click="approveDraft(item.script_draft.id)"
             >
@@ -956,7 +1021,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg hover:bg-surface-2"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg hover:bg-surface-2"
               @click="startEditScript(item)"
             >
               <Pencil class="h-4 w-4" />
@@ -964,12 +1029,51 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-danger/40 bg-danger-soft px-4 py-2 text-sm font-medium text-danger hover:bg-danger-soft"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl border border-line bg-surface px-4 py-2 text-sm font-medium text-fg hover:bg-surface-2 disabled:opacity-50"
+              :disabled="previewBusyId === item.script_draft.id"
+              @click="previewMotion(item.script_draft.id)"
+            >
+              <Loader2 v-if="previewBusyId === item.script_draft.id" class="h-4 w-4 animate-spin" />
+              <Film v-else class="h-4 w-4" />
+              {{ previewBusyId === item.script_draft.id ? "Merender pratonton…" : "Pratonton gerakan" }}
+            </button>
+            <button
+              type="button"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl border border-danger/40 bg-danger-soft px-4 py-2 text-sm font-medium text-danger hover:bg-danger-soft"
               @click="startRejectScript(item)"
             >
               <HelpCircle class="h-4 w-4" />
               Tolak + komen
             </button>
+          </div>
+
+          <!-- Inline Scene 1 Motion Preview (Task 086) -->
+          <div
+            v-if="motionPreviews[item.script_draft.id]"
+            class="space-y-2 rounded-xl border border-line bg-surface p-3"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="font-semibold text-fg">Pratonton gerakan (Babak 1 · {{ motionPreviews[item.script_draft.id]!.duration }}s)</span>
+              <span
+                class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                :class="
+                  motionPreviews[item.script_draft.id]!.render_mode === 'static'
+                    ? 'bg-signal-soft text-signal'
+                    : 'bg-accent-soft text-accent'
+                "
+              >
+                {{ motionPreviews[item.script_draft.id]!.render_mode === "static" ? "Tanpa animasi" : "Animasi penuh" }}
+              </span>
+            </div>
+            <video
+              :src="`/api/uploads/${motionPreviews[item.script_draft.id]!.upload_id}`"
+              controls
+              autoplay
+              muted
+              loop
+              playsinline
+              class="max-h-80 w-full rounded-lg border border-line bg-surface-2"
+            />
           </div>
         </div>
 
@@ -978,7 +1082,16 @@ onBeforeUnmount(() => {
           v-if="item.step === 'video_review' && item.video_draft"
           class="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5 sm:p-4"
         >
-          <div class="text-xs font-semibold uppercase tracking-wide text-muted">Semak video</div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold uppercase tracking-wide text-muted">Semak video</div>
+            <span
+              v-if="item.video_draft.render_mode"
+              class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+              :class="item.video_draft.render_mode === 'static' ? 'bg-signal-soft text-signal' : 'bg-accent-soft text-accent'"
+            >
+              {{ item.video_draft.render_mode === "static" ? "Tanpa animasi" : "Animasi penuh" }}
+            </span>
+          </div>
           <video
             v-if="item.video_draft.video_upload_id"
             :src="`/api/uploads/${item.video_draft.video_upload_id}`"
@@ -986,11 +1099,11 @@ onBeforeUnmount(() => {
             playsinline
             class="max-h-96 w-full rounded-xl bg-surface border border-line"
           />
-          <p class="whitespace-pre-wrap text-xs text-fg break-words">{{ item.video_draft.body }}</p>
+          <p class="whitespace-pre-wrap text-xs text-fg wrap-break-word">{{ item.video_draft.body }}</p>
           <div class="flex flex-wrap gap-2">
             <button
               type="button"
-              class="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-ink hover:opacity-95 disabled:opacity-50"
               :disabled="busyId === item.video_draft.id"
               @click="approveDraft(item.video_draft.id)"
             >
@@ -999,7 +1112,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-danger/40 bg-danger-soft px-4 py-2 text-sm font-medium text-danger hover:bg-danger-soft disabled:opacity-50"
+              class="inline-flex min-h-10.5 items-center gap-1.5 rounded-xl border border-danger/40 bg-danger-soft px-4 py-2 text-sm font-medium text-danger hover:bg-danger-soft disabled:opacity-50"
               :disabled="busyId === item.video_draft.id"
               @click="rejectDraft(item.video_draft.id)"
             >
@@ -1028,10 +1141,10 @@ onBeforeUnmount(() => {
               : 'border-danger/40 bg-danger-soft text-danger'
           "
         >
-          <p class="break-words">{{ item.error || "Permintaan ini tidak dapat diselesaikan." }}</p>
+          <p class="wrap-break-word">{{ item.error || "Permintaan ini tidak dapat diselesaikan." }}</p>
           <button
             type="button"
-            class="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-line bg-surface px-4 py-2 text-xs font-semibold text-fg hover:bg-surface-2 disabled:opacity-50"
+            class="inline-flex min-h-10.5 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-line bg-surface px-4 py-2 text-xs font-semibold text-fg hover:bg-surface-2 disabled:opacity-50"
             :disabled="busyId === item.job_id"
             @click="retryRequest(item)"
           >

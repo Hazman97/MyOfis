@@ -299,12 +299,12 @@ describe("Task 057: Kutipan WhatsApp collection bot (end-to-end with fake transp
 
     const nf = (
       await env.api("/api/kutipan/collections", {
-        body: { name: "Netflix", group_jid: "120363003@g.us", amount_sen: 1414, due_day: 5, payee_names: ["Siti"], admins: ["60123456789"] },
+        body: { name: "Netflix", group_jid: "120363003@g.us", amount_sen: 1414, due_day: 5, payee_names: ["Siti"], admins: ["60123456789"], options: { test_mode: false, intro_sent_at: "2026-11-01T00:00:00Z" } },
       })
     ).body.collection;
     const yt = (
       await env.api("/api/kutipan/collections", {
-        body: { name: "YouTube Premium", group_jid: "120363003@g.us", amount_sen: 500, due_day: 5, payee_names: ["Siti"], admins: ["60123456789"] },
+        body: { name: "YouTube Premium", group_jid: "120363003@g.us", amount_sen: 500, due_day: 5, payee_names: ["Siti"], admins: ["60123456789"], options: { test_mode: false, intro_sent_at: "2026-11-01T00:00:00Z" } },
       })
     ).body.collection;
 
@@ -413,10 +413,13 @@ describe("Task 057: Kutipan WhatsApp collection bot (end-to-end with fake transp
           group_jid: "120363004@g.us",
           amount_sen: 1000,
           due_day: 5,
+          payee_line: "Maybank 1234567890",
           payee_names: ["Siti"],
           admins: ["60123456789"],
           batch_minutes: 0,
           options: {
+            test_mode: false,
+            intro_sent_at: "2026-11-01T00:00:00Z",
             dm_reminders: false,
             thank_you_dm: false,
             admin_review_dm: false,

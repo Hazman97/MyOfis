@@ -14,12 +14,14 @@ import {
   WebPost,
   checkTikTokOriginalFit,
   dayKey,
+  explainerRevisionFromResearch,
   type ClipCandidate,
   type ContentDraft,
   type EditSuggestions,
   type HdOutputGroup,
   type HdTarget,
   type Job,
+  type ResearchImport,
   type SocialPlacement,
   type TikTokHdMode,
 } from "@agent-office/shared";
@@ -1473,11 +1475,11 @@ export class Studio {
     const scriptRow = this.hub.db.select().from(contentDrafts).where(eq(contentDrafts.id, scriptDraftId)).get();
     if (!scriptRow || !scriptRow.meta) return null;
 
-    let parsedOut: { video_id?: string; voice_synthesized?: boolean; hd_failed?: string } = {};
+    let parsedOut: { video_id?: string; voice_synthesized?: boolean; hd_failed?: string; render_mode?: "hyperframes" | "frames" | "static" } = {};
     const rawOut = this.hub.store.state.runs[runId]?.output?.trim();
     if (rawOut) {
       try {
-        parsedOut = JSON.parse(rawOut) as { video_id?: string; voice_synthesized?: boolean; hd_failed?: string };
+        parsedOut = JSON.parse(rawOut) as { video_id?: string; voice_synthesized?: boolean; hd_failed?: string; render_mode?: "hyperframes" | "frames" | "static" };
       } catch {
         /* ignore non-json output */
       }
@@ -1529,6 +1531,7 @@ export class Studio {
           fact_sheet: scriptRow.meta?.fact_sheet,
           pillar: scriptRow.meta?.pillar,
           script_draft_id: scriptRow.id,
+          ...(parsedOut.render_mode ? { render_mode: parsedOut.render_mode } : {}),
           bulk_when: "queue",
         }),
       }),
@@ -1576,6 +1579,55 @@ export class Studio {
     const nextRound = round + 1;
     const acc = scriptDraft.meta?.tiktok_account ?? scriptDraft.meta?.social_account ?? "";
     const rowWs = this.hub.db.select({ ws: contentDrafts.workspace_id }).from(contentDrafts).where(eq(contentDrafts.id, scriptDraft.id)).get()?.ws ?? ws;
+
+    // R3 (081-review): Carry root job context (research, explainer_request, explainer_root_job_id) into the revision job
+    const originJobId =
+      scriptDraft.meta?.explainer_job_id ||
+      (scriptDraft.run_id ? getRun(this.hub.db, scriptDraft.run_id)?.job_id : null) ||
+      null;
+    const originJob = originJobId
+      ? this.hub.db.select().from(jobs).where(eq(jobs.id, originJobId)).get() ?? null
+      : null;
+    const originInput = (originJob?.input ?? {}) as Record<string, unknown>;
+    const rootJobId =
+      (typeof originInput.explainer_root_job_id === "string" && originInput.explainer_root_job_id) ||
+      originJob?.id ||
+      null;
+    const originResearch =
+      originInput.research && typeof originInput.research === "object" && Array.isArray((originInput.research as ResearchImport).fact_sheet)
+        ? (originInput.research as ResearchImport)
+        : null;
+    const originReq =
+      originInput.explainer_request && typeof originInput.explainer_request === "object"
+        ? (originInput.explainer_request as Record<string, unknown>)
+        : null;
+    const lengthS = typeof originReq?.length_s === "number" ? originReq.length_s : 60;
+    const voice = typeof originInput.voice === "string" ? originInput.voice : typeof originReq?.voice === "string" ? originReq.voice : undefined;
+    const rawFormat = originInput.format ?? originReq?.format;
+    const format = rawFormat === "short" || rawFormat === "story" ? rawFormat : undefined;
+    const rawTheme = originInput.theme ?? originReq?.theme;
+    const theme = rawTheme === "glow" || rawTheme === "paper" || rawTheme === "clean" ? rawTheme : undefined;
+
+    const revisionText = originResearch
+      ? explainerRevisionFromResearch(originResearch, {
+          previousScript: scriptDraft.meta?.script ?? null,
+          feedback,
+          length_s: lengthS,
+          voice,
+          format,
+          theme,
+        })
+      : [
+          `Baiki skrip untuk topik "${scriptDraft.title}" mengikut komen pemilik dan simpan semula melalui save_script_draft:`,
+          ...(format ? [`FORMAT: ${format}`] : []),
+          ...(theme ? [`TEMA VISUAL: ${theme}`] : []),
+          "",
+          `Komen pemilik: ${feedback}`,
+          ...(typeof originInput.text === "string" && originInput.text.trim()
+            ? ["", "PERATURAN FAKTA ASAL (WAJIB IKUT):", originInput.text.slice(0, 2500)]
+            : []),
+        ].join("\n");
+
     const job = this.hub.createJob(
       {
         agent_id: scriptDraft.agent_id,
@@ -1583,11 +1635,17 @@ export class Studio {
         type: "explainer_daily",
         title: `Semakan skrip (${nextRound}/3): ${scriptDraft.title}`.slice(0, 200),
         input: {
-          text: `Baiki skrip untuk topik "${scriptDraft.title}" mengikut komen pemilik dan simpan semula melalui save_script_draft:\n\nKomen pemilik: ${feedback}`,
+          text: revisionText,
           feedback,
           previous_script: scriptDraft.meta?.script ?? null,
           script_round: nextRound,
           tiktok_account: acc,
+          ...(format ? { format } : {}),
+          ...(theme ? { theme } : {}),
+          ...(rootJobId ? { explainer_root_job_id: rootJobId } : {}),
+          ...(originResearch ? { research: originResearch } : {}),
+          ...(originReq ? { explainer_request: originReq } : {}),
+          ...(voice ? { voice } : {}),
         },
         trigger: "manual",
       },

@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { checkFactInPageText, explainerFromResearch, parseResearchPaste, researchPrompt } from "../src/researchPrompt.ts";
+import {
+  checkFactInPageText,
+  checkFactInPageTexts,
+  explainerFromResearch,
+  explainerRevisionFromResearch,
+  pageTextsForMatching,
+  parseResearchPaste,
+  researchPrompt,
+} from "../src/researchPrompt.ts";
 import { explainerBrief } from "../src/explainer.ts";
 
 const good = {
@@ -173,5 +181,124 @@ describe("explainerFromResearch, checkFactInPageText & explainerBrief (Task 081)
     expect(trendingBrief).toContain("7 hari lepas");
     expect(trendingBrief).toContain("2 sumber berita berbeza");
     expect(trendingBrief).toContain("90 saat");
+  });
+
+  test("R2: pageTextsForMatching extracts og:description and JSON-escaped script body (Berita Harian style)", () => {
+    const bhHtml = `<!doctype html><html><head>
+      <meta property="og:description" content="Pelaburan pusat data bernilai RM20 bilion diumumkan di Johor." />
+      <script>window.__NUXT__={"body":"&lt;p&gt;Kerajaan meluluskan pelaburan RM20 bilion bersama Nvidia &amp; YTL.&lt;\\/p&gt;"};</script>
+    </head><body><div id="app">Loading...</div></body></html>`;
+
+    const texts = pageTextsForMatching(bhHtml, "Loading...");
+    expect(texts.length).toBeGreaterThanOrEqual(3);
+    expect(
+      checkFactInPageTexts(texts, {
+        quote: "pelaburan pusat data bernilai RM20 bilion diumumkan di Johor",
+        value: "RM20 bilion",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      checkFactInPageTexts(texts, {
+        quote: "Kerajaan meluluskan pelaburan RM20 bilion bersama Nvidia & YTL",
+        value: "RM20 bilion",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      checkFactInPageTexts(texts, {
+        quote: "ayat ini langsung tidak wujud di mana-mana",
+        value: "RM20 bilion",
+      }),
+    ).toEqual({ ok: false, reason: "quote not found" });
+  });
+
+  test("R3: explainerRevisionFromResearch keeps only verified facts, previous script, feedback, and no-search rule", () => {
+    const parsed = parseResearchPaste(
+      JSON.stringify({
+        topic: "Nvidia di Malaysia",
+        fact_sheet: [
+          { claim: "Pelaburan", value: "RM20 bilion", source_url: "https://miti.gov.my/pr.pdf", quote: "RM20 bilion" },
+          { claim: "Fakta tak sah", value: "999%", source_url: "https://example.com/bad", quote: "999%" },
+        ],
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    parsed.data.fact_sheet[0]!.verified = true;
+    parsed.data.fact_sheet[1]!.verified = false;
+
+    const rev = explainerRevisionFromResearch(parsed.data, {
+      previousScript: { topic: "Nvidia di Malaysia", hook: "Hook lama" },
+      feedback: "Ringkaskan babak 2 dan tukar hook",
+      length_s: 60,
+    });
+    expect(rev).toContain("RM20 bilion");
+    expect(rev).toContain("https://miti.gov.my/pr.pdf");
+    expect(rev).not.toContain("Fakta tak sah");
+    expect(rev).not.toContain("999%");
+    expect(rev).toContain("Hook lama");
+    expect(rev).toContain("Ringkaskan babak 2 dan tukar hook");
+    expect(rev).toContain("JANGAN panggil web_search atau web_fetch");
+    expect(rev).toContain("save_script_draft");
+  });
+
+  test("081-review-2 M1: checkFactInPageText handles ellipsis (... and …) in order and rejects out-of-order or missing parts", () => {
+    const page =
+      "Kerajaan Malaysia mengumumkan pelaburan pusat data baharu bernilai RM20 bilion di negeri Johor yang dijangka mewujudkan 3,500 peluang pekerjaan menjelang 2028.";
+
+    // ASCII "..." with parts >= 12 chars in order -> ok
+    expect(
+      checkFactInPageText(page, {
+        quote: "pelaburan pusat data baharu ... mewujudkan 3,500 peluang pekerjaan",
+        value: "RM20 bilion",
+      }),
+    ).toEqual({ ok: true });
+
+    // Unicode "…" in order -> ok
+    expect(
+      checkFactInPageText(page, {
+        quote: "Kerajaan Malaysia mengumumkan…dijangka mewujudkan 3,500 peluang pekerjaan",
+        value: "3,500",
+      }),
+    ).toEqual({ ok: true });
+
+    // Out of order -> fails
+    expect(
+      checkFactInPageText(page, {
+        quote: "mewujudkan 3,500 peluang pekerjaan ... pelaburan pusat data baharu",
+        value: "3,500",
+      }),
+    ).toEqual({ ok: false, reason: "quote not found" });
+
+    // Missing second part -> fails
+    expect(
+      checkFactInPageText(page, {
+        quote: "pelaburan pusat data baharu ... fakta rekaan yang tiada langsung",
+        value: "RM20 bilion",
+      }),
+    ).toEqual({ ok: false, reason: "quote not found" });
+  });
+
+  test("081-review-2 M2: explainerRevisionFromResearch includes format and theme when provided", () => {
+    const parsed = parseResearchPaste(
+      JSON.stringify({
+        topic: "Nvidia di Malaysia",
+        fact_sheet: [
+          { claim: "Pelaburan", value: "RM20 bilion", source_url: "https://miti.gov.my/pr.pdf", quote: "RM20 bilion" },
+        ],
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    parsed.data.fact_sheet[0]!.verified = true;
+
+    const rev = explainerRevisionFromResearch(parsed.data, {
+      previousScript: { topic: "Nvidia di Malaysia" },
+      feedback: "Tambah babak kesimpulan",
+      format: "story",
+      theme: "paper",
+    });
+    expect(rev).toContain("FORMAT: story");
+    expect(rev).toContain("TEMA VISUAL: paper");
+    expect(rev).toContain('format: "story"');
   });
 });

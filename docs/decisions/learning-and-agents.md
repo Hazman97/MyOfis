@@ -58,6 +58,11 @@ Owner asked to follow Nous Research's **Hermes Agent** closely. Logic in `packag
      - The hub keeps its own cancel reason (`#cancelReasons`), because the runner only says "cancelled by hub".
   3. **Tokens:** `max_run_tokens`, default 250k, capped by the daily budget (`runTokenLimit`).
   4. **Stuck:** 3 steps with no text and no working tool → fail.
+     - **Invalid tool input repair (2026-12-05):** Cikgu Tech on canopy-ai had save_script_draft refused 3× (≈2 min per
+       attempt), because the AI SDK error echoed the whole 6k-char input before the reason. `repairToolCall` now uses
+       `apps/runner/src/runtimes/toolRepair.ts`: fields that are only too long (text, lists; never URLs) are cut to the
+       schema maximum and the call goes ahead; any other problem goes back to the model as a short "field: problem" list.
+       The owner-facing "Tool call failed" note drops the echo too.
   5. **Repeat:** the same tool call 3 times in a row → stop.
   - **Context trim (2026-12-05):** canopy-ai has a 32k context and the runner asks for 8,000 output tokens. Cikgu Tech failed after 14 web calls (24.8k input). `prepareStep` → `trimOldToolResults` (apps/runner/src/runtimes/contextTrim.ts) shortens older tool results over 800 chars once all results pass 36k chars; the newest 3 stay in full. Live check on canopy-ai: the largest step went from 17.5k to 9.4k tokens.
   - **Context budget (2026-12-05, same day):** the plain trim was not enough for Cikgu: prompt + 13 tool schemas ≈ 9k tokens, and the 3 newest 10k web_fetch results plus two 6k save_script_draft calls still overflowed. `contextBudget.ts` now:
@@ -97,3 +102,4 @@ Owner asked to follow Nous Research's **Hermes Agent** closely. Logic in `packag
     - The model test streams, because Cline via 9Router answers nothing without streaming. 2026-10-20 scan of this PC: 19 of 52 work, including `cl/anthropic/claude-opus-4.7`, `cl/anthropic/claude-sonnet-4.6` and `cl/openai/gpt-5.4`.
   - **9Router answers non-streaming calls with JSON + `data: [DONE]`**, sometimes typed `text/event-stream`. `tolerantFetchImpl` + `cleanJsonText` (shared `net.ts`) clean it for the runner's OpenAI-compatible providers; the hub's model check reads text.
   - **Free models that do not work** (checked 2026-10-20): OpenCode's free tier ("only from within OpenCode") is refused through 9Router, and its other free models are unavailable or deprecated. Kiro and others need a login in the 9Router dashboard first.
+- **Honest run outcomes (task 085):** Added nullable `runs.outcome` (`completed | step_limit | token_limit | time_limit | stuck | failed | cancelled`) via hand-written migration `0021_run_outcome.sql` while keeping `runs.status` unchanged for backward compatibility. Extended `RunnerToHub` `run.done` and event payloads (`run.finished`/`run.failed`) with optional `outcome`. `aiSdk.ts` emits the exact stop reason (`step_limit`, `token_limit`, `stuck`, `finishReason === "length" → token_limit`, or `completed`); hub `finishRun` maps time-limit cancellations to `time_limit` and persists `outcome`. `explainerRequests.ts` reads `run.outcome` directly for the `stopped` step instead of regex-matching error text, and `StatusBadge.vue` displays Malay outcome chips ("Siap", "Berhenti: had langkah / had token / had masa / tersangkut", "Gagal").

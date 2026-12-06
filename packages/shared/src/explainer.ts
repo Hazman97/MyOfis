@@ -124,7 +124,7 @@ export const DiagramVisual = z.object({
       z.object({
         id: z.string().min(1).max(20),
         label: z.string().min(1).max(40),
-        icon: z.enum(["phone", "laptop", "router", "cloud", "server", "cpu", "wifi", "shield", "database"]).default("wifi"),
+        icon: z.string().trim().min(1).max(40).default("wifi"),
       }),
     )
     .min(2)
@@ -142,6 +142,86 @@ export const DiagramVisual = z.object({
 });
 export type DiagramVisual = z.infer<typeof DiagramVisual>;
 
+export const ExplainerTheme = z.enum(["glow", "paper", "clean"]);
+export type ExplainerTheme = z.infer<typeof ExplainerTheme>;
+
+export const ExplainerFormat = z.enum(["short", "story"]);
+export type ExplainerFormat = z.infer<typeof ExplainerFormat>;
+
+export const BeatAction = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("label"), text: z.string().min(1).max(80) }),
+  z.object({ kind: z.literal("icon"), icon: z.string().min(1).max(40), label: z.string().max(40).optional() }),
+  z.object({ kind: z.literal("highlight"), target: z.string().min(1).max(40) }),
+  z.object({ kind: z.literal("pill"), fact_index: z.number().int().min(0).max(50) }),
+  z.object({ kind: z.literal("bubble"), target: z.string().min(1).max(40), text: z.string().min(1).max(40) }),
+  z.object({ kind: z.literal("marks"), target: z.string().min(1).max(40), mark: z.enum(["?", "!", "✓", "✗"]) }),
+  z.object({ kind: z.literal("stamp"), text: z.string().min(1).max(24), crossed: z.boolean().optional() }),
+]);
+export type BeatAction = z.infer<typeof BeatAction>;
+
+export const ExplainerBeat = z.object({
+  text: z.string().min(1).max(80),
+  show: BeatAction,
+  /** Optional per-beat section label override (used in paper theme). */
+  section: z.string().max(40).optional(),
+});
+export type ExplainerBeat = z.infer<typeof ExplainerBeat>;
+
+/** 7. Punch: huge myth-busting word ("SALAH", "BETUL", "MITOS", "FAKTA") with glow or stamp style (Task 087). */
+export const PunchVisual = z.object({
+  template: z.literal("punch"),
+  word: z.string().min(1).max(12),
+  tone: z.enum(["wrong", "right", "warn", "info"]).default("wrong"),
+  style: z.enum(["glow", "stamp"]).optional(),
+  sub: z.string().max(80).optional(),
+  crossed: z.boolean().optional(),
+});
+export type PunchVisual = z.infer<typeof PunchVisual>;
+
+/** 8. Stage: flat-shape / icon scene laid out by our own code inside the 1080×1920 safe zone (Task 087). */
+export const StageLayout = z.enum(["line_3", "stack_7", "ground", "center", "split", "metaphor_arrow", "metaphor_plus"]);
+export type StageLayout = z.infer<typeof StageLayout>;
+
+export const StageVisual = z
+  .object({
+    template: z.literal("stage"),
+    title: z.string().max(80).optional(),
+    layout: StageLayout,
+    slots: z
+      .array(
+        z.object({
+          id: z.string().max(24).optional(),
+          part: z.string().min(1).max(40),
+          label: z.string().max(40).optional(),
+          value: z.string().max(30).optional(),
+        }),
+      )
+      .min(1)
+      .max(7),
+  })
+  .refine((v) => (v.layout === "stack_7" ? v.slots.length <= 7 : v.slots.length <= 3), {
+    message: "stage.slots is capped at 3 items (up to 7 only for stack_7 layout)",
+    path: ["slots"],
+  });
+export type StageVisual = z.infer<typeof StageVisual>;
+
+/** 9. Cards: 2–4 short label cards with offset shadow, optional check ticks and count badge (Task 087). */
+export const CardsVisual = z.object({
+  template: z.literal("cards"),
+  title: z.string().max(80).optional(),
+  items: z
+    .array(
+      z.object({
+        label: z.string().min(1).max(16),
+        checked: z.boolean().optional(),
+      }),
+    )
+    .min(2)
+    .max(4),
+  count_badge: z.string().max(12).optional(),
+});
+export type CardsVisual = z.infer<typeof CardsVisual>;
+
 export const ExplainerVisual = z.discriminatedUnion("template", [
   SpectrumVisual,
   CompareTableVisual,
@@ -149,6 +229,9 @@ export const ExplainerVisual = z.discriminatedUnion("template", [
   BigStatVisual,
   TimelineVisual,
   DiagramVisual,
+  PunchVisual,
+  StageVisual,
+  CardsVisual,
 ]);
 export type ExplainerVisual = z.infer<typeof ExplainerVisual>;
 
@@ -159,6 +242,10 @@ export const ExplainerScene = z.object({
   narration: z.string().min(1).max(600).describe("Ayat percakapan suara BM (maksimum 40 patah perkataan)"),
   on_screen: z.string().min(1).max(120).describe("Teks ringkas paparan atas skrin"),
   visual: ExplainerVisual,
+  /** Task 087: Chapter title carried across scenes until the next section starts. */
+  section: z.string().max(40).optional(),
+  /** Task 087: Stepwise reveals synced to narration word times (<= 5 short, <= 6 story). */
+  beats: z.array(ExplainerBeat).max(6).optional(),
 });
 export type ExplainerScene = z.infer<typeof ExplainerScene>;
 
@@ -168,11 +255,21 @@ export const ExplainerScript = z.object({
   is_health_topic: z.boolean().optional(),
   language: z.enum(["ms", "en"]).optional().default("ms"),
   hook: z.string().min(5).max(150),
-  scenes: z.array(ExplainerScene).min(1).max(8),
+  scenes: z.array(ExplainerScene).min(1).max(16),
   outro: z.string().min(5).max(200),
   sources: z.array(z.string().min(2).max(150)).min(1).max(6),
   fact_sheet: z.array(FactSheetItem).optional().default([]),
   pasted: z.boolean().optional().default(false).describe("Set true only when the owner pasted an unverified script directly"),
+  /** Task 086/087: Caption style (defaults to "kinetic" at render time). Backward compatible — optional. */
+  captions: z.enum(["kinetic", "reveal", "plain", "off"]).optional(),
+  /** Task 086: Background music enabled when audio/music folder has tracks (defaults to true at render time). */
+  music: z.boolean().optional(),
+  /** Task 087: Format ("short" <= 8 scenes / 75s, "story" <= 16 scenes / 190s). Optional, defaults to "short". */
+  format: ExplainerFormat.optional(),
+  /** Task 087: Visual theme ("glow" | "paper" | "clean"). Optional, defaults to Brand Kit or "clean". */
+  theme: ExplainerTheme.optional(),
+  /** Task 087: Optional episode label shown in header (e.g. "Siri #16"). */
+  episode: z.string().max(30).optional(),
 });
 export type ExplainerScript = z.infer<typeof ExplainerScript>;
 export type ExplainerScriptInput = z.input<typeof ExplainerScript>;
@@ -185,18 +282,25 @@ export function countWords(text: string): number {
   return matches ? matches.length : 0;
 }
 
-/** Validate an ExplainerScript: narration word caps, duration bounds, and scene limits. Pure. */
+/** Validate an ExplainerScript: narration word caps, duration bounds, and scene limits (short vs story). Pure. */
 export function validateExplainerScript(script: ExplainerScript): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
+  const isStory = script.format === "story";
+  const maxScenes = isStory ? 16 : 8;
+  const maxSeconds = isStory ? 190 : 90;
+  const maxBeats = isStory ? 6 : 5;
 
-  if (script.scenes.length < 1 || script.scenes.length > 8) {
-    errors.push(`Script must have 1 to 8 scenes (got ${script.scenes.length})`);
+  if (script.scenes.length < 1 || script.scenes.length > maxScenes) {
+    errors.push(`Script must have 1 to ${maxScenes} scenes (got ${script.scenes.length})`);
   }
 
   let totalWords = countWords(script.hook) + countWords(script.outro);
+  const factCount = script.fact_sheet?.length ?? 0;
+  const distinctSections = new Set<string>();
 
   for (let i = 0; i < script.scenes.length; i++) {
     const s = script.scenes[i]!;
+    if (s.section?.trim()) distinctSections.add(s.section.trim());
     const w = countWords(s.narration);
     totalWords += w;
     if (w > 40) {
@@ -205,12 +309,35 @@ export function validateExplainerScript(script: ExplainerScript): { valid: boole
     if (!s.on_screen.trim()) {
       errors.push(`Scene ${i + 1} is missing on-screen text`);
     }
+    if (s.beats && s.beats.length > maxBeats) {
+      errors.push(`Scene ${i + 1} exceeds ${maxBeats} beats limit (has ${s.beats.length})`);
+    }
+    if (s.beats) {
+      for (let bIdx = 0; bIdx < s.beats.length; bIdx++) {
+        const b = s.beats[bIdx]!;
+        if (b.show.kind === "pill") {
+          if (b.show.fact_index < 0 || b.show.fact_index >= factCount) {
+            errors.push(
+              `Scene ${i + 1} beat ${bIdx + 1} pill fact_index (${b.show.fact_index}) is out of range for fact_sheet (length ${factCount})`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (isStory && (distinctSections.size < 2 || distinctSections.size > 4)) {
+    errors.push(`Story format requires 2 to 4 sections (got ${distinctSections.size})`);
   }
 
   // Spoken pacing in Malay is ~2.3 words/sec + 0.3s transition gap per scene
   const estSeconds = Math.round(totalWords / 2.3 + script.scenes.length * 0.3);
-  if (estSeconds < 20 || estSeconds > 90) {
-    errors.push(`Estimated total duration is ${estSeconds}s; target is 30–75s (allowed 20–90s)`);
+  if (estSeconds < 20 || estSeconds > maxSeconds) {
+    errors.push(
+      isStory
+        ? `Estimated total duration is ${estSeconds}s; story format allows 20–190s`
+        : `Estimated total duration is ${estSeconds}s; target is 30–75s (allowed 20–90s)`,
+    );
   }
 
   if (!script.sources || script.sources.length === 0) {
@@ -302,6 +429,20 @@ export function extractVisualNumbers(visual: ExplainerVisual): string[] {
       for (const n of visual.nodes) scan(n.label);
       for (const a of visual.arrows) if (a.label) scan(a.label);
       break;
+    case "punch":
+      scan(visual.word);
+      if (visual.sub) scan(visual.sub);
+      break;
+    case "stage":
+      for (const s of visual.slots) {
+        if (s.label) scan(s.label);
+        if (s.value) scan(s.value);
+      }
+      break;
+    case "cards":
+      for (const item of visual.items) scan(item.label);
+      if (visual.count_badge) scan(visual.count_badge);
+      break;
   }
 
   return Array.from(nums);
@@ -344,10 +485,20 @@ export function validateNumbersInFactSheet(script: ExplainerScript): {
   const unverified: string[] = [];
 
   for (const scene of script.scenes) {
+    const beatTexts: string[] = [];
+    if (scene.section) beatTexts.push(scene.section);
+    for (const b of scene.beats ?? []) {
+      if (b.section) beatTexts.push(b.section);
+      if (b.show.kind === "label") beatTexts.push(b.show.text);
+      else if (b.show.kind === "icon" && b.show.label) beatTexts.push(b.show.label);
+      else if (b.show.kind === "bubble") beatTexts.push(b.show.text);
+      else if (b.show.kind === "stamp") beatTexts.push(b.show.text);
+    }
     const sceneTokens = new Set<string>([
       ...extractVisualNumbers(scene.visual),
       ...extractTextNumbers(scene.on_screen),
       ...extractTextNumbers(scene.narration),
+      ...beatTexts.flatMap((t) => extractTextNumbers(t)),
     ]);
     for (const tok of sceneTokens) {
       const [norm, numOnly] = factTokenVariants(tok);
@@ -403,10 +554,38 @@ export function validateExplainerFacts(
   opts: { now?: Date; extraText?: string } = {},
 ): { ok: boolean; errors: string[]; unverified: boolean } {
   const errors: string[] = [];
+  const sceneTexts = script.scenes.map((s) => {
+    const parts: string[] = [s.narration, s.on_screen];
+    if (s.section) parts.push(s.section);
+    if (s.beats) {
+      for (const b of s.beats) {
+        parts.push(b.text);
+        if (b.section) parts.push(b.section);
+        if ("text" in b.show && typeof b.show.text === "string") parts.push(b.show.text);
+        if ("label" in b.show && typeof b.show.label === "string") parts.push(b.show.label);
+      }
+    }
+    const v = s.visual;
+    if (v.template === "punch") {
+      parts.push(v.word);
+      if (v.sub) parts.push(v.sub);
+    } else if (v.template === "stage") {
+      if (v.title) parts.push(v.title);
+      for (const sl of v.slots) {
+        if (sl.label) parts.push(sl.label);
+        if (sl.value) parts.push(sl.value);
+      }
+    } else if (v.template === "cards") {
+      if (v.title) parts.push(v.title);
+      if (v.count_badge) parts.push(v.count_badge);
+      for (const it of v.items) parts.push(it.label);
+    }
+    return parts.join(" ");
+  });
   const fullText = [
     script.topic,
     script.hook,
-    ...script.scenes.map((s) => `${s.narration} ${s.on_screen}`),
+    ...sceneTexts,
     script.outro,
   ].join("\n");
   const policyText = opts.extraText ? `${fullText}\n${opts.extraText}` : fullText;
@@ -538,6 +717,8 @@ export interface ExplainerBriefOptions {
   trending?: boolean;
   length_s?: 30 | 60 | 90;
   style?: "2d";
+  format?: "short" | "story";
+  theme?: "glow" | "paper" | "clean";
   voice?: string;
   notes?: string;
 }
@@ -548,13 +729,18 @@ export interface ExplainerBriefOptions {
  */
 export function explainerBrief(opts: ExplainerBriefOptions): string {
   const lengthS = opts.length_s ?? 60;
+  const isStory = opts.format === "story";
   const topicLine = opts.trending
     ? "MOD TRENDING: Cari 1 topik hangat dari 7 hari lepas di Malaysia yang disahkan oleh sekurang-kurangnya 2 sumber berita berbeza."
     : `TOPIK: ${(opts.topic ?? "").trim()}`;
 
   const lines = [
-    `Buat 1 skrip video infografik (${lengthS} saat, gaya ${opts.style ?? "2d"}, Bahasa Melayu santai).`,
+    isStory
+      ? `Buat 1 skrip video cerita infografik (format: "story", <= 190 saat, tema "${opts.theme ?? "glow"}", Bahasa Melayu santai).`
+      : `Buat 1 skrip video infografik (${lengthS} saat, gaya ${opts.style ?? "2d"}, tema "${opts.theme ?? "clean"}", Bahasa Melayu santai).`,
     topicLine,
+    ...(opts.format ? [`FORMAT: ${opts.format}`] : []),
+    ...(opts.theme ? [`TEMA VISUAL: ${opts.theme}`] : []),
     ...(opts.voice ? [`SUARA TTS: ${opts.voice}`] : []),
     ...(opts.notes ? [`NOTA TAMBAHAN: ${opts.notes.trim()}`] : []),
     "",
@@ -568,7 +754,9 @@ export function explainerBrief(opts: ExplainerBriefOptions): string {
     "STRUKTUR SKRIP & KAPSYEN:",
     "- Bahasa Melayu santai (senang faham untuk penonton Malaysia).",
     "- Hook kuat dalam 3 saat pertama.",
-    "- 4–5 babak (scenes) yang padat dengan fakta dan nombor yang disahkan.",
+    isStory
+      ? "- 8–14 babak (scenes) merentas 2–4 bahagian (`section`), gunakan `punch`, `stage`, `cards`, `beats`, dan `pill` sumber."
+      : "- 4–5 babak (scenes) yang padat dengan fakta dan nombor yang disahkan.",
     "- Tutup dengan ajakan follow dan akhiri kapsyen dengan 'Sumber:' diikuti senarai sumber.",
     "- Simpan skrip menggunakan save_script_draft. Jika semakan fakta menolak, baiki dan simpan semula sehingga lulus.",
     "- Senaraikan semua sumber yang digunakan di akhir jawapan.",

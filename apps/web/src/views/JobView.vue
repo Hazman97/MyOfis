@@ -31,7 +31,7 @@ const active = computed(() => job.value && ["queued", "running", "waiting_approv
           <p class="mt-0.5 text-sm text-muted">Created {{ fmtDateTime(job.created_at) }}</p>
         </div>
         <div class="flex items-center gap-2">
-          <StatusBadge :status="job.status" />
+          <StatusBadge :status="job.status" :outcome="runs[0]?.outcome ?? null" />
           <button v-if="active" class="btn btn-danger btn-sm" @click="api.cancelJob(job.id)">Cancel job</button>
         </div>
       </header>
@@ -47,14 +47,17 @@ const active = computed(() => job.value && ["queued", "running", "waiting_approv
           <span class="sign flex w-24 shrink-0 items-center gap-1"><CornerDownRight :size="12" />Handed to</span>
           <AgentAvatar :name="agent(c.agent_id)?.name ?? '?'" :slug="agent(c.agent_id)?.slug" :size="24" />
           <span class="min-w-0 flex-1 truncate text-sm"><span class="font-medium">{{ agent(c.agent_id)?.name }}</span> · {{ c.title }}</span>
-          <StatusBadge :status="c.status" />
+          <StatusBadge
+            :status="c.status"
+            :outcome="(c.run_ids.length ? office.state.runs[c.run_ids[c.run_ids.length - 1]!]?.outcome : null) ?? null"
+          />
         </RouterLink>
       </section>
 
       <section class="card overflow-hidden">
         <h2 class="border-b border-line px-4 py-2.5"><span class="sign">Runs</span></h2>
         <RouterLink v-for="r in runs" :key="r!.id" :to="{ name: 'run', params: { id: r!.id } }" class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-4 py-3 last:border-0 hover:bg-surface-2">
-          <StatusBadge :status="r!.status" />
+          <StatusBadge :status="r!.status" :outcome="r!.outcome ?? null" />
           <span class="text-sm">{{ fmtDateTime(r!.started_at) }}</span>
           <span class="font-mono text-xs text-muted tabular-nums">{{ fmtDuration(r!.started_at, r!.ended_at) }}</span>
           <span class="ml-auto font-mono text-xs text-muted tabular-nums">{{ fmtTokens(r!.tokens_in + r!.tokens_out) }} tok · {{ fmtUsd(r!.cost_usd) }}</span>

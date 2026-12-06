@@ -32,6 +32,19 @@ export { execArgv } from "./shell.ts";
 export { GiteaClient } from "./gitea.ts";
 export { checkUrl } from "./web.ts";
 export { htmlToText, isPrivateAddress } from "./research.ts";
+export {
+  buildExplainerAudioFilter,
+  buildXfadeTransitions,
+  defaultExplainerAudioDir,
+  discoverExplainerAudio,
+  groupKineticWords,
+  hexToAssColor,
+  kineticCaptionsAss,
+  revealCaptionsAss,
+  renderScenePreviewMp4,
+  renderSceneVisual,
+  type ExplainerRenderMode,
+} from "./explainer.ts";
 export { gitDefaultBranch, giteaRepoOf } from "./git.ts";
 export {
   HD_PRESET,
@@ -93,7 +106,16 @@ export {
   type WaMessageEvent,
   type WaWorker,
 } from "./whatsapp.ts";
-export { PHOTO_TOOLS, photoCaptionSaveTool, photoFfmpegStats, photoPickTool, resolvePhotoTarget } from "./photos.ts";
+export {
+  PHOTO_TOOLS,
+  listPhotoSubfolders,
+  openPhotoFolderOnHost,
+  photoCaptionSaveTool,
+  photoFfmpegStats,
+  photoPickTool,
+  resolvePhotoTarget,
+  type PhotoSubfolderItem,
+} from "./photos.ts";
 
 /** Every tool an agent can be granted, by name. Agents list the names they may use in `agents.tools`. */
 export const TOOL_REGISTRY: Record<string, ToolDef> = Object.fromEntries(

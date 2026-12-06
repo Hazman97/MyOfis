@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentConfig, PermissionLevel, ProviderRuntimeConfig, RiskLevel, RunnerCapabilities } from "./entities.ts";
+import { AgentConfig, PermissionLevel, ProviderRuntimeConfig, RiskLevel, RunOutcome, RunnerCapabilities } from "./entities.ts";
 import { AgentEvent, RunnerEventBody } from "./events.ts";
 import { DraftKind, DraftStatus, FeatureNoteInput, Platform, ProjectBrief, PublishInfo, SelfCheck, WebPost } from "./marketing.ts";
 import { MemoryOp } from "./memory.ts";
@@ -33,6 +33,7 @@ export const RunnerToHub = z.discriminatedUnion("type", [
     type: z.literal("run.done"),
     ...runMsg,
     status: z.enum(["done", "cancelled", "failed"]),
+    outcome: RunOutcome.optional(),
     error: z.string().optional(),
     tokens_in: z.number().int().nonnegative(),
     tokens_out: z.number().int().nonnegative(),
@@ -99,6 +100,15 @@ export const RunnerToHub = z.discriminatedUnion("type", [
     ok: z.boolean(),
     data: z.unknown().optional(),
     error: z.string().optional(),
+  }),
+  /** Task 082: Runner reply to a Hub `photo.cmd` request (list_folders / open_folder). */
+  z.object({
+    type: z.literal("photo.res"),
+    req_id: z.string(),
+    ok: z.boolean(),
+    data: z.unknown().optional(),
+    error: z.string().optional(),
+    status: z.number().int().optional(),
   }),
 ]);
 export type RunnerToHub = z.infer<typeof RunnerToHub>;
@@ -209,6 +219,13 @@ export const HubToRunner = z.discriminatedUnion("type", [
     type: z.literal("kutipan.cmd"),
     req_id: z.string(),
     cmd: z.enum(["set_allowlist", "groups", "send_text", "edit_text", "react", "pin", "keep_alive"]),
+    args: z.record(z.string(), z.unknown()).default({}),
+  }),
+  /** Task 082: Hub -> Runner Photo Picker folder listing & Explorer open command. */
+  z.object({
+    type: z.literal("photo.cmd"),
+    req_id: z.string(),
+    cmd: z.enum(["list_folders", "open_folder"]),
     args: z.record(z.string(), z.unknown()).default({}),
   }),
 ]);

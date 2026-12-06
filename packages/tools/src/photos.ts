@@ -610,6 +610,7 @@ export const photoPickTool = defineTool({
       moment: PhotoMoment;
       score: number;
       why: string;
+      thumbnail_upload_id?: string;
     }[] = [];
 
     for (let idx = 0; idx < picks.length; idx++) {
@@ -632,11 +633,14 @@ export const photoPickTool = defineTool({
       });
     }
 
-    // 7. Attach up to 4 small thumbnails so the owner sees them in Chat/Telegram
+    // 7. Attach thumbnails so the owner sees them in Chat/Telegram (4) or the Photos page (all picks <= 10)
+    const maxThumbs = ctx.jobType === "photo_pick" ? Math.min(10, picks.length) : Math.min(4, picks.length);
     let attachedThumbnails = 0;
-    for (const p of picks.slice(0, 4)) {
+    for (let idx = 0; idx < maxThumbs; idx++) {
+      const p = picks[idx]!;
       try {
-        await ctx.clipAttach(p.thumbPath, `pick-${outputName(attachedThumbnails + 1, p.moment, p.name)}.jpg`, "image/jpeg");
+        const att = await ctx.clipAttach(p.thumbPath, `pick-${outputName(idx + 1, p.moment, p.name)}.jpg`, "image/jpeg");
+        copiedPicks[idx]!.thumbnail_upload_id = att.id;
         attachedThumbnails++;
       } catch {
         /* non-fatal if hub attach unavailable */
@@ -652,25 +656,28 @@ export const photoPickTool = defineTool({
       `provider: ${provider}`,
     ];
 
+    const pickPayload = {
+      folder: outFolder,
+      picks: copiedPicks,
+      total_scanned: analyzed.length,
+      skipped: {
+        blurry: skippedBlurry,
+        dark_or_bright: skippedDarkOrBright,
+        duplicate: skippedDuplicate,
+        heic: heicSkipped,
+      },
+      ...(heicNote ? { heic_note: heicNote } : {}),
+      provider,
+      vision_used: visionUsed,
+      vision_fallback: visionFallback,
+      attached_thumbnails: attachedThumbnails,
+    };
+
     return {
       ok: true,
       summary: summaryParts.join(" · "),
-      output: {
-        folder: outFolder,
-        picks: copiedPicks,
-        total_scanned: analyzed.length,
-        skipped: {
-          blurry: skippedBlurry,
-          dark_or_bright: skippedDarkOrBright,
-          duplicate: skippedDuplicate,
-          heic: heicSkipped,
-        },
-        ...(heicNote ? { heic_note: heicNote } : {}),
-        provider,
-        vision_used: visionUsed,
-        vision_fallback: visionFallback,
-        attached_thumbnails: attachedThumbnails,
-      },
+      output: pickPayload,
+      eventData: pickPayload,
     };
   },
 });
@@ -748,15 +755,127 @@ export const photoCaptionSaveTool = defineTool({
     const captionPath = join(folderReal, "caption.txt");
     writeFileSync(captionPath, content, "utf8");
 
+    const captionPayload = {
+      path: captionPath,
+      folder: folderReal,
+      captions: [i.captions[0].trim(), i.captions[1].trim(), i.captions[2].trim()],
+    };
+
     return {
       ok: true,
       summary: `Saved 3 captions to ${captionPath}`,
-      output: {
-        path: captionPath,
-        folder: folderReal,
-      },
+      output: captionPayload,
+      eventData: captionPayload,
     };
   },
 });
+
+/** Count supported photo files directly inside `dirReal`, ignoring any symlink pointing outside `rootReal`. */
+function countDirectPhotos(rootReal: string, dirReal: string): number {
+  let count = 0;
+  for (const ent of readdirSync(dirReal, { withFileTypes: true })) {
+    if (!ent.isFile() && !ent.isSymbolicLink()) continue;
+    const ext = extname(ent.name).toLowerCase();
+    if (!SUPPORTED_EXTS.has(ext) && ext !== ".heic") continue;
+    try {
+      const realFile = realpathSync(join(dirReal, ent.name));
+      if (!isInsideRoot(rootReal, realFile)) continue;
+      if (statSync(realFile).isFile()) count++;
+    } catch {
+      /* broken symlink or unreadable */
+    }
+  }
+  return count;
+}
+
+export interface PhotoSubfolderItem {
+  name: string;
+  count: number;
+}
+
+/**
+ * Task 082: List direct subfolders of `photo_folder` (1 level deep) with photo counts.
+ * Reuses `resolvePhotoTarget` and refuses/excludes any symlink resolving outside `photo_folder`.
+ */
+export function listPhotoSubfolders(photoFolder: string | undefined): {
+  root_count: number;
+  folders: PhotoSubfolderItem[];
+  refused_symlinks: string[];
+} {
+  const { rootReal } = resolvePhotoTarget(photoFolder, "");
+  const rootCount = countDirectPhotos(rootReal, rootReal);
+  const folders: PhotoSubfolderItem[] = [];
+  const refusedSymlinks: string[] = [];
+
+  for (const ent of readdirSync(rootReal, { withFileTypes: true })) {
+    if (ent.name.startsWith(".")) continue;
+    if (ent.name.startsWith("Pilihan AI - ")) continue;
+    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+    try {
+      const sub = resolvePhotoTarget(rootReal, ent.name);
+      folders.push({
+        name: ent.name,
+        count: countDirectPhotos(rootReal, sub.targetReal),
+      });
+    } catch (err) {
+      if (err instanceof ToolDenied && /outside photo_folder/i.test(err.message)) {
+        refusedSymlinks.push(ent.name);
+      }
+    }
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name));
+  return { root_count: rootCount, folders, refused_symlinks: refusedSymlinks };
+}
+
+/**
+ * Task 082: Open an output folder in Windows Explorer without a shell, strictly after verifying
+ * `realpath(targetPath)` is inside `realpath(photoFolder)`.
+ */
+export function openPhotoFolderOnHost(
+  photoFolder: string | undefined,
+  targetPath: string,
+  opts: { platform?: string; spawnFn?: (argv: string[]) => void } = {},
+): { ok: true; opened: string } | { ok: false; status: number; error: string } {
+  const plat = opts.platform ?? process.platform;
+  if (plat !== "win32") {
+    return { ok: false, status: 400, error: "buka folder hanya untuk PC Windows" };
+  }
+
+  let rootReal: string;
+  try {
+    rootReal = resolvePhotoTarget(photoFolder, "").rootReal;
+  } catch (err) {
+    return { ok: false, status: 400, error: (err as Error).message };
+  }
+
+  const rawTarget = targetPath.trim();
+  if (!rawTarget || !existsSync(rawTarget)) {
+    return { ok: false, status: 404, error: "Folder output tidak ditemui pada PC runner." };
+  }
+
+  let targetReal: string;
+  try {
+    targetReal = realpathSync(rawTarget);
+  } catch {
+    return { ok: false, status: 404, error: "Folder output tidak dapat dibuka." };
+  }
+
+  if (!isInsideRoot(rootReal, targetReal)) {
+    return { ok: false, status: 403, error: "Folder berada di luar photo_folder yang dibenarkan." };
+  }
+  if (!statSync(targetReal).isDirectory()) {
+    return { ok: false, status: 400, error: "Laluan sasaran bukan folder." };
+  }
+
+  const argv = ["explorer.exe", targetReal];
+  if (opts.spawnFn) {
+    opts.spawnFn(argv);
+  } else {
+    const proc = Bun.spawn(argv, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: scrubbedFfmpegEnv() });
+    proc.unref?.();
+  }
+  return { ok: true, opened: targetReal };
+}
 
 export const PHOTO_TOOLS = [photoPickTool, photoCaptionSaveTool];

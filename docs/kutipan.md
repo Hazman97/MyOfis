@@ -69,3 +69,12 @@ Jika anda mengurus lebih daripada satu kutipan pada satu nombor bot (cth. Netfli
 
 ## Tetapan Bot (suis hidup/mati)
 Pada setiap kad kutipan di `/kutipan`, bahagian **Tetapan bot** membolehkan anda hidup/matikan setiap jenis mesej (peringatan DM, gabung peringatan pelbagai kutipan, DM "Terima kasih", DM semakan admin, salinan Telegram, ringkasan bulanan, reaksi group, senarai status, pin senarai, peringatan tarikh akhir group, dan mod Auto ✅ / manual). Perubahan berkuat kuasa serta-merta untuk penghantaran seterusnya.
+
+## Sebelum guna dengan ahli sebenar
+
+Setiap kutipan baharu bermula dalam **Mod ujian** (`test_mode: true`) supaya mesej peringatan DM tidak dihantar kepada ahli sebenar secara tidak sengaja. Sebelum membuka kutipan kepada ahli sebenar, pastikan keempat-empat perkara ini selesai:
+
+1. **Pengenalan bot dihantar** — tekan **Hantar pengenalan bot** pada kad kutipan supaya ahli dalam group tahu nombor bot ini milik admin, cara hantar resit, dan cara balas `STOP` secara DM jika tidak mahu peringatan DM.
+2. **Akaun bayaran ditetapkan** — masukkan sekurang-kurangnya satu akaun bayaran (atau baris bayaran) dalam bahagian **Akaun bayaran** (termasuk QR jika ada). Bot tidak membenarkan mod ujian dimatikan selagi akaun bayaran kosong.
+3. **Mod ujian dimatikan** — tekan **Buka untuk ahli sebenar**, semak senarai ahli aktif yang akan mula menerima DM, kemudian tekan **Sahkan & buka**. Sepanjang 7 hari pertama selepas pengenalan dihantar, DM ahli dihadkan kepada 20 DM/hari merentas semua kutipan.
+4. **Senarai "Perlu semak" kosong** — semak dan sahkan atau tolak semua resit yang masih berada dalam bahagian **Perlu semak** pada kad kutipan.

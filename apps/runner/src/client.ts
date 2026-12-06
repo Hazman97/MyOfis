@@ -23,7 +23,9 @@ import {
   comfyInstalled,
   currentWaWorker,
   ensureWaWorker,
+  listPhotoSubfolders,
   onWaWorkerStart,
+  openPhotoFolderOnHost,
   rememberWaAllowlist,
   hyperframesBinary,
   openchatcutToken,
@@ -224,6 +226,17 @@ export class RunnerClient {
         }
         // A decision may have been sent while we were offline.
         if (this.#approvals.size) this.#sendRaw({ type: "approval.poll", approval_ids: [...this.#approvals.keys()] });
+        // 057-review-4 H1: Hub restart clears in-memory #waRunnerStates while runner+worker stay alive.
+        // Report the live worker's current state on every reconnect so /incoming is accepted immediately.
+        const activeWa = this.#waWorkerRef ?? currentWaWorker();
+        if (activeWa) {
+          this.#attachWaBridge(activeWa);
+          if (activeWa.state === "open") {
+            void this.#postWaHub("/api/runner/kutipan/state", { state: "open" }, 15_000);
+          } else if (activeWa.state === "logged_out") {
+            void this.#postWaHub("/api/runner/kutipan/state", { state: "logged_out", deliberate: false }, 15_000);
+          }
+        }
         this.#onWelcome?.();
         this.#onWelcome = null;
         return;
@@ -271,9 +284,40 @@ export class RunnerClient {
       case "kutipan.cmd":
         void this.#handleKutipanCmd(msg.req_id, msg.cmd, msg.args);
         return;
+      case "photo.cmd":
+        void this.#handlePhotoCmd(msg.req_id, msg.cmd, msg.args);
+        return;
       case "error":
         this.#log(`hub error: ${msg.message}`);
         return;
+    }
+  }
+
+  async #postWaHub(path: string, payload: unknown, timeoutMs: number): Promise<void> {
+    const base = this.#opts.hubUrl.replace(/\/$/, "");
+    const headers = {
+      "content-type": "application/json",
+      authorization: `Bearer ${this.#opts.token}`,
+      ...this.#opts.extraHeaders,
+    };
+    const delays = [500, 1500, 3000];
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const res = await freshFetch(`${base}${path}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          timeoutMs,
+        });
+        if (res.ok) return;
+        this.#log(`kutipan forward ${path} returned HTTP ${res.status}`);
+        // Do not retry 4xx client errors
+        if (res.status >= 400 && res.status < 500) return;
+      } catch (e) {
+        this.#log(`kutipan forward ${path} failed (attempt ${attempt + 1}): ${(e as Error).message}`);
+      }
+      const wait = delays[attempt];
+      if (wait !== undefined && !this.#stopped) await Bun.sleep(wait);
     }
   }
 
@@ -282,20 +326,9 @@ export class RunnerClient {
     this.#waUnsubMsg?.();
     this.#waUnsubState?.();
     this.#waWorkerRef = w;
-    const base = this.#opts.hubUrl.replace(/\/$/, "");
-    const headers = {
-      "content-type": "application/json",
-      authorization: `Bearer ${this.#opts.token}`,
-      ...this.#opts.extraHeaders,
-    };
     this.#waUnsubMsg = w.onMessage
       ? w.onMessage((ev) => {
-          void freshFetch(`${base}/api/runner/kutipan/incoming`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(ev),
-            timeoutMs: 95_000,
-          }).catch((e) => this.#log(`kutipan incoming forward failed: ${(e as Error).message}`));
+          void this.#postWaHub("/api/runner/kutipan/incoming", ev, 95_000);
         })
       : null;
     let alertedLogout = false;
@@ -303,30 +336,19 @@ export class RunnerClient {
       if (ev.state === "logged_out") {
         if (!ev.deliberate && !alertedLogout) {
           alertedLogout = true;
-          void freshFetch(`${base}/api/runner/kutipan/state`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ state: "logged_out", deliberate: false }),
-            timeoutMs: 15_000,
-          }).catch(() => {});
+          void this.#postWaHub("/api/runner/kutipan/state", { state: "logged_out", deliberate: false }, 15_000);
         } else if (ev.deliberate) {
-          void freshFetch(`${base}/api/runner/kutipan/state`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ state: "logged_out", deliberate: true }),
-            timeoutMs: 15_000,
-          }).catch(() => {});
+          void this.#postWaHub("/api/runner/kutipan/state", { state: "logged_out", deliberate: true }, 15_000);
         }
       } else if (ev.state === "open") {
         alertedLogout = false;
-        void freshFetch(`${base}/api/runner/kutipan/state`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ state: "open" }),
-          timeoutMs: 15_000,
-        }).catch(() => {});
+        void this.#postWaHub("/api/runner/kutipan/state", { state: "open" }, 15_000);
       }
     });
+    // 057-review-3 #1: If worker is already open when attached (e.g. after reconnect), report open immediately
+    if (w.state === "open") {
+      void this.#postWaHub("/api/runner/kutipan/state", { state: "open" }, 15_000);
+    }
   }
 
   async #handleKutipanCmd(
@@ -369,6 +391,36 @@ export class RunnerClient {
         type: "kutipan.res",
         req_id: reqId,
         ok: false,
+        error: (e as Error).message,
+      });
+    }
+  }
+
+  async #handlePhotoCmd(
+    reqId: string,
+    cmd: "list_folders" | "open_folder",
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      const photoFolder = typeof args.photo_folder === "string" ? args.photo_folder : "";
+      if (cmd === "list_folders") {
+        const res = listPhotoSubfolders(photoFolder);
+        this.#sendRaw({ type: "photo.res", req_id: reqId, ok: true, data: res });
+        return;
+      }
+      const targetPath = typeof args.folder === "string" ? args.folder : "";
+      const res = openPhotoFolderOnHost(photoFolder, targetPath);
+      if (res.ok) {
+        this.#sendRaw({ type: "photo.res", req_id: reqId, ok: true, data: { opened: res.opened } });
+      } else {
+        this.#sendRaw({ type: "photo.res", req_id: reqId, ok: false, status: res.status, error: res.error });
+      }
+    } catch (e) {
+      this.#sendRaw({
+        type: "photo.res",
+        req_id: reqId,
+        ok: false,
+        status: 400,
         error: (e as Error).message,
       });
     }
@@ -673,7 +725,7 @@ export class RunnerClient {
     this.#sendRun(a.run_id, { type: "run.accepted" });
     this.#log(`run ${a.run_id} started (${a.agent.slug} / ${a.provider.slug}:${a.agent.model})`);
 
-    let tokens = { tokens_in: 0, tokens_out: 0 };
+    let tokens: import("./runtimes/types.ts").RunResult = { tokens_in: 0, tokens_out: 0 };
     try {
       const workspace = await createWorkspace(this.#opts.workspacesDir, a);
       const runtime = this.#opts.pickRuntime?.(a) ?? pickRuntime(a);
@@ -706,13 +758,27 @@ export class RunnerClient {
         baselineDir: this.#opts.dataDir ? join(this.#opts.dataDir, "baselines", a.agent.slug) : null,
       });
       if (run.abort.signal.aborted) throw run.abort.signal.reason;
-      this.#sendRun(a.run_id, { type: "run.done", status: "done", ...tokens });
-      this.#log(`run ${a.run_id} done`);
+      this.#sendRun(a.run_id, {
+        type: "run.done",
+        status: "done",
+        outcome: tokens.outcome ?? "completed",
+        tokens_in: tokens.tokens_in,
+        tokens_out: tokens.tokens_out,
+      });
+      this.#log(`run ${a.run_id} done (${tokens.outcome ?? "completed"})`);
     } catch (err) {
       const cancelled = run.abort.signal.aborted;
       if (err instanceof RunError) tokens = err.tokens;
       const error = cancelled ? (err instanceof Error ? err.message : String(err)) : describeError(err);
-      this.#sendRun(a.run_id, { type: "run.done", status: cancelled ? "cancelled" : "failed", error, ...tokens });
+      const outcome = cancelled ? "cancelled" : (err instanceof RunError && err.tokens.outcome ? err.tokens.outcome : "failed");
+      this.#sendRun(a.run_id, {
+        type: "run.done",
+        status: cancelled ? "cancelled" : "failed",
+        outcome,
+        error,
+        tokens_in: tokens.tokens_in,
+        tokens_out: tokens.tokens_out,
+      });
       this.#log(`run ${a.run_id} ${cancelled ? "cancelled" : `failed: ${error}`}`);
     } finally {
       run.done = true;

@@ -197,6 +197,8 @@ function normWs(s: string): string {
 /**
  * Check that a fetched page's plain text contains both the fact's `quote` (case/whitespace-insensitive)
  * AND every numeric digit sequence from `value`. Pure.
+ * If the quote contains an ellipsis (`...` or `…`), each segment of length >= 12 characters
+ * must appear in order in the same page text.
  */
 export function checkFactInPageText(
   pageText: string,
@@ -204,8 +206,22 @@ export function checkFactInPageText(
 ): { ok: true } | { ok: false; reason: "quote not found" | "number not found" } {
   const normPage = normWs(pageText);
   const normQuote = normWs(fact.quote);
-  if (!normQuote || !normPage.includes(normQuote)) {
+  if (!normQuote) {
     return { ok: false, reason: "quote not found" };
+  }
+  const rawParts = normQuote.split(/\s*(?:\.{3,}|…)\s*/).filter(Boolean);
+  if (!rawParts.length) {
+    return { ok: false, reason: "quote not found" };
+  }
+  const significantParts = rawParts.length > 1 ? rawParts.filter((p) => p.length >= 12) : rawParts;
+  const partsToMatch = significantParts.length > 0 ? significantParts : rawParts;
+  let searchFrom = 0;
+  for (const part of partsToMatch) {
+    const idx = normPage.indexOf(part, searchFrom);
+    if (idx === -1) {
+      return { ok: false, reason: "quote not found" };
+    }
+    searchFrom = idx + part.length;
   }
   const nums = fact.value.match(/\d[\d,.]*/g) ?? [];
   const compactPage = normPage.replace(/,/g, "");
@@ -219,19 +235,157 @@ export function checkFactInPageText(
   return { ok: true };
 }
 
+const MATCH_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  copy: "©",
+  mdash: "—",
+  ndash: "–",
+  rsquo: "'",
+  lsquo: "'",
+  rdquo: '"',
+  ldquo: '"',
+  "#39": "'",
+};
+
+function decodeHtmlEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+\d*);/gi, (m, e: string) => {
+    if (e[0] === "#") {
+      const n = e[1]?.toLowerCase() === "x" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : m;
+    }
+    return MATCH_ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+
+function decodeJsonEscapes(s: string): string {
+  return s
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\\//g, "/")
+    .replace(/\\"/g, '"')
+    .replace(/\\n/g, " ")
+    .replace(/\\r/g, " ")
+    .replace(/\\t/g, " ");
+}
+
+/**
+ * R2 (081-review): Extract candidate texts from an HTML page in order:
+ * (a) visible text (when provided, e.g. from `htmlToText`),
+ * (b) `<meta name="description" | property="og:description" | name="twitter:description">` contents,
+ * (c) raw HTML after decoding JSON string escapes (`\/`, `\"`, `\uXXXX`), decoding HTML entities, and stripping tags.
+ * Handles JS-hydrated Malaysian news sites (e.g. Berita Harian) where article body lives inside `<script>` JSON. Pure.
+ */
+export function pageTextsForMatching(html: string, visibleText?: string): string[] {
+  const out: string[] = [];
+  if (visibleText && visibleText.trim()) out.push(visibleText);
+
+  const metaDescs: string[] = [];
+  const metaTagRe = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = metaTagRe.exec(html)) !== null) {
+    const tag = m[0];
+    const nameMatch = tag.match(/\b(?:name|property)\s*=\s*["']([^"']+)["']/i);
+    if (!nameMatch) continue;
+    const key = nameMatch[1]!.toLowerCase();
+    if (key !== "description" && key !== "og:description" && key !== "twitter:description") continue;
+    const contentMatch = tag.match(/\bcontent\s*=\s*("([^"]*)"|'([^']*)')/i);
+    const val = contentMatch?.[2] ?? contentMatch?.[3] ?? "";
+    if (val.trim()) metaDescs.push(decodeHtmlEntities(val));
+  }
+  if (metaDescs.length) out.push(metaDescs.join("\n"));
+
+  // Decode JSON escapes first, then HTML entities (twice to handle double-escaped `&lt;p&gt;` in JSON), then strip tags.
+  const decodedRaw = decodeHtmlEntities(decodeHtmlEntities(decodeJsonEscapes(html)))
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (decodedRaw) out.push(decodedRaw);
+
+  return out;
+}
+
+/** Check a fact against multiple candidate texts; verified if ANY single text matches both quote AND digits of value. Pure. */
+export function checkFactInPageTexts(
+  texts: readonly string[],
+  fact: { quote: string; value: string },
+): { ok: true } | { ok: false; reason: "quote not found" | "number not found" } {
+  let sawQuoteMissingNum = false;
+  for (const t of texts) {
+    const res = checkFactInPageText(t, fact);
+    if (res.ok) return res;
+    if (res.reason === "number not found") sawQuoteMissingNum = true;
+  }
+  return { ok: false, reason: sawQuoteMissingNum ? "number not found" : "quote not found" };
+}
+
+/**
+ * R3 (081-review): Build the revision brief when the owner rejects a `video_script` draft from an imported research job.
+ * Preserves ONLY verified facts, includes the previous script + owner's comment, and forbids `web_search` / `web_fetch`. Pure.
+ */
+export function explainerRevisionFromResearch(
+  research: ResearchImport,
+  opts: {
+    previousScript: unknown;
+    feedback: string;
+    length_s?: number;
+    voice?: string;
+    format?: "short" | "story";
+    theme?: "glow" | "paper" | "clean";
+  },
+): string {
+  const verifiedFacts = research.fact_sheet.filter((f) => f.verified);
+  const lengthS = opts.length_s ?? 60;
+  const isStory = opts.format === "story";
+  const prevJson = opts.previousScript ? JSON.stringify(opts.previousScript, null, 2).slice(0, 6000) : "(tiada skrip terdahulu)";
+  return [
+    isStory
+      ? `Baiki skrip video cerita infografik (format: "story", <= 190 saat, tema "${opts.theme ?? "glow"}", Bahasa Melayu santai) untuk topik "${research.topic}" mengikut komen pemilik di bawah.`
+      : `Baiki skrip video infografik (${lengthS} saat, Bahasa Melayu santai) untuk topik "${research.topic}" mengikut komen pemilik di bawah.`,
+    ...(opts.format ? [`FORMAT: ${opts.format}`] : []),
+    ...(opts.theme ? [`TEMA VISUAL: ${opts.theme}`] : []),
+    ...(opts.voice ? [`SUARA TTS: ${opts.voice}`] : []),
+    "",
+    `KOMEN PEMILIK: ${opts.feedback}`,
+    "",
+    "ARAHAN WAJIB:",
+    "- Tulis semula skrip HANYA daripada senarai FAKTA DISAHKAN di bawah. JANGAN reka angka atau fakta baharu.",
+    "- JANGAN panggil web_search atau web_fetch — semua penyelidikan sudah disahkan.",
+    "- Masukkan setiap fakta yang digunakan ke dalam fact_sheet dengan verified: true dan source_url tepat.",
+    "- Simpan semula dengan save_script_draft.",
+    "",
+    "FAKTA DISAHKAN:",
+    ...verifiedFacts.map(
+      (f, idx) =>
+        `${idx + 1}. ${f.claim} — ${f.value} (sumber: ${f.source_url}${f.title ? ` · ${f.title}` : ""}${f.published_at ? ` · ${f.published_at}` : ""})`,
+    ),
+    "",
+    "SKRIP TERDAHULU:",
+    prevJson,
+  ].join("\n");
+}
+
 /**
  * Build the `explainer_daily` job brief from a verified `ResearchImport` (Task 081 Part A0).
  * Includes ONLY facts with `verified: true` and forbids `web_search` / `web_fetch`. Pure.
  */
 export function explainerFromResearch(
   research: ResearchImport,
-  opts: { length_s?: number; voice?: string; notes?: string } = {},
+  opts: { length_s?: number; voice?: string; notes?: string; format?: "short" | "story"; theme?: "glow" | "paper" | "clean" } = {},
 ): string {
   const verifiedFacts = research.fact_sheet.filter((f) => f.verified);
   const lengthS = opts.length_s ?? 60;
+  const isStory = opts.format === "story";
   const lines: string[] = [
-    `Buat 1 skrip video infografik (${lengthS} saat, Bahasa Melayu santai) berdasarkan fakta yang SUDAH DISEMAK di bawah.`,
+    isStory
+      ? `Buat 1 skrip video cerita infografik (format: "story", <= 190 saat, tema "${opts.theme ?? "glow"}", Bahasa Melayu santai) berdasarkan fakta yang SUDAH DISEMAK di bawah.`
+      : `Buat 1 skrip video infografik (${lengthS} saat, Bahasa Melayu santai) berdasarkan fakta yang SUDAH DISEMAK di bawah.`,
     `TOPIK: ${research.topic}`,
+    ...(opts.format ? [`FORMAT: ${opts.format}`] : []),
+    ...(opts.theme ? [`TEMA VISUAL: ${opts.theme}`] : []),
     ...(opts.voice ? [`SUARA TTS: ${opts.voice}`] : []),
     ...(opts.notes ? [`NOTA PEMILIK: ${opts.notes}`] : []),
     "",
@@ -239,7 +393,9 @@ export function explainerFromResearch(
     "- Tulis skrip HANYA daripada senarai FAKTA DISAHKAN di bawah. JANGAN reka angka atau fakta baharu.",
     "- JANGAN panggil web_search atau web_fetch — semua penyelidikan sudah selesai.",
     "- Masukkan setiap fakta yang digunakan ke dalam fact_sheet dengan verified: true dan source_url tepat.",
-    "- Hook kuat dalam 3 saat pertama, 4–5 babak (scenes) yang padat, tutup dengan ajakan follow, dan akhiri kapsyen dengan 'Sumber: <sumber>'.",
+    isStory
+      ? "- Hook kuat dalam 3 saat pertama, 8–14 babak merentas 2–4 bahagian (`section`), gunakan `punch`, `stage`, `cards`, `beats`, dan `pill` sumber, tutup dengan ajakan follow, dan akhiri kapsyen dengan 'Sumber: <sumber>'."
+      : "- Hook kuat dalam 3 saat pertama, 4–5 babak (scenes) yang padat, tutup dengan ajakan follow, dan akhiri kapsyen dengan 'Sumber: <sumber>'.",
     "- Simpan skrip dengan save_script_draft. Jika semakan fakta menolak, baiki dan simpan semula.",
     "",
     "FAKTA DISAHKAN:",

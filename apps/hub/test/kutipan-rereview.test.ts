@@ -254,7 +254,13 @@ describe("057 Re-review Fixes (N1, N2, Forged Runner, N5–N12, M9)", () => {
         });
         expect(forgedState.status).toBe(403);
 
-        // Legit incoming from WA runner -> 202 (N11)
+        // WA runner reports open, then legit incoming -> 202 (N11 + 057-review-3 #1)
+        const openState = await freshFetch(`${env.hub.url}/api/runner/kutipan/state`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${pair2.token}` },
+          body: JSON.stringify({ state: "open" }),
+        });
+        expect(openState.status).toBe(200);
         const legitIn = await freshFetch(`${env.hub.url}/api/runner/kutipan/incoming`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${pair2.token}` },

@@ -88,6 +88,9 @@ export const BrandVideo = z.object({
   watermark: BrandVideoWatermark.prefault({}),
   intro: BrandVideoIntro.prefault({}),
   outro: BrandVideoOutro.prefault({}),
+  /** Task 086/087: Default explainer video look & music volume. */
+  explainer_theme: z.enum(["glow", "paper", "clean"]).optional(),
+  music_volume: z.number().min(-40).max(-6).optional(),
 });
 export type BrandVideo = z.infer<typeof BrandVideo>;
 
@@ -314,6 +317,8 @@ export const WebPost = z.object({
   render_job_id: z.string().max(64).nullable().optional(),
   /** Source `explainer_daily` job id that produced this `video_script` draft (Task 081). */
   explainer_job_id: z.string().max(64).nullable().optional(),
+  /** Task 086: How the explainer video was rendered ("hyperframes" | "frames" | "static"). */
+  render_mode: z.enum(["hyperframes", "frames", "static"]).optional(),
   /** Approve-time posting intent: "queue" puts the draft in the account's next queue slot instead of posting now (Task 073/074). */
   bulk_when: z.enum(["queue", "daily", "draft"]).optional(),
   /** True when the video script was pasted without fact-sheet verification. */

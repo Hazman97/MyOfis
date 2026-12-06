@@ -21,6 +21,7 @@ import {
   type Agent,
   type Job,
   type RunAssignment,
+  type RunOutcome,
   type RunnerCapabilities,
   type RunnerToHub,
 } from "@agent-office/shared";
@@ -49,6 +50,7 @@ import type { ServicesManager } from "./services.ts";
 import type { OffsiteBackup } from "./offsiteBackup.ts";
 import type { WhatsAppService } from "./whatsapp.ts";
 import type { KutipanService } from "./kutipan.ts";
+import { CANARY_WORKSPACE, type CanaryService } from "./canary.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
 import type { Integrations } from "./integrations.ts";
@@ -67,8 +69,9 @@ export interface RunnerConn {
   close(code: number, reason: string): void;
 }
 
-type RunOutcome = {
+type FinishRunInput = {
   status: "done" | "cancelled" | "failed";
+  outcome?: RunOutcome;
   error?: string;
   tokens_in: number;
   tokens_out: number;
@@ -119,6 +122,7 @@ export class Hub {
   readonly #offlineSince = new Map<string, number>();
   readonly #lastExternalCall = new Map<string, { callId: string; tool: string }>();
   readonly #kutipanWaiters = new Map<string, (res: { ok: boolean; data?: unknown; error?: string }) => void>();
+  readonly #photoWaiters = new Map<string, (res: { ok: boolean; data?: unknown; error?: string; status?: number }) => void>();
   readonly #waRunnerStates = new Map<string, string>();
   #dispatching = false;
   /** Set by the server after construction. */
@@ -150,6 +154,7 @@ export class Hub {
   offsiteBackup!: OffsiteBackup;
   whatsapp!: WhatsAppService;
   kutipan!: KutipanService;
+  canary!: CanaryService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
 
@@ -204,8 +209,13 @@ export class Hub {
 
   #assertJobRefs(data: z.infer<typeof JobInput>, workspaceId: string): void {
     const agent = getAgent(this.db, data.agent_id);
-    // a workspace gives work to its own agents, or to agents the owner shared with it
-    if (!agent || (agent.workspace_id !== workspaceId && !shareOf(this.db, agent.id, workspaceId))) throw new HttpError(404, "agent not found");
+    // a workspace gives work to its own agents, or to agents the owner shared with it (internal canary room runs owner agents)
+    const canUse =
+      agent &&
+      (agent.workspace_id === workspaceId ||
+        (workspaceId === CANARY_WORKSPACE && agent.workspace_id === OWNER_WORKSPACE) ||
+        Boolean(shareOf(this.db, agent.id, workspaceId)));
+    if (!canUse) throw new HttpError(404, "agent not found");
     if (!agent.enabled) throw new HttpError(409, "agent is disabled");
     if (toAgent(agent).config.external) throw new HttpError(400, "external agents report their own work and cannot be given jobs here");
     if (!getProviderBySlug(this.db, agent.provider, aiWorkspace(this.db, agent.workspace_id))) {
@@ -729,7 +739,7 @@ Error: ${r.error}` : ""}` });
 
   // ---------------------------------------------------------------- runs
 
-  finishRun(runId: string, outcome: RunOutcome): void {
+  finishRun(runId: string, result: FinishRunInput): void {
     const run = getRun(this.db, runId);
     if (!run || run.status !== "running") return;
     const timer = this.#cancelTimers.get(runId);
@@ -739,7 +749,7 @@ Error: ${r.error}` : ""}` });
     // the runner only knows "cancelled by hub": keep the hub's own reason (e.g. the time limit)
     const why = this.#cancelReasons.get(runId);
     this.#cancelReasons.delete(runId);
-    if (why && outcome.status === "cancelled" && !outcome.error?.startsWith(why)) outcome = { ...outcome, error: why };
+    if (why && result.status === "cancelled" && !result.error?.startsWith(why)) result = { ...result, error: why };
 
     const agent = getAgent(this.db, run.agent_id);
     const provider = agent ? getProviderBySlug(this.db, agent.provider, aiWorkspace(this.db, agent.workspace_id)) : undefined;
@@ -747,17 +757,27 @@ Error: ${r.error}` : ""}` });
       kind: provider?.kind ?? "mock",
       base_url: provider?.base_url ?? null,
       model: agent?.model ?? "",
-      tokens_in: outcome.tokens_in,
-      tokens_out: outcome.tokens_out,
+      tokens_in: result.tokens_in,
+      tokens_out: result.tokens_out,
       overrides: provider?.pricing,
     });
-    const status = outcome.status;
+    const status = result.status;
+    const finalOutcome: RunOutcome =
+      result.outcome && !(status === "cancelled" && result.error?.toLowerCase().includes("time limit"))
+        ? result.outcome
+        : status === "cancelled"
+          ? result.error?.toLowerCase().includes("time limit")
+            ? "time_limit"
+            : "cancelled"
+          : status === "failed"
+            ? "failed"
+            : "completed";
     const meta = { run_id: runId, agent_id: run.agent_id };
-    const tokens = { tokens_in: outcome.tokens_in, tokens_out: outcome.tokens_out, cost_usd, cost_unknown };
+    const tokens = { tokens_in: result.tokens_in, tokens_out: result.tokens_out, cost_usd, cost_unknown };
 
     this.store.transact((tx, emit) => {
       tx.update(runs)
-        .set({ status, ended_at: new Date().toISOString(), tokens_in: outcome.tokens_in, tokens_out: outcome.tokens_out, cost_usd })
+        .set({ status, outcome: finalOutcome, ended_at: new Date().toISOString(), tokens_in: result.tokens_in, tokens_out: result.tokens_out, cost_usd })
         .where(eq(runs.id, runId))
         .run();
       tx.update(jobs).set({ status }).where(eq(jobs.id, run.job_id)).run();
@@ -766,12 +786,12 @@ Error: ${r.error}` : ""}` });
         .where(and(eq(approvals.run_id, runId), eq(approvals.status, "pending")))
         .run();
       if (status === "failed") {
-        emit({ type: "run.failed", payload: { run_id: runId, job_id: run.job_id, error: outcome.error ?? "unknown error", ...tokens } }, meta);
+        emit({ type: "run.failed", payload: { run_id: runId, job_id: run.job_id, error: result.error ?? "unknown error", outcome: finalOutcome, ...tokens } }, meta);
       } else {
-        emit({ type: "run.finished", payload: { run_id: runId, job_id: run.job_id, status, ...tokens } }, meta);
+        emit({ type: "run.finished", payload: { run_id: runId, job_id: run.job_id, status, outcome: finalOutcome, ...tokens } }, meta);
       }
       if (status === "cancelled") {
-        emit({ type: "job.cancelled", payload: { job_id: run.job_id, reason: outcome.error } }, { agent_id: run.agent_id });
+        emit({ type: "job.cancelled", payload: { job_id: run.job_id, reason: result.error } }, { agent_id: run.agent_id });
       }
       const stillBusy = tx
         .select({ id: runs.id })
@@ -780,7 +800,7 @@ Error: ${r.error}` : ""}` });
         .get();
       if (!stillBusy) emit({ type: "agent.idle", payload: { agent_id: run.agent_id } }, { agent_id: run.agent_id });
     });
-    this.#afterRun(run, status, outcome.error);
+    this.#afterRun(run, status, result.error);
     if (agent) this.#checkBudget(agent);
     this.indexRun(runId);
     this.dispatch();
@@ -855,6 +875,14 @@ Error: ${r.error}` : ""}` });
         }
         return;
       }
+      case "photo.res": {
+        const resolve = this.#photoWaiters.get(msg.req_id);
+        if (resolve) {
+          this.#photoWaiters.delete(msg.req_id);
+          resolve({ ok: msg.ok, data: msg.data, error: msg.error, status: msg.status });
+        }
+        return;
+      }
       case "run.accepted":
       case "run.event":
       case "run.done":
@@ -896,6 +924,18 @@ Error: ${r.error}` : ""}` });
     return linkedRunner ?? waRunners[0]!;
   }
 
+  /** True for any authenticated runner whose stored capabilities include `"whatsapp"` (057-review-3 #1). */
+  isWaCapableRunner(runnerId: string): boolean {
+    const row = this.db.select({ capabilities: runners.capabilities }).from(runners).where(eq(runners.id, runnerId)).get();
+    const caps = row?.capabilities as RunnerCapabilities | null | undefined;
+    return Boolean(caps?.programs?.includes("whatsapp"));
+  }
+
+  /** True only for a runner whose last reported WhatsApp worker state is `"open"` (057-review-3 #1). */
+  isOpenWaRunner(runnerId: string): boolean {
+    return this.#waRunnerStates.get(runnerId) === "open";
+  }
+
   /** True only for the runner that holds the WhatsApp session (`pickKutipanRunner`). */
   isKutipanRunner(runnerId: string): boolean {
     const chosen = this.pickKutipanRunner();
@@ -923,6 +963,44 @@ Error: ${r.error}` : ""}` });
         resolve(res);
       });
       conn.send({ type: "kutipan.cmd", req_id: reqId, cmd, args });
+    });
+  }
+
+  /** Task 082: Send a Photo Picker command (`list_folders` / `open_folder`) to the agent's pinned runner. */
+  async sendPhotoCmd(
+    runnerId: string | null,
+    cmd: "list_folders" | "open_folder",
+    args: Record<string, unknown> = {},
+    timeoutMs = 15_000,
+  ): Promise<{ ok: boolean; data?: unknown; error?: string; status?: number }> {
+    if (!runnerId) {
+      return {
+        ok: false,
+        status: 409,
+        error: "Pin runner dulu untuk Pemilih Gambar dalam Agents.",
+      };
+    }
+    const conn = this.conns.get(runnerId) ?? null;
+    if (!conn) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Runner yang dipin untuk Pemilih Gambar sedang offline.",
+      };
+    }
+
+    const reqId = newId("pcmd");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.#photoWaiters.delete(reqId);
+        resolve({ ok: false, status: 504, error: `photo command "${cmd}" timed out` });
+      }, timeoutMs);
+      timer.unref?.();
+      this.#photoWaiters.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      conn.send({ type: "photo.cmd", req_id: reqId, cmd, args });
     });
   }
 
@@ -1048,7 +1126,7 @@ Error: ${r.error}` : ""}` });
       });
     } else {
       this.db.update(runs).set({ last_seq: msg.seq }).where(eq(runs.id, run.id)).run();
-      this.finishRun(run.id, { status: msg.status, error: msg.error, tokens_in: msg.tokens_in, tokens_out: msg.tokens_out });
+      this.finishRun(run.id, { status: msg.status, outcome: msg.outcome, error: msg.error, tokens_in: msg.tokens_in, tokens_out: msg.tokens_out });
     }
     ack(ackError ? { error: ackError } : undefined);
   }
@@ -1157,11 +1235,20 @@ Error: ${r.error}` : ""}` });
         this.db.update(contentDrafts).set({ body: shortened, original_body: shortened }).where(eq(contentDrafts.id, saved.id)).run();
       }
     }
+    // Task 085: Canary drafts are auto-archived as rejected ("canary") and NEVER auto-published.
+    const isCanary = job?.workspace_id === CANARY_WORKSPACE;
+    if (saved && isCanary) {
+      this.db
+        .update(contentDrafts)
+        .set({ status: "rejected", owner_feedback: "canary", decided_at: new Date().toISOString() })
+        .where(eq(contentDrafts.id, saved.id))
+        .run();
+    }
     // "Post without approval" (owner's switch per agent): approve and post it now.
-    // Never for jobs the assistant started (task 027): those drafts wait for the owner.
+    // Never for jobs the assistant started (task 027) or canary jobs (task 085): those drafts never auto-publish.
     const agent = getAgent(this.db, run.agent_id);
     const byAssistant = job?.input?.created_by === "assistant";
-    if (saved && agent && !byAssistant && toAgent(agent).config.auto_publish && job?.workspace_id === agent.workspace_id) void this.#autoPublish(saved.id, toAgent(agent), meta);
+    if (saved && !isCanary && agent && !byAssistant && toAgent(agent).config.auto_publish && job?.workspace_id === agent.workspace_id) void this.#autoPublish(saved.id, toAgent(agent), meta);
     return finalRefusal ?? (saved ? null : "draft not saved");
   }
 
@@ -1486,8 +1573,15 @@ Error: ${r.error}` : ""}` });
       // members' own agents run on the owner's PC: only the safe tool set (checked on save too)
       .filter((t) => !memberAgent || MEMBER_TOOLS.has(t))
       // the skills library is the owner's: members' work reads skills but never proposes changes
-      .filter((t) => !forMember || t !== "skill_manage");
-    const config = toAgent(agent).config;
+      .filter((t) => !forMember || t !== "skill_manage")
+      // 085-review L1: Canary jobs get ONLY the narrow read/draft tool set (no memory, skill_manage, consult_agent)
+      .filter((t) => job.workspace_id !== CANARY_WORKSPACE || ["save_draft", "save_script_draft", "read_brief", "skills_list", "skill_view"].includes(t));
+    const rawConfig = toAgent(agent).config;
+    const canaryCap =
+      job.workspace_id === CANARY_WORKSPACE && typeof job.input.canary_token_cap === "number" && job.input.canary_token_cap > 0
+        ? job.input.canary_token_cap
+        : null;
+    const config = canaryCap ? { ...rawConfig, max_run_tokens: Math.min(rawConfig.max_run_tokens, canaryCap) } : rawConfig;
     let projectContext: RunAssignment["project_context"] = null;
     try {
       projectContext = !render && tools.some((t) => NEEDS_PROJECT_CONTEXT.has(t)) ? this.content.context(job.project_id ? [job.project_id] : "all", ws) : null;

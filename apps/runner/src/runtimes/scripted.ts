@@ -8,8 +8,8 @@ import { z } from "zod";
  *   { "script": [ { "tool": "run_command", "input": { "command": "git status" } }, { "text": "All clean." } ] }
  */
 const ScriptStep = z.union([
+  z.object({ tool: z.string(), input: z.record(z.string(), z.unknown()).default({}), text: z.string().optional() }),
   z.object({ text: z.string() }),
-  z.object({ tool: z.string(), input: z.record(z.string(), z.unknown()).default({}) }),
 ]);
 export const Script = z.array(ScriptStep).min(1);
 export type Script = z.infer<typeof Script>;
@@ -28,7 +28,7 @@ export function scriptedModel(script: Script): MockLanguageModelV4 {
   return new MockLanguageModelV4({
     doStream: async () => {
       const s = script[step++] ?? { text: "(script finished)" };
-      if ("text" in s) {
+      if (!("tool" in s)) {
         const id = `t${step}`;
         return {
           stream: simulateReadableStream({
@@ -42,10 +42,19 @@ export function scriptedModel(script: Script): MockLanguageModelV4 {
           }),
         };
       }
+      const id = `t${step}`;
+      const textChunks = s.text
+        ? [
+            { type: "text-start" as const, id },
+            { type: "text-delta" as const, id, delta: s.text },
+            { type: "text-end" as const, id },
+          ]
+        : [];
       return {
         stream: simulateReadableStream({
           chunkDelayInMs: 5,
           chunks: [
+            ...textChunks,
             { type: "tool-call" as const, toolCallId: `call_${step}`, toolName: s.tool, input: JSON.stringify(s.input) },
             { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: usage(20, 10) },
           ],

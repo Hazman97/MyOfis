@@ -70,9 +70,28 @@ export async function runTool(def: ToolDef, rawInput: unknown, ctx: ToolContext)
         r.set(sig, { count: 0, text: outputText(out.output) });
       }
     }
+    let safeData: Record<string, unknown> | undefined;
+    if (out.eventData && typeof out.eventData === "object" && !Array.isArray(out.eventData)) {
+      const redacted = redact(out.eventData);
+      if (redacted && typeof redacted === "object" && !Array.isArray(redacted)) {
+        try {
+          if (JSON.stringify(redacted).length <= 16_384) {
+            safeData = redacted as Record<string, unknown>;
+          }
+        } catch {
+          /* skip unserializable eventData */
+        }
+      }
+    }
     ctx.emit({
       type: "agent.tool_result",
-      payload: { call_id: callId, tool: def.name, ok: out.ok, summary: String(redact(out.summary)).slice(0, 500) },
+      payload: {
+        call_id: callId,
+        tool: def.name,
+        ok: out.ok,
+        summary: String(redact(out.summary)).slice(0, 500),
+        ...(safeData ? { data: safeData } : {}),
+      },
     });
     return out;
   };

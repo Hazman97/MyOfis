@@ -500,7 +500,7 @@ describe("057 Review Fixes (H1–H2, M3–M9, L10–L15)", () => {
           payee_names: ["Hazman"],
           admins: ["0123456789"],
           batch_minutes: 0,
-          options: { group_react: false, group_status_list: false, merge_reminders: false }, // L10, L11, L13
+          options: { group_react: false, group_status_list: false, merge_reminders: false, test_mode: false, intro_sent_at: "2026-11-01T00:00:00Z" }, // L10, L11, L13
         },
       })
     ).body.collection;
@@ -514,7 +514,7 @@ describe("057 Review Fixes (H1–H2, M3–M9, L10–L15)", () => {
           payee_names: ["Hazman"],
           admins: ["0123456789"],
           batch_minutes: 0,
-          options: { group_react: true, merge_reminders: false },
+          options: { group_react: true, merge_reminders: false, test_mode: false, intro_sent_at: "2026-11-01T00:00:00Z" },
         },
       })
     ).body.collection;

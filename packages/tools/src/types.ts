@@ -100,6 +100,7 @@ export interface ToolContext {
     fact_sheet?: { claim: string; value: string; source_url?: string; title?: string; published_at?: string; verified: boolean }[];
     pillar?: "tech" | "general" | "money" | "trend";
     unverified?: boolean;
+    render_mode?: "hyperframes" | "frames" | "static";
   }[];
   /** Project documents and log, through the hub (scoped to this job's room). */
   projectData(action: "search" | "read" | "summary" | "log_add" | "log_list" | "log_update" | "save_text" | "find_doc", params: Record<string, unknown>): Promise<unknown>;
@@ -124,6 +125,10 @@ export interface ToolContext {
   gmail?(action: "read" | "search" | "label" | "draft_reply", params: Record<string, unknown>): Promise<unknown>;
   /** Task 071: tell the hub how the WhatsApp link is doing (pairing code, linked, logged out). */
   whatsappReport?(update: { state: string; me?: string | null; code?: string | null; qr?: string | null; error?: string | null }): Promise<void>;
+  /** Type of the job being executed (e.g. "photo_pick", "chat"). */
+  jobType?: string;
+  /** Raw input object of the job being executed (used to inherit defaults like format/theme). */
+  jobInput?: Record<string, unknown>;
 }
 
 export interface DraftRequest {
@@ -142,6 +147,8 @@ export interface ToolOutput {
   summary: string;
   /** What the model gets back. */
   output: unknown;
+  /** Optional non-secret structured payload to persist on `agent.tool_result` (only set by tools whose UI needs it). */
+  eventData?: Record<string, unknown>;
 }
 
 export interface ToolDef<S extends z.ZodType = z.ZodType> {

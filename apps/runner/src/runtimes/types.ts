@@ -1,4 +1,4 @@
-import type { RunAssignment, RunnerEventBody } from "@agent-office/shared";
+import type { RunAssignment, RunOutcome, RunnerEventBody } from "@agent-office/shared";
 import type { FeatureNoteData, MemoryOp, RenderInfo } from "@agent-office/shared";
 import type { ApprovalRequest, ConsultAnswer, DraftRequest, HandoffRequest, WebSearchResult } from "@agent-office/tools";
 
@@ -49,6 +49,8 @@ export interface RunContext {
 export interface RunResult {
   tokens_in: number;
   tokens_out: number;
+  /** Task 085: Honest reason the run ended (defaults to "completed" if omitted). */
+  outcome?: RunOutcome;
 }
 
 /** Throw this to fail a run while still reporting the tokens it already used. */

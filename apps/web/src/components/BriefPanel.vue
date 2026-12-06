@@ -85,6 +85,7 @@ const form = reactive({
       watermark: { ...DEFAULT_BRAND_KIT.video.watermark },
       intro: { ...DEFAULT_BRAND_KIT.video.intro },
       outro: { ...DEFAULT_BRAND_KIT.video.outro, text: DEFAULT_BRAND_KIT.video.outro.text ?? "" },
+      explainer_theme: (DEFAULT_BRAND_KIT.video.explainer_theme ?? "clean") as "clean" | "glow" | "paper",
     },
   } as BrandKit,
   hashtag_sets: [] as { name: string; tagsText: string; platforms: ("facebook" | "instagram" | "threads" | "tiktok" | "youtube")[] }[],
@@ -153,6 +154,7 @@ function fill(b: ProjectBriefInput) {
         watermark: { ...DEFAULT_BRAND_KIT.video.watermark, ...(b.brand?.video?.watermark ?? {}) },
         intro: { ...DEFAULT_BRAND_KIT.video.intro, ...(b.brand?.video?.intro ?? {}) },
         outro: { ...DEFAULT_BRAND_KIT.video.outro, ...(b.brand?.video?.outro ?? {}), text: b.brand?.video?.outro?.text ?? "" },
+        explainer_theme: (b.brand?.video?.explainer_theme ?? "clean") as "clean" | "glow" | "paper",
       },
     },
     hashtag_sets: (b.hashtag_sets ?? []).map((s) => ({
@@ -233,6 +235,7 @@ async function save() {
             seconds: Number(form.brand.video.outro.seconds) || 2.5,
             ...(form.brand.video.outro.text?.trim() ? { text: form.brand.video.outro.text.trim() } : {}),
           },
+          explainer_theme: form.brand.video.explainer_theme,
         },
       },
       hashtag_sets: form.hashtag_sets
@@ -781,6 +784,16 @@ const briefIsEmpty = computed(() => !form.one_liner && !form.target && !form.pri
                 class="input h-8 text-xs"
                 placeholder="Teks outro (pilihan, ≤ 60 aksara, cth. Tempah di link bio)"
               />
+            </div>
+
+            <!-- Explainer default theme (Task 087 M1) -->
+            <div class="space-y-1.5 rounded-lg border border-line bg-surface p-3">
+              <label for="bk-explainer-theme" class="block text-xs font-semibold text-fg">Tema Video Infografik lalai</label>
+              <select id="bk-explainer-theme" v-model="form.brand.video.explainer_theme" class="input h-8 text-xs">
+                <option value="clean">Clean (gelap standard)</option>
+                <option value="glow">Glow (gelap berzarah)</option>
+                <option value="paper">Paper (kertas hangat &amp; serif)</option>
+              </select>
             </div>
           </div>
 

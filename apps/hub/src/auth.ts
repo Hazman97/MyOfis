@@ -171,6 +171,7 @@ export const ASSISTANT_DENY_RULES: readonly { label: string; methods?: readonly 
   { label: "social account connections (Zernio/TikTok)", pattern: /^\/social-accounts(\/|$)/ },
   { label: "project publish & social secrets", pattern: /^\/projects\/[^/]+\/(publish|facebook|tiktok|instagram|threads)(\/|$)/ },
   { label: "memory write-approval settings", methods: ["PUT"], pattern: /^\/memory\/settings$/ },
+  { label: "canary run & settings", methods: ["POST", "PUT"], pattern: /^\/health\/flows\/canary(\/|$)/ },
   { label: "providers create/update/delete/scan/models/test/check", methods: ["POST", "PATCH", "PUT", "DELETE"], pattern: /^\/providers(\/|$)/ },
   { label: "runners pairing-code and revoke", methods: ["POST", "PATCH", "PUT", "DELETE"], pattern: /^\/runners(\/|$)/ },
   { label: "backups list and trigger", pattern: /^\/backups(\/|$)/ },

@@ -323,8 +323,8 @@ const threadTitle = (t: ChatThread) => t.title.slice(0, 48);
 
     <div class="grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
       <!-- who + which conversation -->
-      <aside class="space-y-4 max-lg:hidden">
-        <div class="card overflow-y-auto max-h-56 divide-y divide-line">
+      <aside class="flex h-[calc(100dvh-15rem)] min-h-112 flex-col gap-4 max-lg:hidden">
+        <div class="card min-h-0 flex-1 overflow-y-auto divide-y divide-line">
           <button
             v-for="a in agents"
             :key="a.id"
@@ -340,14 +340,14 @@ const threadTitle = (t: ChatThread) => t.title.slice(0, 48);
           </button>
         </div>
 
-        <div v-if="agent" class="space-y-2">
-          <div class="flex items-center justify-between px-1">
+        <div v-if="agent" class="flex min-h-0 max-h-[38%] shrink-0 flex-col gap-2">
+          <div class="flex shrink-0 items-center justify-between px-1">
             <span class="sign text-[10px] tracking-wider">Conversations</span>
             <button class="btn btn-ghost btn-sm h-6 px-2 text-[11px] gap-1 hover:bg-surface-2" title="New conversation" @click="openThread(null)">
               <Plus :size="12" /> New
             </button>
           </div>
-          <div class="space-y-1 max-h-64 overflow-y-auto">
+          <div class="min-h-0 flex-1 space-y-1 overflow-y-auto">
             <button
               v-for="t in threads"
               :key="t.thread_id"

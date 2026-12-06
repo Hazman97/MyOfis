@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-const props = defineProps<{ status: string }>();
+const props = defineProps<{ status: string; outcome?: string | null }>();
 
 const tone: Record<string, string> = {
   queued: "bg-surface-2 text-muted",
@@ -23,13 +23,35 @@ const tone: Record<string, string> = {
   edited: "bg-review-soft text-review",
   published: "bg-accent-soft text-accent",
 };
-const label = computed(() => (props.status === "waiting_approval" ? "needs you" : props.status));
+
+const OUTCOME_INFO: Record<string, { label: string; cls: string }> = {
+  completed: { label: "Siap", cls: "bg-accent-soft text-accent" },
+  step_limit: { label: "Berhenti: had langkah", cls: "bg-signal-soft text-signal" },
+  token_limit: { label: "Berhenti: had token", cls: "bg-signal-soft text-signal" },
+  time_limit: { label: "Berhenti: had masa", cls: "bg-signal-soft text-signal" },
+  stuck: { label: "Berhenti: tersangkut", cls: "bg-signal-soft text-signal" },
+  cancelled: { label: "Berhenti: dibatalkan", cls: "bg-signal-soft text-signal" },
+  failed: { label: "Gagal", cls: "bg-danger-soft text-danger" },
+};
+
+const resolved = computed(() => {
+  if (props.outcome && OUTCOME_INFO[props.outcome]) return OUTCOME_INFO[props.outcome]!;
+  if (props.outcome === null) {
+    if (props.status === "done") return OUTCOME_INFO.completed!;
+    if (props.status === "failed") return OUTCOME_INFO.failed!;
+    if (props.status === "cancelled") return OUTCOME_INFO.cancelled!;
+  }
+  return {
+    label: props.status === "waiting_approval" ? "needs you" : props.status,
+    cls: tone[props.status] ?? tone.queued,
+  };
+});
 const live = computed(() => ["running", "working", "waiting_approval"].includes(props.status));
 </script>
 
 <template>
-  <span class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-px text-[11px] leading-4.5 font-medium" :class="tone[status] ?? tone.queued">
+  <span class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-px text-[11px] leading-4.5 font-medium" :class="resolved.cls">
     <span v-if="live" class="size-1.5 animate-pulse rounded-full bg-current" />
-    {{ label }}
+    {{ resolved.label }}
   </span>
 </template>

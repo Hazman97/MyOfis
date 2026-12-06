@@ -141,6 +141,20 @@
       "when": 1795750000000,
       "tag": "0019_kutipan_processed",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1795760000000,
+      "tag": "0020_kutipan_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1795770000000,
+      "tag": "0021_run_outcome",
+      "breakpoints": true
     }
   ]
 }

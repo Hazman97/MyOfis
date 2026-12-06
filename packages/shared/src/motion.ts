@@ -7,6 +7,9 @@ import {
   BigStatVisual,
   TimelineVisual,
   DiagramVisual,
+  PunchVisual,
+  StageVisual,
+  CardsVisual,
 } from "./explainer.ts";
 import { renderInfographicHtml } from "./motionExplainer.ts";
 
@@ -134,6 +137,9 @@ export const MotionTemplateId = z.enum([
   "big_stat",
   "timeline",
   "diagram",
+  "punch",
+  "stage",
+  "cards",
 ]);
 export type MotionTemplateId = z.infer<typeof MotionTemplateId>;
 
@@ -381,6 +387,12 @@ export function parseTemplateParams(template: MotionTemplateId, raw: unknown) {
       return TimelineVisual.parse(raw);
     case "diagram":
       return DiagramVisual.parse(raw);
+    case "punch":
+      return PunchVisual.parse(raw);
+    case "stage":
+      return StageVisual.parse(raw);
+    case "cards":
+      return CardsVisual.parse(raw);
   }
 }
 
@@ -397,7 +409,10 @@ export function buildComposition(template: MotionTemplateId, rawParams: unknown)
     template === "bar_chart" ||
     template === "big_stat" ||
     template === "timeline" ||
-    template === "diagram"
+    template === "diagram" ||
+    template === "punch" ||
+    template === "stage" ||
+    template === "cards"
   ) {
     const rawObj = (rawParams ?? {}) as Record<string, unknown>;
     const dur = typeof rawObj.duration === "number" ? rawObj.duration : 5;

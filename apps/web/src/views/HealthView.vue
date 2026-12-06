@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { RefreshCw } from "lucide-vue-next";
+import { RouterLink } from "vue-router";
 import PageHeader from "../components/PageHeader.vue";
 import { api, type SystemHealthView } from "../api/http.ts";
 import { fmtAgo } from "../format.ts";
@@ -76,9 +77,12 @@ const STATE_BADGE: Record<"ok" | "warn" | "bad" | "off", string> = {
 <template>
   <div class="space-y-6">
     <PageHeader sign="System" title="Health">
-      <button type="button" class="btn" :disabled="loading" @click="load(true)">
-        <RefreshCw :size="14" :class="loading && 'animate-spin'" /> Refresh
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <RouterLink to="/health/flows" class="btn">Aliran &amp; Canary</RouterLink>
+        <button type="button" class="btn" :disabled="loading" @click="load(true)">
+          <RefreshCw :size="14" :class="loading && 'animate-spin'" /> Refresh
+        </button>
+      </div>
     </PageHeader>
 
     <div v-if="!isOwner" class="card p-6 text-sm text-muted">Owner only.</div>

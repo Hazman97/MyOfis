@@ -13,12 +13,15 @@ import {
   ReceiptExtraction,
   WA_LIMITS,
   addMonthsToDueDate,
+  canDmMember,
   currentPeriodInfo,
   effectivePayeeNames,
   formatBmShortDate,
   formatMoney,
   formatPayeeLine,
+  introMessage,
   isCollectionAdmin,
+  isInFirstWeek,
   isMemberPaidForPeriod,
   isQuietHours,
   isReminderDay,
@@ -31,6 +34,7 @@ import {
   normalizeLid,
   normalizeMsisdn,
   parseAdminCommandFast,
+  parseConsentCommand,
   planReminderDms,
   shouldEditStatusList,
   statusText,
@@ -51,6 +55,8 @@ import {
   kutipanProcessedMessages,
   settings,
   uploads,
+  users,
+  workspaces,
 } from "./db/schema.ts";
 import { HttpError, newId } from "./repo.ts";
 
@@ -129,6 +135,9 @@ interface DeferredReminder {
   phone: string;
   text: string;
   qr_upload_id?: string | null;
+  workspace_id?: string | null;
+  collection_id?: string | null;
+  member_id?: string | null;
 }
 
 interface TrackedReceiptUpload {
@@ -143,6 +152,8 @@ const DEFERRED_KEY = "kutipan.deferred_count";
 const DEFERRED_QUEUE_KEY = "kutipan.deferred_queue";
 const RECEIPT_UPLOADS_KEY = "kutipan.receipt_uploads";
 const DIRTY_COLLECTIONS_KEY = "kutipan.dirty_collections";
+const DAILY_DMS_KEY = "kutipan.daily_dms";
+const FIRST_WEEK_DAILY_DM_CAP = 20;
 const REVIEW_TTL_MS = 24 * 3_600_000;
 
 function klDateString(now: Date): string {
@@ -168,14 +179,19 @@ export class KutipanService {
   telegramNotify: ((text: string) => Promise<void>) | null = null;
 
   readonly #batchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #listDueAt = new Map<string, string>();
   readonly #dirtyCollections = new Set<string>();
   readonly #lastListKeys = new Map<string, Record<string, unknown>>();
   #cachedGroups: KutipanGroupInfo[] | null = null;
+  #incomingQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly hub: Hub) {
-    // N8: Restore any status-list dirty flags that survived a hub restart inside the batch window
+    // N8 + 057-review-3 #6: Restore any status-list dirty flags that survived a hub restart and schedule their flush
     for (const id of this.#getSetting<string[]>(DIRTY_COLLECTIONS_KEY, [])) {
-      if (typeof id === "string" && id) this.#dirtyCollections.add(id);
+      if (typeof id === "string" && id) {
+        this.#dirtyCollections.add(id);
+        this.scheduleStatusList(id);
+      }
     }
   }
 
@@ -227,7 +243,112 @@ export class KutipanService {
       lid: row.lid,
       active: row.active,
       paid_until: row.paid_until,
+      dm_opt_out: Boolean(row.dm_opt_out),
+      dm_seen_at: row.dm_seen_at ?? null,
     };
+  }
+
+  /** Task 084 + Review M2: Owner room routes test_mode DMs to 071 `wa.self.numbers`; member rooms route ONLY to that room's admin. */
+  #ownerTestDmPhone(col: KutipanCollectionView, workspaceId: string): string | null {
+    if (workspaceId === OWNER_WORKSPACE) {
+      const selfNums = this.hub.whatsapp?.settings().numbers ?? [];
+      for (const n of selfNums) {
+        const norm = normalizeMsisdn(n);
+        if (norm) return norm;
+      }
+    }
+    for (const a of col.admins) {
+      const norm = normalizeMsisdn(a);
+      if (norm) return norm;
+    }
+    return null;
+  }
+
+  /** Task 084: Check if any enabled collection is within 7 days of `intro_sent_at`; if so, enforce 20 DM/day cap. */
+  #hasFirstWeekDmBudget(now: Date): boolean {
+    const allCols = this.hub.db.select({ options: collections.options }).from(collections).where(eq(collections.enabled, true)).all();
+    const anyFirstWeek = allCols.some((r) => isInFirstWeek(CollectionOptions.parse(r.options ?? {}).intro_sent_at, now.getTime()));
+    if (!anyFirstWeek) return true;
+    const today = klDateString(now);
+    const store = this.#getSetting<{ day: string; count: number }>(DAILY_DMS_KEY, { day: today, count: 0 });
+    const used = store.day === today ? store.count : 0;
+    return used < FIRST_WEEK_DAILY_DM_CAP;
+  }
+
+  #recordDailyDm(now: Date): void {
+    const today = klDateString(now);
+    const store = this.#getSetting<{ day: string; count: number }>(DAILY_DMS_KEY, { day: today, count: 0 });
+    const count = (store.day === today ? store.count : 0) + 1;
+    this.#setSetting(DAILY_DMS_KEY, { day: today, count });
+  }
+
+  /** Task 084: Send a member DM respecting `test_mode` (routes to owner's WA with `[UJIAN → name]`) and first-week 20/day cap. */
+  async #sendMemberDm(
+    col: KutipanCollectionView,
+    member: { name: string; phone: string },
+    text: string,
+    now: Date,
+    opts?: { image_path?: string },
+  ): Promise<boolean> {
+    if (!this.transport) return false;
+    if (!this.hasSendBudget(now.getTime())) return false;
+    if (!this.#hasFirstWeekDmBudget(now)) return false;
+
+    if (col.options.test_mode) {
+      const ws =
+        this.hub.db.select({ ws: collections.workspace_id }).from(collections).where(eq(collections.id, col.id)).get()?.ws ??
+        OWNER_WORKSPACE;
+      const ownerPhone = this.#ownerTestDmPhone(col, ws);
+      if (!ownerPhone) return false;
+      const prefixed = `[UJIAN → ${member.name}]\n${text}`;
+      await this.transport.sendText(userJid(ownerPhone), prefixed, opts);
+      this.#recordSent(now.getTime());
+      this.#recordDailyDm(now);
+      return true;
+    }
+
+    const norm = normalizeMsisdn(member.phone);
+    if (!norm) return false;
+    await this.transport.sendText(userJid(norm), text, opts);
+    this.#recordSent(now.getTime());
+    this.#recordDailyDm(now);
+    return true;
+  }
+
+  /** Task 084 + Review L2: Send the one-time group intro message and record `options.intro_sent_at`. */
+  async sendIntro(
+    ws: string,
+    colId: string,
+    now = new Date(),
+    opts: { force?: boolean } = {},
+  ): Promise<{ intro_sent_at: string; message_id: string | null }> {
+    const row = this.#ownCollection(ws, colId);
+    const col = this.#toColView(row);
+    if (!col.group_jid) throw new HttpError(400, "Sila tetapkan group WhatsApp dahulu.");
+    if (!col.enabled || col.paused) {
+      throw new HttpError(409, "Kutipan mesti aktif (tidak dijeda) sebelum menghantar pengenalan.");
+    }
+    if (col.options.intro_sent_at && !opts.force) {
+      throw new HttpError(409, "Mesej pengenalan sudah dihantar sebelum ini.");
+    }
+    if (!this.transport) throw new HttpError(409, "Bot WhatsApp belum bersambung.");
+    if (!this.hasSendBudget(now.getTime())) throw new HttpError(429, "Had mesej sejam bot telah dicapai — cuba sebentar lagi.");
+
+    const wsRow = this.hub.db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, ws)).get();
+    const ownerUser =
+      ws === OWNER_WORKSPACE
+        ? this.hub.db.select({ name: users.name }).from(users).where(eq(users.role, "owner")).get()
+        : undefined;
+    const ownerName = ownerUser?.name?.trim() || wsRow?.name?.trim() || "admin";
+    const body = introMessage({ collectionName: col.name, ownerName });
+    const finalText = col.options.test_mode ? `[UJIAN] ${body}` : body;
+    const sent = await this.transport.sendText(col.group_jid, finalText);
+    this.#recordSent(now.getTime());
+
+    const iso = now.toISOString();
+    const nextOpts = CollectionOptions.parse({ ...col.options, intro_sent_at: iso });
+    this.hub.db.update(collections).set({ options: nextOpts }).where(eq(collections.id, colId)).run();
+    return { intro_sent_at: iso, message_id: sent.message_id };
   }
 
   /**
@@ -535,6 +656,7 @@ export class KutipanService {
         ...col,
         admins: isOwner ? col.admins : col.admins.map((a) => maskMsisdn(a)),
         last_list_at: row.last_list_at,
+        list_due_at: this.#listDueAt.get(col.id) ?? null,
         current_period: period,
         members: mems.map((m) => {
           const masked = m.phone ? maskMsisdn(m.phone) : "";
@@ -545,6 +667,34 @@ export class KutipanService {
           };
         }),
         payments: pays,
+        pending_reviews: this.hub.db
+          .select()
+          .from(collectionPayments)
+          .where(and(eq(collectionPayments.period_id, period.id), eq(collectionPayments.status, "pending_review")))
+          .all()
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))
+          .map((p) => {
+            const m = mems.find((x) => x.id === p.member_id);
+            const isUnknown = Boolean(m && !m.active);
+            const senderLabel = m
+              ? m.active
+                ? m.name
+                : m.phone
+                  ? `${maskMsisdn(m.phone)}${m.name ? ` (${m.name})` : ""}`
+                  : `${m.name || "Pengirim tak dikenali"}`
+              : "Pengirim tak dikenali";
+            return {
+              id: p.id,
+              member_id: p.member_id,
+              sender_label: senderLabel,
+              is_unknown_sender: isUnknown,
+              amount_sen: p.amount_sen,
+              created_at: p.created_at,
+              ref_no: p.ref_no,
+              receipt_upload_id: p.receipt_upload_id,
+              note: p.note || "Perlu semakan admin",
+            };
+          }),
         paid_count: paidCount,
         member_count: active.length,
         pending_review_count: pendingReviewCount,
@@ -560,6 +710,8 @@ export class KutipanService {
 
   async create(ws: string, raw: unknown, opts: { isOwner?: boolean } = {}) {
     const isOwner = opts.isOwner !== false;
+    const rawObj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const rawOpts = rawObj.options && typeof rawObj.options === "object" ? (rawObj.options as Record<string, unknown>) : {};
     const data = CollectionInput.parse(raw);
     const admins = data.admins.map((a) => normalizeMsisdn(a)).filter((x): x is string => Boolean(x));
     await this.#validateTargetForActor(
@@ -569,7 +721,11 @@ export class KutipanService {
       isOwner,
     );
 
-    const colOpts = CollectionOptions.parse(data.options ?? {});
+    // Task 084: New collections default to test_mode: true unless explicitly specified
+    const colOpts = CollectionOptions.parse({
+      ...(data.options ?? {}),
+      test_mode: "test_mode" in rawOpts ? rawOpts.test_mode : true,
+    });
     const row = this.hub.db
       .insert(collections)
       .values({
@@ -615,7 +771,30 @@ export class KutipanService {
     }
 
     const rawOpts = rawObj.options && typeof rawObj.options === "object" ? (rawObj.options as Record<string, unknown>) : null;
-    const options = rawOpts ? CollectionOptions.parse({ ...cur.options, ...rawOpts }) : cur.options;
+    const options = rawOpts ? CollectionOptions.parse({ ...cur.options, ...rawOpts }) : CollectionOptions.parse(cur.options ?? {});
+    // 083-review L1: Verify every qr_upload_id on pay_accounts belongs to this workspace
+    for (const acc of options.pay_accounts) {
+      if (!acc.qr_upload_id) continue;
+      const up = this.hub.db
+        .select({ id: uploads.id })
+        .from(uploads)
+        .where(and(eq(uploads.id, acc.qr_upload_id), eq(uploads.workspace_id, ws)))
+        .get();
+      if (!up) {
+        throw new HttpError(400, "QR tidak sah atau bukan milik bilik ini.");
+      }
+    }
+    const nextEnabled = "enabled" in rawObj && patch.enabled !== undefined ? patch.enabled : cur.enabled;
+    const nextPayeeLine = "payee_line" in rawObj && patch.payee_line !== undefined ? patch.payee_line : cur.payee_line;
+
+    // Task 084 #3 + Review M1: Refuse ONLY on a real transition (from test_mode or disabled -> live) when no payment account & empty payee_line
+    const wasLive = Boolean(cur.enabled) && !CollectionOptions.parse(cur.options ?? {}).test_mode;
+    const isNowLive = nextEnabled === true && options.test_mode === false;
+    const turningLive = !wasLive && isNowLive;
+    if (turningLive && options.pay_accounts.length === 0 && !nextPayeeLine.trim()) {
+      throw new HttpError(400, "Tetapkan akaun bayaran dulu");
+    }
+
     const updated = this.hub.db
       .update(collections)
       .set({
@@ -642,6 +821,12 @@ export class KutipanService {
 
   remove(ws: string, id: string): void {
     this.#ownCollection(ws, id);
+    const t = this.#batchTimers.get(id);
+    if (t) {
+      clearTimeout(t);
+      this.#batchTimers.delete(id);
+    }
+    this.#listDueAt.delete(id);
     this.hub.db.delete(collections).where(eq(collections.id, id)).run();
     void this.syncAllowlist().catch(() => {});
   }
@@ -811,15 +996,82 @@ export class KutipanService {
     ws: string,
     colId: string,
     paymentId: string,
-    input: { status: "paid" | "rejected" | "waived"; months?: number; for_next_month?: boolean; note?: string },
+    input: { status: "paid" | "rejected" | "waived"; months?: number; for_next_month?: boolean; note?: string; link_member_id?: string },
   ) {
     const colRow = this.#ownCollection(ws, colId);
     const pay = this.hub.db.select().from(collectionPayments).where(eq(collectionPayments.id, paymentId)).get();
     if (!pay) throw new HttpError(404, "payment not found");
+    // 084-review L4: Refuse stale page decisions if payment was already decided on WhatsApp or elsewhere
+    if (pay.status !== "pending_review") {
+      throw new HttpError(409, "Bayaran ini sudah diputuskan.");
+    }
     const period = this.hub.db.select().from(collectionPeriods).where(and(eq(collectionPeriods.id, pay.period_id), eq(collectionPeriods.collection_id, colId))).get();
     if (!period) throw new HttpError(404, "period not found");
 
     const nowIso = new Date().toISOString();
+
+    // Task 084 #4: Keep page & Telegram/WA in step by marking any matching pending admin review as resolved
+    const markReviewResolved = () => {
+      const reviews = this.#getSetting<PendingAdminReview[]>(REVIEWS_KEY, []);
+      let changed = false;
+      for (const r of reviews) {
+        if (r.payment_id === paymentId && !r.resolved) {
+          r.resolved = true;
+          changed = true;
+        }
+      }
+      if (changed) this.#setSetting(REVIEWS_KEY, reviews);
+    };
+
+    // Task 084 #4: Link an unknown-sender payment to an existing active member (same effect as reply `3 n`)
+    if (input.status === "paid" && input.link_member_id) {
+      const target = this.hub.db
+        .select()
+        .from(collectionMembers)
+        .where(and(eq(collectionMembers.id, input.link_member_id), eq(collectionMembers.collection_id, colId), eq(collectionMembers.active, true)))
+        .get();
+      if (!target) throw new HttpError(404, "ahli aktif tidak ditemui");
+      const oldMem = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.id, pay.member_id)).get();
+      if (oldMem && oldMem.id !== target.id) {
+        // 083-review M2: Never overwrite an existing stored LID on target member
+        const memberPatch = {
+          ...(!target.lid && oldMem.lid ? { lid: oldMem.lid } : {}),
+          ...(!target.phone && oldMem.phone ? { phone: oldMem.phone } : {}),
+        };
+        if (Object.keys(memberPatch).length > 0) {
+          this.hub.db
+            .update(collectionMembers)
+            .set(memberPatch)
+            .where(eq(collectionMembers.id, target.id))
+            .run();
+        }
+      }
+      const upd = this.hub.db
+        .update(collectionPayments)
+        .set({
+          member_id: target.id,
+          status: "paid",
+          paid_at: pay.paid_at ?? nowIso,
+          decided_by: "admin",
+          note: input.note ?? `Dipadankan ke ahli sedia ada (${target.name}) oleh admin`,
+        })
+        .where(eq(collectionPayments.id, paymentId))
+        .returning()
+        .get()!;
+      if (oldMem && oldMem.id !== target.id && !oldMem.active) {
+        // 083-review M1: Move all other payments from the placeholder to target before deleting placeholder
+        this.hub.db
+          .update(collectionPayments)
+          .set({ member_id: target.id })
+          .where(eq(collectionPayments.member_id, oldMem.id))
+          .run();
+        this.hub.db.delete(collectionMembers).where(eq(collectionMembers.id, oldMem.id)).run();
+      }
+      void this.syncAllowlist().catch(() => {});
+      markReviewResolved();
+      this.scheduleStatusList(colId);
+      return this.#toPaymentView(upd);
+    }
 
     // N7: If approving an unknown_sender placeholder member, activate them automatically & sync allow-list
     if (input.status === "paid") {
@@ -847,6 +1099,7 @@ export class KutipanService {
         .where(eq(collectionPayments.id, paymentId))
         .returning()
         .get()!;
+      markReviewResolved();
       this.scheduleStatusList(colId);
       return this.#toPaymentView(upd);
     }
@@ -871,6 +1124,7 @@ export class KutipanService {
         this.hub.db.update(collectionMembers).set({ paid_until: nextUntil }).where(eq(collectionMembers.id, mem.id)).run();
       }
     }
+    markReviewResolved();
     this.scheduleStatusList(colId);
     return this.#toPaymentView(upd);
   }
@@ -917,8 +1171,11 @@ export class KutipanService {
       return;
     }
     if (this.#batchTimers.has(colId)) return;
+    const dueMs = nowMs + col.batch_minutes * 60_000;
+    this.#listDueAt.set(colId, new Date(dueMs).toISOString());
     const timer = setTimeout(() => {
       this.#batchTimers.delete(colId);
+      this.#listDueAt.delete(colId);
       void this.flushStatusList(colId).catch(() => {});
     }, col.batch_minutes * 60_000);
     timer.unref?.();
@@ -931,6 +1188,7 @@ export class KutipanService {
       clearTimeout(existingTimer);
       this.#batchTimers.delete(colId);
     }
+    this.#listDueAt.delete(colId);
     if (!force && !this.#dirtyCollections.has(colId)) return { action: "skipped" };
 
     const colRow = this.hub.db.select().from(collections).where(eq(collections.id, colId)).get();
@@ -950,7 +1208,8 @@ export class KutipanService {
     const period = this.ensureCurrentPeriod(colId, new Date(nowMs));
     const mems = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.collection_id, colId)).all().map((m) => this.#toMemberView(m));
     const pays = this.hub.db.select().from(collectionPayments).where(eq(collectionPayments.period_id, period.id)).all().map((p) => this.#toPaymentView(p));
-    const text = statusText(col, period, mems, pays);
+    const rawText = statusText(col, period, mems, pays);
+    const text = col.options.test_mode ? `[UJIAN] ${rawText}` : rawText;
 
     const mode = colRow.last_list_msg_id ? shouldEditStatusList(colRow.last_list_at, nowMs) : "new";
     if (mode === "edit" && colRow.last_list_msg_id) {
@@ -980,7 +1239,8 @@ export class KutipanService {
         if (!this.hasSendBudget(nowMs)) break;
         const qrPath = this.#resolveQrImagePath(acc.qr_upload_id, colRow.workspace_id);
         if (!qrPath) continue;
-        await this.transport.sendText(col.group_jid, `QR ${acc.label}`, { image_path: qrPath }).catch(() => {});
+        const qrCaption = col.options.test_mode ? `[UJIAN] QR ${acc.label}` : `QR ${acc.label}`;
+        await this.transport.sendText(col.group_jid, qrCaption, { image_path: qrPath }).catch(() => {});
         this.#recordSent(nowMs);
       }
     }
@@ -989,29 +1249,44 @@ export class KutipanService {
 
   // ---------------------------------------------------------------- Incoming WhatsApp message flow
 
+  /** 057-review-3 #3: Serialize background incoming messages through one promise chain (preserves order & room budget). */
+  enqueueIncoming(msg: KutipanIncomingMessage, now = new Date()): Promise<void> {
+    const run = () => this.handleIncoming(msg, now);
+    this.#incomingQueue = this.#incomingQueue.then(run, run).catch((err) => {
+      console.error(`[hub] kutipan incoming failed: ${(err as Error).message}`);
+    });
+    return this.#incomingQueue;
+  }
+
   async handleIncoming(msg: KutipanIncomingMessage, now = new Date()): Promise<void> {
-    // M4 + N9: Check duplicate message_id first; record only after handling succeeds (so throws/unsupported retries are not lost)
+    // M4 + N9 + 057-review-3 #2: Claim message_id atomically FIRST (onConflictDoNothing returning);
+    // delete claim on throw so a retry can succeed, preventing concurrent duplicate races.
     if (msg.message_id) {
-      const seen = this.hub.db
-        .select({ message_id: kutipanProcessedMessages.message_id })
-        .from(kutipanProcessedMessages)
-        .where(eq(kutipanProcessedMessages.message_id, msg.message_id))
-        .get();
-      if (seen) return;
-    }
-
-    if (msg.is_group) {
-      await this.#handleGroupMessage(msg, now);
-    } else {
-      await this.#handleDmMessage(msg, now);
-    }
-
-    if (msg.message_id) {
-      this.hub.db
+      const claimed = this.hub.db
         .insert(kutipanProcessedMessages)
         .values({ message_id: msg.message_id, processed_at: now.toISOString() })
         .onConflictDoNothing()
-        .run();
+        .returning({ message_id: kutipanProcessedMessages.message_id })
+        .get();
+      if (!claimed) return;
+    }
+
+    try {
+      if (msg.is_group) {
+        await this.#handleGroupMessage(msg, now);
+      } else {
+        await this.#handleDmMessage(msg, now);
+      }
+    } catch (err) {
+      if (msg.message_id) {
+        this.hub.db.delete(kutipanProcessedMessages).where(eq(kutipanProcessedMessages.message_id, msg.message_id)).run();
+      }
+      throw err;
+    }
+
+    if (msg.message_id) {
+      const cutoff = new Date(now.getTime() - 14 * 86_400_000).toISOString();
+      this.hub.db.delete(kutipanProcessedMessages).where(lt(kutipanProcessedMessages.processed_at, cutoff)).run();
     }
   }
 
@@ -1024,6 +1299,50 @@ export class KutipanService {
       .all()
       .filter((c) => !c.paused);
     if (!cols.length) return;
+
+    // 057-review-3 Should-fix: reply to sender on unsupported media format instead of only logging
+    const mediaType = (msg.media.content_type || "").split(";")[0]!.trim().toLowerCase();
+    const isSupportedReceipt =
+      mediaType === "image/jpeg" ||
+      mediaType === "image/jpg" ||
+      mediaType === "image/png" ||
+      mediaType === "image/webp" ||
+      mediaType === "application/pdf";
+    if (!isSupportedReceipt) {
+      // 057-review-4 L2: Route through #sendMemberDm so test_mode, STOP (opt_out), and daily DM cap are honoured
+      const firstCol = this.#toColView(cols[0]!);
+      const unsupportedText = "Format fail tidak disokong — sila hantar screenshot resit (PNG/JPG/WebP) atau fail PDF sahaja 🙏";
+      const allMembers = this.hub.db
+        .select()
+        .from(collectionMembers)
+        .where(eq(collectionMembers.collection_id, firstCol.id))
+        .all();
+      const normSenderPhone = msg.sender_phone ? normalizeMsisdn(msg.sender_phone) : null;
+      const normSenderLid = msg.sender_lid ? normalizeLid(msg.sender_lid) : null;
+      const matched = allMembers.find(
+        (m) =>
+          (normSenderPhone && m.phone && normalizeMsisdn(m.phone) === normSenderPhone) ||
+          (normSenderLid && m.lid && normalizeLid(m.lid) === normSenderLid),
+      );
+      if (matched?.dm_opt_out) return;
+      if (msg.sender_phone) {
+        const dmSent = await this.#sendMemberDm(
+          firstCol,
+          { name: matched?.name || msg.push_name || "Ahli", phone: msg.sender_phone },
+          unsupportedText,
+          now,
+        ).catch(() => false);
+        if (!dmSent && firstCol.options.test_mode && this.transport && this.hasSendBudget(now.getTime())) {
+          await this.transport.sendText(msg.chat_jid, `[UJIAN] ${unsupportedText}`).catch(() => {});
+          this.#recordSent(now.getTime());
+        }
+      } else if (this.transport && this.hasSendBudget(now.getTime())) {
+        const groupText = firstCol.options.test_mode ? `[UJIAN] ${unsupportedText}` : unsupportedText;
+        await this.transport.sendText(msg.chat_jid, groupText).catch(() => {});
+        this.#recordSent(now.getTime());
+      }
+      return;
+    }
 
     const bytes = new Uint8Array(Buffer.from(msg.media.base64, "base64"));
     const receiptHash = createHash("sha256").update(bytes).digest("hex");
@@ -1246,11 +1565,13 @@ export class KutipanService {
         await this.transport.react(ctx.chat_jid, ctx.message_key, "✅").catch(() => {});
         this.#recordSent(now.getTime());
       }
-      if (col.options.thank_you_dm && senderMember?.phone && this.transport && this.hasSendBudget(now.getTime())) {
-        await this.transport
-          .sendText(userJid(senderMember.phone), `Terima kasih ${senderMember.name}! Bayaran *${col.name}* (${formatMoney(amountSen ?? col.amount_sen, col.currency)}) telah disahkan ✅`)
-          .catch(() => {});
-        this.#recordSent(now.getTime());
+      if (col.options.thank_you_dm && senderMember?.phone && canDmMember(senderMember, col.options)) {
+        await this.#sendMemberDm(
+          col,
+          { name: senderMember.name, phone: senderMember.phone },
+          `Terima kasih ${senderMember.name}! Bayaran *${col.name}* (${formatMoney(amountSen ?? col.amount_sen, col.currency)}) telah disahkan ✅`,
+          now,
+        ).catch(() => {});
       }
       this.scheduleStatusList(col.id, now.getTime());
       return { decision: "paid", memberName: senderMember?.name };
@@ -1421,7 +1742,8 @@ export class KutipanService {
 
     if (col.options.telegram_copy && this.telegramNotify) {
       const safeTg = maskPhonesInText(dmText).replace(/\b[\w.-]+@lid\b/gi, "(nombor tak dikongsi WhatsApp)");
-      await this.telegramNotify(`💳 Kutipan (${col.name}):\n${safeTg}`).catch(() => {});
+      const tag = col.options.test_mode ? " (ujian)" : "";
+      await this.telegramNotify(`💳 Kutipan (${col.name})${tag}:\n${safeTg}`).catch(() => {});
     }
   }
 
@@ -1429,6 +1751,46 @@ export class KutipanService {
     const senderPhone = msg.sender_phone ? normalizeMsisdn(msg.sender_phone) : null;
     const text = msg.text.trim();
     if (!text) return;
+
+    // Task 084 #1: Record dm_seen_at for any matching member who writes to the bot, and handle STOP / START consent commands
+    const allMems = this.hub.db.select().from(collectionMembers).all();
+    const senderNormLid = normalizeLid(msg.sender_lid);
+    const matchingMembers = allMems.filter(
+      (m) => (senderPhone && m.phone && normalizeMsisdn(m.phone) === senderPhone) || (senderNormLid && m.lid && normalizeLid(m.lid) === senderNormLid),
+    );
+    if (matchingMembers.length) {
+      const seenIso = now.toISOString();
+      for (const m of matchingMembers) {
+        this.hub.db.update(collectionMembers).set({ dm_seen_at: seenIso }).where(eq(collectionMembers.id, m.id)).run();
+      }
+      const consent = parseConsentCommand(text);
+      if (consent === "stop") {
+        for (const m of matchingMembers) {
+          this.hub.db.update(collectionMembers).set({ dm_opt_out: true }).where(eq(collectionMembers.id, m.id)).run();
+        }
+        const replyTo = senderPhone ? userJid(senderPhone) : senderNormLid;
+        if (replyTo && this.transport && this.hasSendBudget(now.getTime())) {
+          await this.transport
+            .sendText(replyTo, "Okay, tiada lagi peringatan DM. Group masih dikemas kini. Hantar START untuk sambung.")
+            .catch(() => {});
+          this.#recordSent(now.getTime());
+        }
+        return;
+      }
+      if (consent === "start") {
+        for (const m of matchingMembers) {
+          this.hub.db.update(collectionMembers).set({ dm_opt_out: false }).where(eq(collectionMembers.id, m.id)).run();
+        }
+        const replyTo = senderPhone ? userJid(senderPhone) : senderNormLid;
+        if (replyTo && this.transport && this.hasSendBudget(now.getTime())) {
+          await this.transport
+            .sendText(replyTo, "Baik, peringatan DM disambung semula ✅")
+            .catch(() => {});
+          this.#recordSent(now.getTime());
+        }
+        return;
+      }
+    }
 
     const allCols = this.hub.db.select().from(collections).where(eq(collections.enabled, true)).all();
     const adminCols = senderPhone ? allCols.filter((c) => isCollectionAdmin(senderPhone, c.admins ?? [])) : [];
@@ -1621,14 +1983,18 @@ export class KutipanService {
         }
         const normLid = normalizeLid(rev.sender_lid);
         const normPhone = rev.sender_phone ? (normalizeMsisdn(rev.sender_phone) ?? "") : "";
-        this.hub.db
-          .update(collectionMembers)
-          .set({
-            ...(normLid ? { lid: normLid } : {}),
-            ...(!target.phone && normPhone ? { phone: normPhone } : {}),
-          })
-          .where(eq(collectionMembers.id, target.id))
-          .run();
+        // 083-review M2: Never overwrite an existing stored LID on target member
+        const linkPatch = {
+          ...(!target.lid && normLid ? { lid: normLid } : {}),
+          ...(!target.phone && normPhone ? { phone: normPhone } : {}),
+        };
+        if (Object.keys(linkPatch).length > 0) {
+          this.hub.db
+            .update(collectionMembers)
+            .set(linkPatch)
+            .where(eq(collectionMembers.id, target.id))
+            .run();
+        }
 
         if (rev.payment_id) {
           const payRow = this.hub.db.select().from(collectionPayments).where(eq(collectionPayments.id, rev.payment_id)).get();
@@ -1647,6 +2013,12 @@ export class KutipanService {
           if (oldPlaceholderId) {
             const oldMem = this.hub.db.select().from(collectionMembers).where(eq(collectionMembers.id, oldPlaceholderId)).get();
             if (oldMem && !oldMem.active) {
+              // 083-review M1: Move all other payments from placeholder to target before deleting placeholder
+              this.hub.db
+                .update(collectionPayments)
+                .set({ member_id: target.id })
+                .where(eq(collectionPayments.member_id, oldPlaceholderId))
+                .run();
               this.hub.db.delete(collectionMembers).where(eq(collectionMembers.id, oldPlaceholderId)).run();
             }
           }
@@ -1941,21 +2313,46 @@ export class KutipanService {
     const remindedStore = this.#getSetting<{ day: string; phones: string[] }>(REMINDED_KEY, { day: klToday, phones: [] });
     const remindedToday = new Set(remindedStore.day === klToday ? remindedStore.phones : []);
 
-    // 1. Drain any reminders deferred from an earlier hour today first
+    // 1. Drain any reminders deferred from an earlier hour today first (084-review H1: honour test_mode, paused, STOP, and first-week cap)
     let sent = 0;
     const prevDeferred = this.#getSetting<DeferredReminder[]>(DEFERRED_QUEUE_KEY, []).filter(
       (d) => d.day === klToday && !remindedToday.has(d.phone),
     );
     const stillDeferred: DeferredReminder[] = [];
     for (const d of prevDeferred) {
-      if (!this.hasSendBudget(now.getTime())) {
+      if (!d.collection_id || !d.member_id) continue; // drop unverifiable legacy entry
+      const colRow = this.hub.db.select().from(collections).where(eq(collections.id, d.collection_id)).get();
+      if (!colRow || !colRow.enabled || colRow.paused) continue;
+      const colView = this.#toColView(colRow);
+      // Drop entries whose collection is now in test mode or has dm_reminders disabled
+      if (colView.options.test_mode || !colView.options.dm_reminders) continue;
+      const memRow = this.hub.db
+        .select()
+        .from(collectionMembers)
+        .where(and(eq(collectionMembers.id, d.member_id), eq(collectionMembers.collection_id, colRow.id), eq(collectionMembers.active, true)))
+        .get();
+      if (!memRow || !memRow.phone) continue;
+      const memView = this.#toMemberView(memRow);
+      if (!canDmMember(memView, colView.options)) continue; // honours STOP (dm_opt_out) & consent
+
+      if (!this.hasSendBudget(now.getTime()) || !this.#hasFirstWeekDmBudget(now)) {
         stillDeferred.push(d);
         continue;
       }
       try {
-        const qrPath = this.#resolveQrImagePath(d.qr_upload_id);
-        await this.transport.sendText(userJid(d.phone), d.text, qrPath ? { image_path: qrPath } : undefined);
-        this.#recordSent(now.getTime());
+        // 083-review L1: Room-scoped QR lookup (never resolve across rooms)
+        const qrPath = this.#resolveQrImagePath(d.qr_upload_id, colRow.workspace_id);
+        const ok = await this.#sendMemberDm(
+          colView,
+          { name: memView.name, phone: memView.phone },
+          d.text,
+          now,
+          qrPath ? { image_path: qrPath } : undefined,
+        );
+        if (!ok) {
+          stillDeferred.push(d);
+          continue;
+        }
         remindedToday.add(d.phone);
         sent++;
       } catch {
@@ -1996,7 +2393,8 @@ export class KutipanService {
           if (pRow && !pRow.nudge_sent_at) {
             const unpaidCount = memRows.filter((m) => !isMemberPaidForPeriod(this.#toMemberView(m), p, pays)).length;
             if (unpaidCount > 0) {
-              await this.transport.sendText(col.group_jid, `⏰ Peringatan mesra: hari ini tarikh akhir kutipan *${col.name}* (${formatMoney(col.amount_sen, col.currency)}). Masih ada ${unpaidCount} ahli belum hantar resit 🙏`).catch(() => {});
+              const nudgeBase = `⏰ Peringatan mesra: hari ini tarikh akhir kutipan *${col.name}* (${formatMoney(col.amount_sen, col.currency)}). Masih ada ${unpaidCount} ahli belum hantar resit 🙏`;
+              await this.transport.sendText(col.group_jid, col.options.test_mode ? `[UJIAN] ${nudgeBase}` : nudgeBase).catch(() => {});
               this.#recordSent(now.getTime());
               this.hub.db.update(collectionPeriods).set({ nudge_sent_at: now.toISOString() }).where(eq(collectionPeriods.id, p.id)).run();
               groupNudges++;
@@ -2012,6 +2410,8 @@ export class KutipanService {
           if (mRow.paused_period === p.period) continue;
           const m = this.#toMemberView(mRow);
           if (isMemberPaidForPeriod(m, p, pays)) continue;
+          // Task 084 #1: Only DM a member if not opted out AND (intro sent OR member wrote to bot before)
+          if (!canDmMember(m, col.options)) continue;
           items.push({
             collectionId: col.id,
             collectionName: col.name,
@@ -2029,34 +2429,102 @@ export class KutipanService {
       }
     }
 
+    const colById = new Map(allCols.map((c) => [c.id, this.#toColView(c)]));
+    const wsByColId = new Map(allCols.map((c) => [c.id, c.workspace_id]));
+
+    // 084-review L1: Plan live and test_mode reminder items SEPARATELY so a live DM is never bundled into an owner test DM
+    const liveItems = items.filter((i) => !colById.get(i.collectionId)?.options.test_mode);
+    const testItems = items.filter((i) => Boolean(colById.get(i.collectionId)?.options.test_mode));
+
     const sentLog = this.#getSetting<number[]>(SENT_LOG_KEY, []);
-    const plan = planReminderDms(items, {
+    const livePlan = planReminderDms(liveItems, {
       remindedPhonesToday: remindedToday,
       sentTimestampsLastHour: sentLog,
       nowMs: now.getTime(),
     });
+    const testPlan = planReminderDms(testItems, {
+      remindedPhonesToday: new Set<string>(),
+      sentTimestampsLastHour: sentLog,
+      nowMs: now.getTime(),
+    });
 
-    for (const dm of plan.sendNow) {
-      const dmQrId = dm.items.find((i) => i.qrUploadId)?.qrUploadId ?? null;
-      if (!this.hasSendBudget(now.getTime())) {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
+    for (const dm of livePlan.sendNow) {
+      const dmQrItem = dm.items.find((i) => i.qrUploadId);
+      const dmQrId = dmQrItem?.qrUploadId ?? null;
+      const firstItem = dm.items[0];
+      const firstCol = firstItem ? colById.get(firstItem.collectionId) : undefined;
+      const qrWs = dmQrItem ? wsByColId.get(dmQrItem.collectionId) : firstItem ? wsByColId.get(firstItem.collectionId) : undefined;
+      const deferredEntry: DeferredReminder = {
+        day: klToday,
+        phone: dm.phone,
+        text: dm.text,
+        qr_upload_id: dmQrId,
+        workspace_id: qrWs ?? null,
+        collection_id: firstItem?.collectionId ?? null,
+        member_id: firstItem?.memberId ?? null,
+      };
+      if (!firstCol || !this.hasSendBudget(now.getTime()) || !this.#hasFirstWeekDmBudget(now)) {
+        stillDeferred.push(deferredEntry);
         continue;
       }
       try {
-        const qrPath = this.#resolveQrImagePath(dmQrId);
-        await this.transport.sendText(userJid(dm.phone), dm.text, qrPath ? { image_path: qrPath } : undefined);
-        this.#recordSent(now.getTime());
+        const qrPath = qrWs ? this.#resolveQrImagePath(dmQrId, qrWs) : undefined;
+        const ok = await this.#sendMemberDm(
+          firstCol,
+          { name: firstItem?.memberName ?? "Ahli", phone: dm.phone },
+          dm.text,
+          now,
+          qrPath ? { image_path: qrPath } : undefined,
+        );
+        if (!ok) {
+          stillDeferred.push(deferredEntry);
+          continue;
+        }
         remindedToday.add(dm.phone);
         sent++;
       } catch {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
+        stillDeferred.push(deferredEntry);
       }
     }
 
-    for (const dm of plan.deferred) {
-      const dmQrId = dm.items.find((i) => i.qrUploadId)?.qrUploadId ?? null;
+    for (const dm of livePlan.deferred) {
+      const dmQrItem = dm.items.find((i) => i.qrUploadId);
+      const dmQrId = dmQrItem?.qrUploadId ?? null;
+      const firstItem = dm.items[0];
+      const qrWs = dmQrItem ? wsByColId.get(dmQrItem.collectionId) : firstItem ? wsByColId.get(firstItem.collectionId) : undefined;
       if (!stillDeferred.some((d) => d.phone === dm.phone)) {
-        stillDeferred.push({ day: klToday, phone: dm.phone, text: dm.text, qr_upload_id: dmQrId });
+        stillDeferred.push({
+          day: klToday,
+          phone: dm.phone,
+          text: dm.text,
+          qr_upload_id: dmQrId,
+          workspace_id: qrWs ?? null,
+          collection_id: firstItem?.collectionId ?? null,
+          member_id: firstItem?.memberId ?? null,
+        });
+      }
+    }
+
+    // Test-mode reminders: route to owner/room admin via #sendMemberDm, never defer into real-member queue
+    for (const dm of testPlan.sendNow) {
+      const dmQrItem = dm.items.find((i) => i.qrUploadId);
+      const dmQrId = dmQrItem?.qrUploadId ?? null;
+      const firstItem = dm.items[0];
+      const firstCol = firstItem ? colById.get(firstItem.collectionId) : undefined;
+      const qrWs = dmQrItem ? wsByColId.get(dmQrItem.collectionId) : firstItem ? wsByColId.get(firstItem.collectionId) : undefined;
+      if (!firstCol) continue;
+      try {
+        const qrPath = qrWs ? this.#resolveQrImagePath(dmQrId, qrWs) : undefined;
+        const ok = await this.#sendMemberDm(
+          firstCol,
+          { name: firstItem?.memberName ?? "Ahli", phone: dm.phone },
+          dm.text,
+          now,
+          qrPath ? { image_path: qrPath } : undefined,
+        );
+        if (ok) sent++;
+      } catch {
+        /* non-fatal in test mode */
       }
     }
 
@@ -2073,15 +2541,25 @@ export class KutipanService {
 
     for (const row of allCols) {
       const col = this.#toColView(row);
-      // N1: Summarize every unsummarized period whose due_date has passed (including previous month when run at 00:05 on the 1st!)
+      // N1 + 057-review-3 #4: Summarize ONLY the latest unsummarized period whose due_date < klToday;
+      // mark any older unsent periods as sent without sending so deploy never spams a backlog.
       const candidatePeriods = this.hub.db
         .select()
         .from(collectionPeriods)
         .where(and(eq(collectionPeriods.collection_id, col.id), lt(collectionPeriods.due_date, klToday)))
         .all()
-        .filter((p) => !p.summary_sent_at);
+        .filter((p) => !p.summary_sent_at)
+        .sort((a, b) => b.due_date.localeCompare(a.due_date));
 
-      for (const pRow of candidatePeriods) {
+      if (!candidatePeriods.length) continue;
+
+      const [latestPeriod, ...olderPeriods] = candidatePeriods;
+      for (const oldP of olderPeriods) {
+        this.hub.db.update(collectionPeriods).set({ summary_sent_at: now.toISOString() }).where(eq(collectionPeriods.id, oldP.id)).run();
+      }
+
+      if (latestPeriod) {
+        const pRow = latestPeriod;
         const mems = this.hub.db
           .select()
           .from(collectionMembers)
@@ -2107,7 +2585,8 @@ export class KutipanService {
           }
         }
         if (col.options.telegram_copy && this.telegramNotify) {
-          await this.telegramNotify(summary).catch(() => {});
+          const tag = col.options.test_mode ? " (ujian)" : "";
+          await this.telegramNotify(`${summary}${tag}`).catch(() => {});
         }
         this.hub.db.update(collectionPeriods).set({ summary_sent_at: now.toISOString() }).where(eq(collectionPeriods.id, pRow.id)).run();
         sent++;

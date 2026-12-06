@@ -9,6 +9,10 @@ export type JobStatus = z.infer<typeof JobStatus>;
 export const RunStatus = z.enum(["running", "done", "failed", "cancelled"]);
 export type RunStatus = z.infer<typeof RunStatus>;
 
+/** Task 085: Honest reason a run ended (null for pre-085 runs). */
+export const RunOutcome = z.enum(["completed", "step_limit", "token_limit", "time_limit", "stuck", "failed", "cancelled"]);
+export type RunOutcome = z.infer<typeof RunOutcome>;
+
 export const JobTrigger = z.enum(["manual", "schedule", "event", "handoff"]);
 export type JobTrigger = z.infer<typeof JobTrigger>;
 
@@ -235,6 +239,7 @@ export const Run = z.object({
   started_at: z.string(),
   ended_at: z.string().nullable(),
   status: RunStatus,
+  outcome: RunOutcome.nullable().optional(),
   tokens_in: z.number().int(),
   tokens_out: z.number().int(),
   cost_usd: z.number(),

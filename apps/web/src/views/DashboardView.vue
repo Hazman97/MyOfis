@@ -351,7 +351,7 @@ const roomSign = computed(() => (isHq.value ? "HQ Workspace" : `${currentRoom.va
             >
               <div class="flex min-w-0 items-start gap-2">
                 <h4 class="min-w-0 flex-1 text-sm leading-snug font-semibold text-fg">{{ j.title }}</h4>
-                <StatusBadge :status="j.status" />
+                <StatusBadge :status="j.status" :outcome="lastRun(j)?.outcome ?? null" />
               </div>
               <div class="mt-2 flex min-w-0 items-center gap-1.5 text-xs text-muted">
                 <AgentAvatar :name="agentName(j.agent_id)" :slug="agentSlug(j.agent_id)" :size="20" />

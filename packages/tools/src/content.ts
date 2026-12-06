@@ -171,16 +171,18 @@ export const saveDraftTool = defineTool({
     let factSheet: { claim: string; value: string; source_url?: string; title?: string; published_at?: string; verified: boolean }[] | undefined;
     let pillar: "tech" | "general" | "money" | "trend" | undefined;
     let unverified: boolean | undefined;
+    let renderMode: "hyperframes" | "frames" | "static" | undefined;
     if (i.video) {
       const v = i.video === "last" ? ctx.renders.at(-1) : [...ctx.renders, ...ctx.attachments].find((f) => f.id === i.video && f.content_type.startsWith("video/"));
       if (!v) throw new ToolDenied(`unknown video "${i.video}": use the video_id that video_edit returned`);
       video = v.id;
       const rv = ctx.renders.find((r) => r.id === v.id);
-      const fallbackRender = [...ctx.renders].reverse().find((r) => r.fact_sheet?.length || r.pillar);
+      const fallbackRender = [...ctx.renders].reverse().find((r) => r.fact_sheet?.length || r.pillar || r.render_mode);
       if (rv?.fact_sheet?.length) factSheet = rv.fact_sheet;
       else if (fallbackRender?.fact_sheet?.length) factSheet = fallbackRender.fact_sheet;
       pillar = rv?.pillar ?? fallbackRender?.pillar;
       if (rv?.unverified ?? fallbackRender?.unverified) unverified = true;
+      renderMode = rv?.render_mode ?? fallbackRender?.render_mode;
     }
     const images = i.images?.length ? i.images : [];
     if (cover || video || images.length || i.placement || i.set_id || i.proposed_publish_at || i.first_comment) {
@@ -196,6 +198,7 @@ export const saveDraftTool = defineTool({
         ...(factSheet ? { fact_sheet: factSheet } : {}),
         ...(pillar ? { pillar } : {}),
         ...(unverified ? { unverified } : {}),
+        ...(renderMode ? { render_mode: renderMode } : {}),
       });
     }
     const problems = placementCheck({ platform: i.platform, kind: i.kind, title: i.title, body: i.body, meta });
@@ -401,7 +404,19 @@ export const saveScriptDraftTool = defineTool({
   async execute(i, ctx) {
     const p = pickProject(ctx, i.project);
     // Task 074 M3: model may never bypass fact rules with pasted: true; only owner override at approve time sets it.
-    const script = { ...i.script, pasted: false };
+    // 087-review H1: inherit format/theme from job.input (or explainer_request) when the model omitted them.
+    const ji = ctx.jobInput ?? {};
+    const jReq = ji.explainer_request && typeof ji.explainer_request === "object" ? (ji.explainer_request as Record<string, unknown>) : null;
+    const rawFmt = ji.format ?? jReq?.format;
+    const inheritedFormat = rawFmt === "short" || rawFmt === "story" ? rawFmt : undefined;
+    const rawThm = ji.theme ?? jReq?.theme;
+    const inheritedTheme = rawThm === "glow" || rawThm === "paper" || rawThm === "clean" ? rawThm : undefined;
+    const script = {
+      ...i.script,
+      format: i.script.format ?? inheritedFormat,
+      theme: i.script.theme ?? inheritedTheme,
+      pasted: false,
+    };
     const scriptRes = validateExplainerScript(script);
     if (!scriptRes.valid) {
       throw new ToolDenied(`Script validation failed: ${scriptRes.errors.join("; ")}`);
