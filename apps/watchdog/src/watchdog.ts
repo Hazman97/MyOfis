@@ -12,6 +12,7 @@ import {
   memoryAlertDue,
   parsePm2List,
   parseTranspilerCacheError,
+  portClashHint,
   parseWinMemory,
   redactString,
   selfHealDue,
@@ -370,13 +371,15 @@ export class WatchdogRunner {
       if (decision.kind === "down" || decision.kind === "crash_loop") {
         const label = decision.kind === "crash_loop" ? "crash loop" : "down";
         const restartSummary = Object.entries(restarts).map(([k, v]) => `${k}: ${v}`).join(", ") || "n/a";
-        const logBlock = errLogs
-          .filter((l) => !failingApps.length || failingApps.includes(l.name))
+        const shownLogs = errLogs.filter((l) => !failingApps.length || failingApps.includes(l.name));
+        const logBlock = shownLogs
           .map((l) => `--- ${l.name} (last 15 lines) ---\n${redactString(l.tail)}`)
           .join("\n\n");
+        const hint = portClashHint(shownLogs.map((l) => l.tail));
         const msg = [
           `🔴 MyOfis ${label}: ${failingLabel}`,
           `Restarts: ${restartSummary}`,
+          ...(hint ? [hint] : []),
           logBlock || "(no PM2 error log)",
         ].join("\n");
         await this.#sendTelegram(msg);

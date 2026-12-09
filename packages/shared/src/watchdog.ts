@@ -113,6 +113,19 @@ export function tailLines(text: string, n = 15): string {
 }
 
 /**
+ * Hint for a crash loop caused by a port clash: an old copy of the app (usually orphaned when the PM2 daemon
+ * crashed and resurrected itself) still holds the port, so `pm2 restart` cannot help. Null when no log tail
+ * shows EADDRINUSE.
+ */
+export function portClashHint(logTails: string[]): string | null {
+  if (!logTails.some((t) => /EADDRINUSE|address already in use/i.test(t))) return null;
+  return [
+    "Port dipegang proses lama (app yatim dari daemon PM2 yang crash); pm2 restart tak membantu.",
+    "Baiki (PowerShell admin): powershell -ExecutionPolicy Bypass -File C:\\Users\\Hazman\\pm2-startup.ps1",
+  ].join("\n");
+}
+
+/**
  * Match Bun's corrupt transpiler-cache error:
  * `SyntaxError: Export named 'probe' not found in module 'C:\...\video.ts'.`
  */

@@ -64,7 +64,7 @@ export interface BuiltinAgent {
   agent: AgentInput;
   /** Whether it needs a real LLM (seeded onto the first configured real provider). */
   needsLlm: boolean;
-  /** Optional preferred provider slug when seeding (e.g. `canopy-ai` for personal photos). */
+  /** Optional preferred provider slug when seeding (e.g. a private endpoint for personal photos). */
   preferredProvider?: string;
   /** Schedules created together with the agent (seeded disabled; the owner turns them on). */
   schedules?: (agentId: string) => ScheduleInput[];
@@ -129,5 +129,5 @@ export const BUILTIN_AGENTS: BuiltinAgent[] = [
   { agent: notulisAgent, needsLlm: true },
   { agent: socialManagerAgent, needsLlm: true, schedules: (id) => [socialManagerSchedule(id)] },
   { agent: setiausahaAgent("mock", "mock-default"), needsLlm: true, schedules: (id) => [setiausahaSchedule(id)] },
-  { agent: photoPickerAgent, needsLlm: true, preferredProvider: "canopy-ai" },
+  { agent: photoPickerAgent, needsLlm: true },
 ];

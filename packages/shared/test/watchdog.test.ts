@@ -4,12 +4,26 @@ import {
   assess,
   healthItems,
   parseTranspilerCacheError,
+  portClashHint,
   selfHealDue,
   sourceExportsName,
   tailLines,
   type HealthSnapshotInput,
   type WatchdogSample,
 } from "../src/watchdog.ts";
+
+describe("portClashHint", () => {
+  test("points at pm2-startup.ps1 when a log shows EADDRINUSE", () => {
+    const tail = 'error: Failed to start server. Is port 8788 in use?\n syscall: "listen",\n    code: "EADDRINUSE"';
+    const hint = portClashHint(["other", tail]);
+    expect(hint).toContain("pm2-startup.ps1");
+    expect(hint).toContain("yatim");
+  });
+  test("null for other crashes", () => {
+    expect(portClashHint(["TypeError: x is undefined"])).toBeNull();
+    expect(portClashHint([])).toBeNull();
+  });
+});
 
 const T0 = Date.parse("2026-12-04T04:00:00Z");
 const min = (n: number) => T0 + n * 60_000;
