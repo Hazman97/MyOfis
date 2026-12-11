@@ -26,52 +26,53 @@ const FIGURE_COMPONENTS: Record<FigureComponentName, Component> = {
 </script>
 
 <template>
-  <div class="space-y-6">
+  <div class="space-y-7">
     <template v-for="(block, idx) in blocks" :key="idx">
       <!-- Hook -->
       <section
         v-if="block.type === 'hook'"
         :id="`blk-${idx}`"
-        class="rounded-2xl border border-accent/30 bg-accent-soft/50 p-5 sm:p-6"
+        class="rounded-2xl border border-accent/30 bg-accent-soft/50 p-5 sm:p-7"
       >
-        <div class="sign mb-2 text-[11px] text-accent">SOALAN PEMBUKA</div>
-        <p class="text-lg font-semibold leading-snug text-fg sm:text-xl">{{ block.text }}</p>
+        <div class="sign mb-2.5 text-[11px] text-accent">SOALAN PEMBUKA</div>
+        <p class="text-lg font-semibold leading-relaxed text-fg sm:text-xl">{{ block.text }}</p>
       </section>
 
       <!-- Analogy -->
       <section
         v-else-if="block.type === 'analogy'"
         :id="`blk-${idx}`"
-        class="card border-info/30 bg-info-soft/40 p-4 sm:p-5 space-y-2"
+        class="card border-info/30 bg-info-soft/35 p-5 sm:p-6 space-y-2.5"
       >
         <div class="flex items-center gap-2 text-info font-semibold text-sm">
           <Lightbulb :size="18" class="shrink-0" />
           <span>Analogi: {{ block.title }}</span>
         </div>
-        <div class="learn-md text-sm leading-relaxed text-fg" v-html="renderMarkdown(block.text)" />
+        <div class="learn-md text-sm sm:text-[15px] leading-7 text-fg" v-html="renderMarkdown(block.text)" />
       </section>
 
       <!-- Text (rendered via safe renderMarkdown) -->
       <section
         v-else-if="block.type === 'text'"
         :id="`blk-${idx}`"
-        class="space-y-2.5"
+        class="card p-5 sm:p-6 space-y-3"
       >
-        <h2 v-if="block.heading" class="text-lg font-bold tracking-tight text-fg">{{ block.heading }}</h2>
-        <div class="learn-md text-sm sm:text-base leading-relaxed text-fg" v-html="renderMarkdown(block.md)" />
+        <h2 v-if="block.heading" class="text-lg font-bold tracking-tight text-fg sm:text-xl">{{ block.heading }}</h2>
+        <div class="learn-md text-sm sm:text-[15px] leading-7 text-fg" v-html="renderMarkdown(block.md)" />
       </section>
 
       <!-- Interactive Figure / Animation -->
       <section
         v-else-if="block.type === 'figure'"
         :id="`blk-${idx}`"
-        class="space-y-2"
+        class="card overflow-hidden p-4 sm:p-5 space-y-3"
       >
+        <div class="sign text-[11px] text-accent">INFOGRAFIK INTERAKTIF</div>
         <component
           :is="FIGURE_COMPONENTS[block.component]"
           v-bind="block.props ?? {}"
         />
-        <p class="text-xs leading-relaxed text-muted">{{ block.caption }}</p>
+        <p class="rounded-lg bg-surface-2/60 px-3.5 py-2 text-xs leading-relaxed text-muted">{{ block.caption }}</p>
       </section>
 
       <!-- Table -->
@@ -228,21 +229,30 @@ const FIGURE_COMPONENTS: Record<FigureComponentName, Component> = {
 
 <style scoped>
 .learn-md :deep(p) {
-  margin-bottom: 0.65rem;
+  margin-bottom: 0.75rem;
 }
 .learn-md :deep(p:last-child) {
   margin-bottom: 0;
 }
 .learn-md :deep(ul) {
   list-style: disc;
-  padding-left: 1.25rem;
-  margin-bottom: 0.65rem;
+  padding-left: 1.35rem;
+  margin-bottom: 0.75rem;
 }
 .learn-md :deep(li) {
-  margin-bottom: 0.35rem;
+  margin-bottom: 0.45rem;
 }
 .learn-md :deep(strong) {
   font-weight: 700;
   color: var(--fg);
+}
+.learn-md :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.84em;
+  padding: 0.12rem 0.4rem;
+  border-radius: 0.375rem;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--accent);
 }
 </style>

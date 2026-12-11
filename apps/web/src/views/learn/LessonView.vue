@@ -103,9 +103,9 @@ function onQuizGraded(score: number, total: number) {
     </div>
 
     <!-- Main 2-column layout on desktop, stacked on mobile -->
-    <div class="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+    <div class="grid grid-cols-1 gap-7 lg:grid-cols-[minmax(0,1fr)_340px]">
       <!-- Left: Lesson content -->
-      <article class="min-w-0 space-y-6">
+      <article class="min-w-0 space-y-7">
         <!-- Title Header -->
         <header class="card p-5 sm:p-6 space-y-2.5">
           <div class="flex flex-wrap items-center gap-2 text-xs text-muted">

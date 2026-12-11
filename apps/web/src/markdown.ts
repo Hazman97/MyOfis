@@ -15,7 +15,9 @@ export function escapeHtml(str: string): string {
 }
 
 export function formatInline(text: string): string {
-  return text.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  return text
+    .replace(/`([^`\n]+?)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
 }
 
 function splitTableRow(line: string): string[] {

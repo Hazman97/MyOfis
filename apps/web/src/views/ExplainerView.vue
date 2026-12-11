@@ -402,21 +402,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto max-w-4xl space-y-6 pb-10 overflow-x-hidden">
+  <div class="mx-auto max-w-5xl space-y-7 pb-12 overflow-x-hidden">
     <!-- Header -->
-    <header class="flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0">
-        <div class="flex items-center gap-2">
-          <Film class="h-5 w-5 text-accent shrink-0" />
-          <h1 class="text-xl font-semibold tracking-tight text-fg">Video Infografik</h1>
+    <header class="card p-5 sm:p-6 flex flex-wrap items-start justify-between gap-4">
+      <div class="min-w-0 space-y-1.5">
+        <div class="flex items-center gap-2 text-accent">
+          <Film class="h-5 w-5 shrink-0" />
+          <span class="sign text-xs">VIDEO INFOGRAFIK · STUDIO</span>
         </div>
-        <p class="mt-1 text-sm text-muted">
+        <h1 class="text-2xl font-bold tracking-tight text-fg sm:text-3xl">Video Infografik</h1>
+        <p class="max-w-2xl text-sm leading-relaxed text-muted">
           Buat video infografik dari hasil research yang disemak fakta, atau biar Cikgu Tech cari topik sendiri.
         </p>
       </div>
       <button
         type="button"
-        class="inline-flex min-h-10.5 items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-sm font-medium text-fg hover:bg-surface-2 transition-colors"
+        class="btn btn-ghost min-h-11 shrink-0 border border-line"
         :disabled="loadingList"
         @click="loadRequests()"
       >
@@ -436,10 +437,13 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- CARD 1: Prompt research -->
-    <section class="rounded-2xl border border-line bg-surface p-4 sm:p-5 space-y-4">
-      <div class="flex items-center justify-between gap-2">
-        <h2 class="text-base font-semibold text-fg">1. Prompt research</h2>
-        <span class="rounded-full bg-accent-soft px-2.5 py-0.5 text-xs font-medium text-accent">Cara utama</span>
+    <section class="card p-5 sm:p-6 space-y-5">
+      <div class="flex items-center justify-between gap-2 border-b border-line pb-3">
+        <div>
+          <div class="sign text-[11px] text-accent">LANGKAH 1</div>
+          <h2 class="text-base font-bold text-fg sm:text-lg">Prompt research</h2>
+        </div>
+        <span class="chip border-accent/40 bg-accent-soft text-accent text-xs font-medium">Cara utama</span>
       </div>
 
       <div class="space-y-3">
@@ -522,8 +526,11 @@ onBeforeUnmount(() => {
     </section>
 
     <!-- CARD 2: Tampal hasil research -->
-    <section class="rounded-2xl border border-line bg-surface p-4 sm:p-5 space-y-4">
-      <h2 class="text-base font-semibold text-fg">2. Tampal hasil research</h2>
+    <section class="card p-5 sm:p-6 space-y-5">
+      <div class="border-b border-line pb-3">
+        <div class="sign text-[11px] text-accent">LANGKAH 2</div>
+        <h2 class="text-base font-bold text-fg sm:text-lg">Tampal hasil research</h2>
+      </div>
 
       <div>
         <label class="sr-only" for="exp-paste-json">Hasil research JSON</label>
@@ -532,11 +539,11 @@ onBeforeUnmount(() => {
           v-model="pasteText"
           rows="7"
           placeholder="Tampal blok JSON jawapan dari Gemini / ChatGPT / Perplexity di sini..."
-          class="w-full rounded-xl border border-line bg-surface-2 p-3.5 text-sm font-mono text-fg placeholder:text-muted focus:border-accent focus:outline-none"
+          class="w-full rounded-xl border border-line bg-surface-2 p-4 text-sm font-mono leading-relaxed text-fg placeholder:text-muted focus:border-accent focus:outline-none"
         />
       </div>
 
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         <div>
           <label class="block text-xs font-medium text-muted mb-1" for="exp-imp-format">Format</label>
           <select
@@ -823,7 +830,7 @@ onBeforeUnmount(() => {
       <article
         v-for="item in requests"
         :key="item.job_id"
-        class="rounded-2xl border border-line bg-surface p-4 sm:p-5 space-y-4"
+        class="card p-5 sm:p-6 space-y-5"
       >
         <!-- Card header -->
         <div class="flex flex-wrap items-start justify-between gap-2">
@@ -878,39 +885,44 @@ onBeforeUnmount(() => {
         <!-- SCRIPT REVIEW INLINE -->
         <div
           v-if="item.step === 'script_review' && item.script_draft"
-          class="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5 sm:p-4"
+          class="space-y-4 rounded-xl border border-line bg-surface-2/60 p-4 sm:p-5"
         >
-          <div class="text-xs font-semibold uppercase tracking-wide text-muted">Semak skrip</div>
+          <div class="sign text-[11px] text-accent">SEMAK SKRIP</div>
 
           <!-- Scenes -->
-          <div v-if="item.script_draft.meta?.script" class="space-y-2 text-sm">
-            <div v-if="item.script_draft.meta.script.hook" class="rounded-lg bg-surface p-2.5 border border-line/60">
-              <div class="text-[11px] font-semibold uppercase text-accent">Hook (3s pertama)</div>
-              <p class="mt-0.5 text-fg wrap-break-word">{{ item.script_draft.meta.script.hook }}</p>
+          <div v-if="item.script_draft.meta?.script" class="space-y-3 text-sm">
+            <div v-if="item.script_draft.meta.script.hook" class="rounded-xl border border-accent/30 bg-accent-soft/40 p-3.5 space-y-1">
+              <div class="sign text-[11px] text-accent">Hook (3s pertama)</div>
+              <p class="font-medium leading-relaxed text-fg wrap-break-word">{{ item.script_draft.meta.script.hook }}</p>
             </div>
 
             <div
               v-for="(sc, sIdx) in item.script_draft.meta.script.scenes"
               :key="sc.id || sIdx"
-              class="rounded-lg bg-surface p-2.5 border border-line/60 space-y-1"
+              class="rounded-xl bg-surface p-3.5 border border-line space-y-2"
             >
-              <div class="flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold text-muted">
-                <span>Babak {{ sIdx + 1 }}</span>
-                <span v-if="sc.on_screen" class="text-accent">{{ sc.on_screen }}</span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="inline-flex items-center gap-2 text-xs font-semibold text-fg">
+                  <span class="flex size-6 shrink-0 items-center justify-center rounded-full bg-accent-soft font-mono text-xs font-bold text-accent">
+                    {{ sIdx + 1 }}
+                  </span>
+                  <span>Babak {{ sIdx + 1 }}</span>
+                </span>
+                <span v-if="sc.on_screen" class="chip border-accent/30 bg-accent-soft text-accent text-xs font-medium">{{ sc.on_screen }}</span>
               </div>
-              <p class="text-fg wrap-break-word">{{ sc.narration }}</p>
+              <p class="leading-relaxed text-fg wrap-break-word">{{ sc.narration }}</p>
             </div>
 
-            <div v-if="item.script_draft.meta.script.outro" class="rounded-lg bg-surface p-2.5 border border-line/60">
-              <div class="text-[11px] font-semibold uppercase text-muted">Penutup</div>
-              <p class="mt-0.5 text-fg wrap-break-word">{{ item.script_draft.meta.script.outro }}</p>
+            <div v-if="item.script_draft.meta.script.outro" class="rounded-xl bg-surface p-3.5 border border-line space-y-1">
+              <div class="sign text-[11px] text-muted">Penutup</div>
+              <p class="leading-relaxed text-fg wrap-break-word">{{ item.script_draft.meta.script.outro }}</p>
             </div>
           </div>
 
           <!-- Caption -->
-          <div class="rounded-lg bg-surface p-2.5 border border-line/60 text-xs space-y-1">
-            <div class="font-semibold text-muted">Kapsyen</div>
-            <p class="whitespace-pre-wrap text-fg wrap-break-word">
+          <div class="rounded-xl bg-surface p-3.5 border border-line text-sm space-y-1.5">
+            <div class="sign text-[11px] text-muted">Kapsyen</div>
+            <p class="whitespace-pre-wrap leading-relaxed text-fg wrap-break-word">
               {{ item.script_draft.meta?.caption || item.script_draft.body }}
             </p>
           </div>
