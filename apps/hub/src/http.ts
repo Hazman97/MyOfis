@@ -54,6 +54,9 @@ import {
   ExternalActivityInput,
   freshFetch,
   validateNumbersInFactSheet,
+  MAX_LEARN_STATE_BYTES,
+  emptyLearnState,
+  parseLearnState,
 } from "@agent-office/shared";
 import { BUTTON_ONLY_TOOLS, TOOL_REGISTRY } from "@agent-office/tools";
 import { DiskUsage } from "./diskUsage.ts";
@@ -1796,6 +1799,48 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const body = z.object({ enabled: z.boolean() }).parse(await c.req.json());
     const enabled = hub.canary.setEnabled(body.enabled);
     return c.json({ enabled });
+  });
+
+  // ---- Task 090: Belajar (learning state in settings table under learn:<userId>, owner only)
+  api.get("/learn/state", ownerOnly, (c) => {
+    const me = c.get("me");
+    const key = `learn:${me.user_id}`;
+    const row = db.select().from(settings).where(eq(settings.key, key)).get();
+    if (!row) return c.json({ state: emptyLearnState() });
+    try {
+      return c.json({ state: parseLearnState(row.value) });
+    } catch {
+      return c.json({ state: emptyLearnState() });
+    }
+  });
+  api.put("/learn/state", ownerOnly, async (c) => {
+    const cl = Number(c.req.header("content-length") ?? "0");
+    if (Number.isFinite(cl) && cl > MAX_LEARN_STATE_BYTES) {
+      return c.json({ error: "Payload terlalu besar (had 512 KB)." }, 413);
+    }
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_LEARN_STATE_BYTES) {
+      return c.json({ error: "Payload terlalu besar (had 512 KB)." }, 413);
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      return c.json({ error: "JSON tidak sah." }, 400);
+    }
+    let validated;
+    try {
+      validated = parseLearnState(parsedJson);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Format data belajar tidak sah." }, 400);
+    }
+    const me = c.get("me");
+    const key = `learn:${me.user_id}`;
+    db.insert(settings)
+      .values({ key, value: validated })
+      .onConflictDoUpdate({ target: settings.key, set: { value: validated } })
+      .run();
+    return c.json({ state: validated });
   });
 
   // ---- Task 071: the owner's own WhatsApp (bot number → owner's phone; owner only, never groups or Status)

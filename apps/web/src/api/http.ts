@@ -14,6 +14,7 @@ import type {
   HdTarget,
   ImageGenSettings,
   ImageGenSizeId,
+  LearnState,
   LogEntry,
   McpServerPublic,
   Platform,
@@ -675,6 +676,8 @@ export const api = {
   photoRequests: () => request<{ requests: PhotoRequestItem[] }>("/photos/requests"),
   photoOpenFolder: (jobId: string) =>
     request<{ ok: true; opened: string }>(`/photos/requests/${encodeURIComponent(jobId)}/open-folder`, { method: "POST" }),
+  getLearnState: () => request<{ state: LearnState }>("/learn/state"),
+  putLearnState: (state: LearnState) => request<{ state: LearnState }>("/learn/state", { method: "PUT", body: state }),
   explainerStart: (body: {
     topic?: string;
     trending?: boolean;

@@ -43,3 +43,5 @@ export * from "./watchdog.ts";
 export * from "./watchdogMemory.ts";
 export * from "./services.ts";
 export * from "./photos.ts";
+export * from "./subnet.ts";
+export * from "./learn.ts";

@@ -137,6 +137,22 @@ the selling/customer items move to the end. Do the items **in this order**, one 
 
 **CHECKPOINT H**: stop.
 
+## Stage 9: Belajar · Network (owner's learning page, plan in docs/learn/network-roadmap.md) — added 2026-12-10
+One task at a time; **stop after each one** for Claude's review (every lesson's facts are checked). Order:
+1. `090-learn-network-foundation.md`
+2. `091-learn-network-level1.md`
+3. `092-learn-network-level2.md`
+4. `096-learn-noc-tickets.md`
+5. `099-learn-reminders-goals.md`
+6. `100-learn-ai-tutor.md`
+7. `093-learn-network-switching-routing.md`
+8. `094-learn-network-wireless-security.md`
+9. `095-learn-network-advanced-career.md`
+10. `097-learn-placement-mock-exam.md`
+11. `098-learn-malaysia-vendors-linux.md`
+12. `101-learn-glossary-posters-headers.md`
+13. `102-learn-videos-hardware-lab.md`
+
 ## Later (not queued yet)
 - The 032 nit (very short looped clips over 80).
 - The older queue, 028–036.
