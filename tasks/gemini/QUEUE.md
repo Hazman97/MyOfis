@@ -153,6 +153,14 @@ One task at a time; **stop after each one** for Claude's review (every lesson's 
 12. `101-learn-glossary-posters-headers.md`
 13. `102-learn-videos-hardware-lab.md`
 
+## Stage 10: Photobooth (owner's photobooth business, logic in apps/hub/src/booth.ts) — added 2026-12-22
+Look-only task; screenshots required (preview hub + `apps/web/scripts/seed-booth-preview.ts`).
+1. `103-photobooth-page-polish.md`
+2. `104-photobooth-share-code.md` (find a guest's photo by share code, full-print download) — **done first**
+   (2026-12-22, reviewed); 103 now keeps 104's UI and carries two fixes from that review.
+3. `105-photobooth-event-style.md` (event style, date, hashtag, guest designs; carries two fixes from the 103 review).
+   Handoff goes through `tasks/handoff/` in the photobooth repo.
+
 ## Later (not queued yet)
 - The 032 nit (very short looped clips over 80).
 - The older queue, 028–036.

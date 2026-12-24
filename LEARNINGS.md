@@ -130,3 +130,14 @@ SEBELUM TAMBAH: search entries bawah untuk root cause yang sama. Kalau ada, upda
   - PC berat tiba-tiba: semak `Get-Process | Sort CPU -Desc` dan `% Processor Time` sebelum salahkan Defender.
 🔗 **Ref:** tasks/gemini/SUPERVISOR.md (peraturan skrip browser), apps/web/scripts/shots.mjs, apps/web/scripts/office-shot.mjs
 🏷️ **Status:** active
+
+## [2026-12-22] [infra] [high] — `git worktree remove --force` padam isi `node_modules` repo utama melalui junction
+❌ **Silap:** buat git worktree (salinan HEAD bersih untuk semak test) dan sambung `node_modules` worktree ke `node_modules` repo utama guna junction Windows (`mklink /J`). Lepas tu `git worktree remove --force` → isi `node_modules` repo utama (root, `apps/hub`, `packages/*`) habis terpadam.
+🔍 **Root cause:** kat Windows, `git worktree remove --force` masuk ke dalam junction dan padam fail sasaran, bukan setakat buang link. Junction nampak macam folder biasa kepada git.
+✅ **Fix:** `bun install --frozen-lockfile` kat root repo utama (pasang semula ikut lockfile), kemudian `bun run typecheck` + test untuk sahkan.
+📌 **Elak lagi:**
+  - jangan sekali-kali junction/symlink `node_modules` (atau folder lain repo utama) ke dalam worktree; jalankan `bun install` sendiri dalam worktree, atau guna `git stash` untuk semak HEAD bersih;
+  - sebelum buang worktree: buang junction dulu dengan `cmd /c rmdir <junction>` (buang link sahaja), baru `git worktree remove`;
+  - jangan guna `--force` pada worktree yang ada link ke luar.
+🔗 **Ref:** sesi Photobooth/BoothLink (task 103), `bun.lock`
+🏷️ **Status:** active
