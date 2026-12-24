@@ -14,7 +14,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { createLogoutGuard, createWaRateLimiter, normJid } from "./workerLogic.mjs";
+import { createLogoutGuard, createReplyGate, createWaRateLimiter, normJid } from "./workerLogic.mjs";
 import makeWASocket, {
   Browsers,
   BufferJSON,
@@ -32,6 +32,15 @@ if (!AUTH_DIR) {
 const AUTH_KEY = process.env.WA_AUTH_KEY
   ? createHash("sha256").update(process.env.WA_AUTH_KEY).digest()
   : null;
+
+/**
+ * Photobooth mode (its own number, session folder and process; started by the hub, apps/hub/src/boothShare.ts).
+ * Reads the text of one-to-one chats and answers them. `reply` refuses any chat that has not written in the last
+ * 24 hours, so this number can never message a guest first; every Kutipan/071 command is refused.
+ */
+const BOOTH = process.env.WA_BOOTH === "1";
+const BOOTH_CMDS = new Set(["start", "pair", "qr", "reply", "logout", "stop"]);
+const replyGate = createReplyGate({});
 
 /** Only one-to-one user chats. Never groups, broadcast lists, Status (status@broadcast), channels or LIDs. */
 const USER_JID = /^\d{6,15}@s\.whatsapp\.net$/;
@@ -189,7 +198,9 @@ function clearAuthKeepRateLimit() {
 
 function setState(next, extra = {}) {
   state = next;
-  out({ event: "state", state, me: me ? mask(me) : null, ...extra });
+  // the booth's own number goes to the hub in full: the tablet needs it for the guest's chat link
+  const number = BOOTH && me ? { number: me.replace(/@.*/, "") } : {};
+  out({ event: "state", state, me: me ? mask(me) : null, ...number, ...extra });
 }
 
 const logoutGuard = createLogoutGuard({
@@ -244,6 +255,15 @@ async function handleIncoming(m) {
   if (!m || !m.key || m.key.fromMe) return;
   const remote = normJid(m.key.remoteJid);
   if (!remote || remote === "status@broadcast" || remote.endsWith("@newsletter")) return;
+
+  if (BOOTH) {
+    if (!USER_JID.test(remote) && !LID_JID.test(remote)) return;
+    const c = m.message?.ephemeralMessage?.message ?? m.message ?? {};
+    const text = String(c.conversation || c.extendedTextMessage?.text || "").slice(0, 500);
+    // reactions, receipts and photos are not requests; a flood from one chat is dropped here
+    if (text.trim() && replyGate.inbound(remote, Date.now())) out({ event: "booth_message", chat: remote, text });
+    return;
+  }
 
   const isGroup = GROUP_JID.test(remote);
   let senderJid = "";
@@ -374,6 +394,9 @@ async function connect() {
 }
 
 async function handle(req) {
+  if (BOOTH ? !BOOTH_CMDS.has(req.cmd) : req.cmd === "reply") {
+    return { ok: false, error: `refused: ${req.cmd} in this mode` };
+  }
   switch (req.cmd) {
     case "start":
       if (!sock) await connect();
@@ -423,6 +446,19 @@ async function handle(req) {
       const sent = await sock.sendMessage(to, content);
       log(`sent ${req.kind} to ${mask(to)}`);
       return { ok: true, message_id: sent?.key?.id ?? null };
+    }
+    case "reply": {
+      const to = normJid(req.to);
+      if (!USER_JID.test(to) && !LID_JID.test(to)) return { ok: false, error: "refused: only one-to-one user chats" };
+      if (state !== "open" || !sock) return { ok: false, error: `not connected (${state})` };
+      const ok = replyGate.take(to, Date.now());
+      if (!ok.ok) return ok;
+      const wait = Math.max(0, lastSendAt + 1_500 + Math.floor(Math.random() * 1_500) - Date.now());
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      lastSendAt = Date.now();
+      const text = String(req.text ?? "");
+      await sock.sendMessage(to, req.image_path ? { image: { url: req.image_path }, caption: text, mimetype: "image/jpeg" } : { text });
+      return { ok: true };
     }
     case "set_allowlist": {
       allowedGroups.clear();

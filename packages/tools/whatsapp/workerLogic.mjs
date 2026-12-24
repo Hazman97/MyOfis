@@ -142,3 +142,38 @@ export function createLogoutGuard({ onLoggedOut }) {
     },
   };
 }
+
+/**
+ * Photobooth bot: who may be answered, and how often. A chat can only be answered within `windowMs` of its own
+ * last message, so the bot can never write first. Memory only: chats are forgotten when the window passes.
+ */
+export function createReplyGate({ windowMs = 24 * 3_600_000, perChatPerHour = 12, inboundPerHour = 30, perHour = 400 }) {
+  const chats = new Map(); // chat -> { last, in: number[], out: number[] }
+  let sent = [];
+  const recent = (list, now) => list.filter((t) => t > now - 3_600_000);
+  return {
+    /** The guest wrote. False when this chat is flooding and should be ignored. */
+    inbound(chat, now) {
+      for (const [k, c] of chats) if (now - c.last > windowMs) chats.delete(k);
+      const c = chats.get(chat) ?? { last: 0, in: [], out: [] };
+      c.last = now;
+      c.in = recent(c.in, now);
+      chats.set(chat, c);
+      if (c.in.length >= inboundPerHour) return false;
+      c.in.push(now);
+      return true;
+    },
+    /** May we answer now? Counts the answer when allowed. */
+    take(chat, now) {
+      const c = chats.get(chat);
+      if (!c || now - c.last > windowMs) return { ok: false, error: "refused: this chat has not written in the last 24 hours" };
+      c.out = recent(c.out, now);
+      sent = recent(sent, now);
+      if (c.out.length >= perChatPerHour) return { ok: false, error: "rate limit: too many answers to this chat" };
+      if (sent.length >= perHour) return { ok: false, error: "rate limit: too many answers this hour" };
+      c.out.push(now);
+      sent.push(now);
+      return { ok: true };
+    },
+  };
+}

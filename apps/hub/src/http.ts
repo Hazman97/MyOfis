@@ -70,6 +70,8 @@ import { searchWeb } from "./websearch.ts";
 import { importExplainerResearch, listExplainerRequests, previewExplainerMotion, retryExplainerRequest, startExplainerRequest } from "./explainerRequests.ts";
 import { listPhotoFolders, listPhotoRequests, openPhotoRequestFolder, startPhotoPickRequest } from "./photoRequests.ts";
 import { fileResponse } from "./uploads.ts";
+import { SHARE_PAGE_HEADERS, renderSharePage } from "./boothShare.ts";
+import { MAX_ASSET_BYTES, MAX_FULL_PHOTO_BYTES, boothActionSchema, boothLogsSchema, boothSyncSchema } from "./booth.ts";
 import { imageGenSettings, publicHdSettings } from "./integrations.ts";
 import { PublicHdError } from "./publicHd.ts";
 import { renderPublicHdHtml } from "./publicHdPage.ts";
@@ -151,6 +153,8 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   const app = new Hono();
   const publicOrigin = new URL(config.publicBaseUrl).origin;
   const pairLimit = limiter(20, 60_000);
+  const boothPairLimit = limiter(20, 60_000);
+  const sharePageLimit = limiter(1200, 60_000);
   const members = new Members(hub);
   const rooms = new Rooms(hub);
   const disk = new DiskUsage(db, config);
@@ -409,6 +413,54 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     const key = `artifacts/${runId}/${name}`;
     await hub.storage.put(key, data);
     return c.json({ path: key }, 201);
+  });
+
+  // ---------------------------------------------------------------- photobooth tablets
+  // The booth app's own routes: its bearer token, not the owner session (see booth.ts).
+  // Registered on `app`, BEFORE `app.route("/api", api)`. Behind Cloudflare Access the tablet
+  // also sends a Service Token (the same "Runners" Service Auth policy).
+
+  app.post("/api/booth/pair", async (c) => {
+    if (!boothPairLimit()) throw new HttpError(429, "Terlalu banyak cubaan pairing, tunggu seminit");
+    const body = z.object({ code: z.string().min(4).max(20), name: z.string().min(1).max(80), protocol: z.number().int().optional() }).parse(await c.req.json());
+    return c.json(hub.booth.pair(body.code, body.name));
+  });
+
+  app.post("/api/booth/sync", async (c) => {
+    const booth = hub.booth.authenticate(c.req.header("authorization"));
+    const len = Number(c.req.header("content-length") ?? 0);
+    if (len > 512 * 1024) throw new HttpError(400, "sync body too large");
+    const raw = await c.req.text();
+    if (raw.length > 512 * 1024) throw new HttpError(400, "sync body too large");
+    return c.json(hub.booth.sync(booth, boothSyncSchema.parse(JSON.parse(raw))));
+  });
+
+  app.post("/api/booth/photos", async (c) => {
+    const booth = hub.booth.authenticate(c.req.header("authorization"));
+    const full = c.req.query("kind") === "full";
+    const len = Number(c.req.header("content-length") ?? 0);
+    if (len > (full ? MAX_FULL_PHOTO_BYTES : 2 * 1024 * 1024)) {
+      throw new HttpError(400, full ? "gambar penuh melebihi 12 MB" : "gambar melebihi 2 MB");
+    }
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    return c.json(hub.booth.savePhoto(booth, c.req.query(), bytes), 201);
+  });
+
+  // errors and problem reports from the tablet
+  app.post("/api/booth/logs", async (c) => {
+    const booth = hub.booth.authenticate(c.req.header("authorization"));
+    const len = Number(c.req.header("content-length") ?? 0);
+    if (len > 1024 * 1024) throw new HttpError(400, "log body too large");
+    const raw = await c.req.text();
+    if (raw.length > 1024 * 1024) throw new HttpError(400, "log body too large");
+    return c.json(hub.booth.saveLogs(booth, boothLogsSchema.parse(JSON.parse(raw))));
+  });
+
+  // a background or print frame the owner uploaded for this booth
+  app.get("/api/booth/assets/:file", (c) => {
+    const booth = hub.booth.authenticate(c.req.header("authorization"));
+    const f = hub.booth.assetFile(booth, c.req.param("file"));
+    return fileResponse(f.file, f.type, c.req.header("range"), { "cache-control": "private, no-store" });
   });
 
   /** session_search for runners: authenticated with the runner token, scoped to the run's agent unless asked otherwise. */
@@ -791,7 +843,7 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
   api.use("*", assistantGuard);
   const W = (c: Context<{ Variables: { me: Identity } }>) => c.get("me").workspace_id;
   const memberOf = (c: Context<{ Variables: { me: Identity } }>) => c.get("me").role !== "owner";
-  for (const path of ["/settings/pause", "/settings/integrations", "/settings/integrations/*", "/backups", "/backups/*", "/skills/catalog", "/skills/catalog/*", "/proposals", "/proposals/*", "/system", "/system/*", "/services", "/services/*", "/storage", "/storage/*", "/runners", "/runners/*", "/opencut", "/members", "/members/*", "/rooms/:id", "/rooms/:id/*", "/agents/:id/move", "/projects/:id/move"]) {
+  for (const path of ["/settings/pause", "/settings/integrations", "/settings/integrations/*", "/backups", "/backups/*", "/skills/catalog", "/skills/catalog/*", "/proposals", "/proposals/*", "/system", "/system/*", "/services", "/services/*", "/storage", "/storage/*", "/runners", "/runners/*", "/booths", "/booths/*", "/opencut", "/members", "/members/*", "/rooms/:id", "/rooms/:id/*", "/agents/:id/move", "/projects/:id/move"]) {
     api.use(path, ownerOnly);
   }
 
@@ -2186,6 +2238,61 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
     return c.json({ ok: true });
   });
 
+  // photobooth tablets (owner only; the tablet's own routes are /api/booth/* above)
+  api.get("/booths", (c) => c.json({ booths: hub.booth.list(W(c)) }));
+  api.post("/booths/pairing-code", (c) => c.json(hub.booth.createPairingCode(W(c))));
+  api.get("/booths/pairing-code/:code", (c) => c.json(hub.booth.pairingState(W(c), c.req.param("code"))));
+  // how guests get their photo (web link, WhatsApp): see boothShare.ts
+  api.get("/booths/guest-delivery", (c) => c.json(hub.boothShare.view()));
+  api.put("/booths/guest-delivery", async (c) => c.json(await hub.boothShare.update(await c.req.json())));
+  api.post("/booths/guest-delivery/whatsapp/link", async (c) => c.json(await hub.boothShare.link()));
+  api.post("/booths/guest-delivery/whatsapp/unlink", async (c) => c.json(await hub.boothShare.unlink()));
+  api.get("/booths/:id", (c) => c.json(hub.booth.detail(W(c), c.req.param("id"))));
+  api.get("/booths/share/:code", (c) => c.json({ photo: hub.booth.photoByCode(W(c), c.req.param("code")) }));
+  api.get("/booths/:id/photos", (c) =>
+    c.json({
+      photos: hub.booth.photos(W(c), c.req.param("id"), {
+        limit: intParam(c.req.query("limit"), 48, 200) || 48,
+        before: c.req.query("before") || undefined,
+        eventId: c.req.query("event") || undefined,
+      }),
+    }),
+  );
+  api.put("/booths/:id/settings", async (c) => {
+    const body = z.object({ settings: z.record(z.string(), z.unknown()), baseRev: z.number().int().min(0) }).parse(await c.req.json());
+    return c.json(hub.booth.saveSettings(W(c), c.req.param("id"), body));
+  });
+  api.patch("/booths/:id", async (c) => {
+    const body = z.object({ name: z.string().trim().min(1).max(80) }).parse(await c.req.json());
+    hub.booth.rename(W(c), c.req.param("id"), body.name);
+    return c.json({ ok: true });
+  });
+  api.post("/booths/:id/actions", async (c) => {
+    return c.json(hub.booth.queueAction(W(c), c.req.param("id"), boothActionSchema.parse(await c.req.json())), 201);
+  });
+  api.get("/booths/:id/assets", (c) => c.json({ assets: hub.booth.assets(W(c), c.req.param("id")) }));
+  api.post("/booths/:id/assets", async (c) => {
+    if (Number(c.req.header("content-length") ?? 0) > MAX_ASSET_BYTES) throw new HttpError(400, "gambar melebihi 8 MB");
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    return c.json({ asset: hub.booth.addAsset(W(c), c.req.param("id"), c.req.query("name") ?? "", bytes) }, 201);
+  });
+  api.delete("/booths/:id/assets/:asset", (c) => {
+    hub.booth.removeAsset(W(c), c.req.param("id"), c.req.param("asset"));
+    return c.json({ ok: true });
+  });
+  api.get("/booths/:id/logs", (c) =>
+    c.json({ logs: hub.booth.logs(W(c), c.req.param("id"), { limit: intParam(c.req.query("limit"), 100, 500) || 100, all: c.req.query("all") === "1" }) }),
+  );
+  api.post("/booths/:id/logs/resolve", async (c) => {
+    const body = z.object({ ids: z.array(z.string().max(64)).max(500).optional() }).parse(await c.req.json());
+    hub.booth.resolveLogs(W(c), c.req.param("id"), body.ids);
+    return c.json({ ok: true });
+  });
+  api.delete("/booths/:id", (c) => {
+    hub.booth.remove(W(c), c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
   // runners (owner only: they are the owner's machines)
   api.get("/runners", (c) => c.json({ runners: db.select().from(runners).where(ne(runners.id, EXTERNAL_RUNNER_ID)).orderBy(runners.created_at).all().map(toRunner) }));
   api.post("/runners/pairing-code", (c) => {
@@ -2523,6 +2630,23 @@ export function createHttpApp(hub: Hub, auth: Authenticator, scheduler: Schedule
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
       "cache-control": "no-store",
+    });
+  });
+
+  // A guest's own photobooth print (no login; the key in the link is the secret). Behind Cloudflare Access only
+  // /foto gets its own Bypass application; see docs/photobooth.md.
+  app.get("/foto/:key", (c) => {
+    if (!sharePageLimit()) throw new HttpError(429, "Terlalu ramai serentak, cuba lagi sekejap");
+    const r = hub.boothShare.byKey(c.req.param("key"));
+    return c.html(renderSharePage(c.req.param("key"), r), r.status === "ready" ? 200 : r.status === "expired" ? 410 : 404, SHARE_PAGE_HEADERS);
+  });
+  app.get("/foto/:key/gambar.jpg", (c) => {
+    if (!sharePageLimit()) throw new HttpError(429, "Terlalu ramai serentak, cuba lagi sekejap");
+    const r = hub.boothShare.byKey(c.req.param("key"));
+    if (r.status !== "ready") return c.text("Not found", 404, SHARE_PAGE_HEADERS);
+    return fileResponse(r.file, "image/jpeg", c.req.header("range"), {
+      ...SHARE_PAGE_HEADERS,
+      ...(c.req.query("download") === "1" ? { "content-disposition": 'attachment; filename="photobooth.jpg"' } : {}),
     });
   });
 

@@ -582,6 +582,46 @@ export const api = {
   pairingCode: () => request<{ code: string; expires_at: string }>("/runners/pairing-code", { method: "POST" }),
   revokeRunner: (id: string) => request<{ ok: true }>(`/runners/${id}/revoke`, { method: "POST" }),
 
+  booths: () => request<{ booths: BoothSummary[] }>("/booths"),
+  booth: (id: string) => request<BoothDetail>(`/booths/${encodeURIComponent(id)}`),
+  boothDelivery: () => request<BoothDelivery>("/booths/guest-delivery"),
+  setBoothDelivery: (body: { web?: boolean; whatsapp?: boolean }) => request<BoothDelivery>("/booths/guest-delivery", { method: "PUT", body }),
+  linkBoothWhatsApp: () => request<BoothDelivery>("/booths/guest-delivery/whatsapp/link", { method: "POST" }),
+  unlinkBoothWhatsApp: () => request<BoothDelivery>("/booths/guest-delivery/whatsapp/unlink", { method: "POST" }),
+  boothPairingCode: () => request<{ code: string; expires_at: string }>("/booths/pairing-code", { method: "POST" }),
+  boothPairingState: (code: string) => request<{ used: boolean; booth_id: string | null }>(`/booths/pairing-code/${encodeURIComponent(code)}`),
+  boothPhotos: (id: string, opts: { before?: string; event?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (opts.before) q.set("before", opts.before);
+    if (opts.event) q.set("event", opts.event);
+    if (opts.limit) q.set("limit", String(opts.limit));
+    return request<{ photos: BoothPhoto[] }>(`/booths/${encodeURIComponent(id)}/photos${q.size ? `?${q}` : ""}`);
+  },
+  /** Finds a guest's photo by the code shown on the booth; dashes/spaces/case are ignored. 404 when unknown. */
+  boothPhotoByCode: (code: string) =>
+    request<{ photo: BoothPhoto & { booth_name: string } }>(`/booths/share/${encodeURIComponent(code)}`),
+  saveBoothSettings: (id: string, settings: BoothSettings, baseRev: number) =>
+    request<{ rev: number }>(`/booths/${encodeURIComponent(id)}/settings`, { method: "PUT", body: { settings, baseRev } }),
+  renameBooth: (id: string, name: string) => request<{ ok: true }>(`/booths/${encodeURIComponent(id)}`, { method: "PATCH", body: { name } }),
+  boothAction: (id: string, type: BoothActionType, args?: Record<string, string>) =>
+    request<BoothAction>(`/booths/${encodeURIComponent(id)}/actions`, { body: { type, ...(args ? { args } : {}) } }),
+  boothAssets: (id: string) => request<{ assets: BoothAsset[] }>(`/booths/${encodeURIComponent(id)}/assets`),
+  /** Background or print frame for a booth (raw body): PNG or JPEG, max 8 MB and 6000 px. */
+  uploadBoothAsset: async (id: string, file: File): Promise<BoothAsset> => {
+    const res = await fetch(`/api/booths/${encodeURIComponent(id)}/assets?name=${encodeURIComponent(file.name)}`, { method: "POST", body: file, headers: { "content-type": file.type || "application/octet-stream" }, credentials: "same-origin" });
+    const data = (await res.json().catch(() => ({}))) as { asset?: BoothAsset; error?: string };
+    if (res.status === 401) onUnauthorized();
+    if (!res.ok || !data.asset) throw new ApiError(res.status, data.error ?? res.statusText);
+    return data.asset;
+  },
+  removeBoothAsset: (id: string, assetId: string) =>
+    request<{ ok: true }>(`/booths/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`, { method: "DELETE" }),
+  boothLogs: (id: string, all = false) => request<{ logs: BoothLog[] }>(`/booths/${encodeURIComponent(id)}/logs${all ? "?all=1" : ""}`),
+  /** Without `ids`: every open entry. */
+  resolveBoothLogs: (id: string, ids?: string[]) =>
+    request<{ ok: true }>(`/booths/${encodeURIComponent(id)}/logs/resolve`, { body: ids ? { ids } : {} }),
+  removeBooth: (id: string) => request<{ ok: true }>(`/booths/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   tools: () => request<{ tools: ToolInfo[] }>("/tools"),
   system: () => request<SystemInfo>("/system"),
   flowHealth: () => request<FlowHealthView>("/health/flows"),
@@ -1288,4 +1328,183 @@ export interface FlowHealthView {
     days: string[];
     items: CanaryGridItem[];
   };
+}
+
+// ---------------------------------------------------------------- photobooth (hub: apps/hub/src/booth.ts)
+
+export interface BoothStatus {
+  app?: { version?: string; model?: string | null };
+  battery?: { level: number; charging: boolean } | null;
+  /** "session" while a guest is taking photos. */
+  screen?: "idle" | "session";
+  camera?: { source: string; ready: boolean };
+  printer?: { type: string; label?: string; health?: "ok" | "busy" | "warning" | "error" | "unknown" | null; message?: string | null; markers?: string[]; checkedAt?: string | null };
+  media?: { capacity: number; used: number; remaining: number | null };
+  event?: { id: string; name: string; sessionCount: number; printCount: number };
+  lastSessionAt?: string | null;
+  pendingPhotos?: number;
+}
+
+export interface BoothSummary {
+  id: string;
+  name: string;
+  online: boolean;
+  last_seen_at: string | null;
+  created_at: string;
+  status: BoothStatus | null;
+  active_event: { id: string; name: string } | null;
+  last_photo: { upload_id: string; taken_at: string } | null;
+  /** Unhandled errors and reports. Missing while the hub runs older code. */
+  open_logs?: number;
+}
+
+export interface BoothAsset {
+  id: string;
+  name: string;
+  upload_id: string;
+  /** Value for `BoothEventStyle.backgroundImage` / `printOverlay`. */
+  ref: string;
+  created_at: string;
+}
+
+export interface BoothLog {
+  id: string;
+  level: "error" | "warn" | "report";
+  area: string;
+  message: string;
+  detail: string;
+  count: number;
+  app_version: string;
+  model: string;
+  first_at: string;
+  last_at: string;
+  resolved_at: string | null;
+}
+
+export interface BoothEvent {
+  id: string;
+  name: string;
+  title: string;
+  subtitle: string;
+  primaryColor: string;
+  textColor: string;
+  templateId: string;
+  copies: number;
+  countdownSeconds: number;
+  maxRetakes: number;
+  /** Photos taken on top of the layout's; the guest picks the best (max `BoothCatalog.maxExtraShots`). */
+  extraShots?: number;
+  printEnabled: boolean;
+  welcomeText: string;
+  sessionCount: number;
+  printCount: number;
+  themeId: string;
+  language: "ms" | "en";
+  soundEnabled: boolean;
+  guestFilters: boolean;
+  defaultFilter: string;
+  /** Date text on the print; "" = the day of the photo. Missing on tablets with an older app (as are the fields below). */
+  eventDate?: string;
+  showDate?: boolean;
+  hashtag?: string;
+  /** Extra themes guests may choose for their print (max `BoothCatalog.maxGuestThemes`). */
+  guestThemeIds?: string[];
+  /** Extra print layouts guests may choose before the first photo (max `BoothCatalog.maxGuestTemplates`). */
+  guestTemplateIds?: string[];
+  style?: BoothEventStyle;
+  [key: string]: unknown;
+}
+
+/** The operator's touches on top of the theme; a missing key = "as the theme says", so delete a key to reset it. */
+export interface BoothEventStyle {
+  titleFont?: string;
+  titleLayout?: string;
+  /** 0.7 to 1.4 */
+  titleSize?: number;
+  titleColor?: string;
+  titleEffect?: string;
+  accent?: string;
+  ornament?: string;
+  /** 0 to 2 */
+  ornamentStrength?: number;
+  /** `BoothAsset.ref` of a picture uploaded here, or a path of a file picked on the tablet itself. */
+  backgroundImage?: string;
+  printOverlay?: string;
+}
+
+/** The tablet's AppSettings JSON (photobooth `lib/core/models/settings.dart`). Unknown keys pass through. */
+export interface BoothSettings {
+  events: BoothEvent[];
+  activeEventId: string;
+  camera: { source: "device" | "mock"; useFrontCamera: boolean; mirrorPreview: boolean; mirrorOutput: boolean; highResolution: boolean; [key: string]: unknown };
+  printer: { type: "none" | "ipp" | "system"; host: string; port: number; path: string; media: string; mediaCapacity: number; mediaUsed: number; [key: string]: unknown };
+  adminPin: string;
+  orientation: "landscape" | "portrait";
+  kioskLock: boolean;
+  resultSeconds: number;
+  themeCatalogUrl: string;
+  favoriteThemes?: string[];
+  [key: string]: unknown;
+}
+
+export interface BoothCatalog {
+  themes: { id: string; name: string; category: string; palette: { background: string; text: string; accent: string } }[];
+  /** w, h and slots ([x, y, w, h, rotation]) are in millimetres; missing on older tablet apps. */
+  templates: { id: string; name: string; shots: number; w?: number; h?: number; slots?: [number, number, number, number, number][] }[];
+  /** Choices for `BoothEventStyle`; missing until the tablet runs an app that has them. */
+  fonts?: { id: string; name: string; group: string }[];
+  titleLayouts?: { id: string; name: string }[];
+  titleEffects?: { id: string; name: string }[];
+  ornaments?: { id: string; name: string }[];
+  maxGuestThemes?: number;
+  maxGuestTemplates?: number;
+  maxExtraShots?: number;
+  /** What the tablet app can do; missing on older apps. */
+  features?: ("assets" | "reprint" | "save_look")[];
+  filters?: { id: string; name: string }[];
+}
+
+export type BoothActionType = "restart_camera" | "test_print" | "check_printer" | "sync_themes" | "reset_media" | "reprint" | "save_look";
+
+export interface BoothAction {
+  id: string;
+  type: BoothActionType;
+  state: "queued" | "sent" | "done" | "failed" | "timeout";
+  result: string | null;
+  created_at: string;
+  done_at: string | null;
+}
+
+export interface BoothDetail extends BoothSummary {
+  settings: BoothSettings | null;
+  rev: number;
+  catalog: BoothCatalog;
+  actions: BoothAction[];
+}
+
+/** How guests get their photo (hub: apps/hub/src/boothShare.ts). */
+export interface BoothDelivery {
+  web: boolean;
+  whatsapp: boolean;
+  /** The booth bot's number (digits), "" until linked. */
+  number: string;
+  state: "off" | "connecting" | "pairing" | "linked" | "logged_out";
+  /** WhatsApp's login QR text while `state` is "pairing". */
+  qr: string;
+  error: string;
+  base_url: string;
+  days: number;
+}
+
+export interface BoothPhoto {
+  id: string;
+  booth_id: string;
+  event_id: string;
+  session_id: string;
+  upload_id: string;
+  /** Full print for sharing with the guest; null until the tablet has sent it. */
+  full_upload_id: string | null;
+  /** Code shown to the guest on the booth (e.g. K7MQ2X); "" for older photos. */
+  share_code: string;
+  taken_at: string;
 }

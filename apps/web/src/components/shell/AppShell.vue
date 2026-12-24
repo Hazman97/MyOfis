@@ -37,6 +37,7 @@ import {
   DoorOpen,
   GraduationCap,
   Wallet,
+  Aperture,
 } from "lucide-vue-next";
 import BrandMark from "./BrandMark.vue";
 import RoomSwitcher from "../RoomSwitcher.vue";
@@ -139,7 +140,7 @@ const allGroups: { sign: string; items: NavItem[] }[] = [
       { to: "/skills", label: "Skills", icon: Sparkles, badge: "skills" },
     ],
   },
-  { sign: "Work", items: [{ to: "/post", label: "Quick Post", icon: Send }, { to: "/drafts", label: "Drafts", icon: FilePenLine, badge: "drafts" }, { to: "/kutipan", label: "Kutipan", icon: Wallet }, { to: "/planner", label: "Grid Planner", icon: LayoutGrid }, { to: "/design", label: "Design Studio", icon: Palette }, { to: "/studio", label: "Video Studio", icon: Clapperboard }, { to: "/explainer", label: "Video Infografik", icon: Film }, { to: "/photos", label: "Pilih Gambar", icon: Images }, { to: "/learn", label: "Belajar", icon: GraduationCap, owner: true }, { to: "/clip-factory", label: "Clip Factory", icon: Scissors }, { to: "/video-hd", label: "Video HD", icon: MonitorUp }, { to: "/projects", label: "Projects", icon: FolderGit2 }] },
+  { sign: "Work", items: [{ to: "/post", label: "Quick Post", icon: Send }, { to: "/drafts", label: "Drafts", icon: FilePenLine, badge: "drafts" }, { to: "/kutipan", label: "Kutipan", icon: Wallet }, { to: "/booth", label: "Photobooth", icon: Aperture, owner: true }, { to: "/planner", label: "Grid Planner", icon: LayoutGrid }, { to: "/design", label: "Design Studio", icon: Palette }, { to: "/studio", label: "Video Studio", icon: Clapperboard }, { to: "/explainer", label: "Video Infografik", icon: Film }, { to: "/photos", label: "Pilih Gambar", icon: Images }, { to: "/learn", label: "Belajar", icon: GraduationCap, owner: true }, { to: "/clip-factory", label: "Clip Factory", icon: Scissors }, { to: "/video-hd", label: "Video HD", icon: MonitorUp }, { to: "/projects", label: "Projects", icon: FolderGit2 }] },
   {
     sign: "System",
     items: [
@@ -161,6 +162,7 @@ const allMore: NavItem[] = [
   { to: "/skills", label: "Skills", icon: Sparkles, badge: "skills" },
   { to: "/drafts", label: "Drafts", icon: FilePenLine, badge: "drafts" },
   { to: "/kutipan", label: "Kutipan", icon: Wallet },
+  { to: "/booth", label: "Photobooth", icon: Aperture, owner: true },
   { to: "/planner", label: "Grid Planner", icon: LayoutGrid },
   { to: "/design", label: "Design Studio", icon: Palette },
   { to: "/studio", label: "Video Studio", icon: Clapperboard },

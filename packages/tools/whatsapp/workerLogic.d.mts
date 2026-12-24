@@ -15,3 +15,8 @@ export function createLogoutGuard(opts: { onLoggedOut: (deliberate: boolean) => 
   onCloseLoggedOut(): boolean;
   finishDeliberateLogout(): void;
 };
+
+export function createReplyGate(opts: { windowMs?: number; perChatPerHour?: number; inboundPerHour?: number; perHour?: number }): {
+  inbound(chat: string, now: number): boolean;
+  take(chat: string, now: number): { ok: boolean; error?: string };
+};

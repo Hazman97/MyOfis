@@ -155,6 +155,34 @@
       "when": 1795770000000,
       "tag": "0021_run_outcome",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1795860000000,
+      "tag": "0022_booth",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1795870000000,
+      "tag": "0023_booth_share",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1795880000000,
+      "tag": "0024_booth_share_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1795890000000,
+      "tag": "0025_booth_logs_assets",
+      "breakpoints": true
     }
   ]
 }

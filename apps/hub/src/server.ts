@@ -33,6 +33,8 @@ import { ServicesManager } from "./services.ts";
 import { OffsiteBackup } from "./offsiteBackup.ts";
 import { WhatsAppService } from "./whatsapp.ts";
 import { KutipanService } from "./kutipan.ts";
+import { BoothService } from "./booth.ts";
+import { BoothShare } from "./boothShare.ts";
 import { CANARY_CRON, CanaryService } from "./canary.ts";
 import { createAdminCommandParser, createReceiptReader, createRunnerKutipanTransport } from "./kutipanAi.ts";
 import { Scheduler } from "./scheduler.ts";
@@ -96,6 +98,9 @@ export function startHub(
   hub.services = new ServicesManager(hub);
   hub.whatsapp = new WhatsAppService(hub);
   hub.kutipan = new KutipanService(hub);
+  hub.booth = new BoothService(hub);
+  hub.boothShare = new BoothShare(hub);
+  hub.boothShare.boot();
   hub.canary = new CanaryService(hub);
   hub.backups = new Backups(sqlite, { ...config.backup, projectsDir: config.projectsDir, skillsDir: config.skillsDir, filesDir: config.filesDir });
   hub.offsiteBackup = new OffsiteBackup(hub, secrets);
@@ -404,6 +409,7 @@ export function startHub(
       releases.stop();
       telegram.stop();
       hub.publicHd.close();
+      hub.boothShare.shutdown();
       hub.shutdown();
       // Bun 1.3.x: stop(true) never resolves once the server itself has closed a WebSocket
       // (revoke / heartbeat timeout). Connections are closed regardless, so cap the wait.

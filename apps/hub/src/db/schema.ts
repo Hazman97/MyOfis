@@ -634,3 +634,112 @@ export const canaryResults = sqliteTable(
   },
   (t) => [index("canary_results_id_created_idx").on(t.canary_id, t.created_at)],
 );
+
+/**
+ * Photobooth tablets paired for remote settings + monitoring (owner request, 2026-12-22).
+ * The tablet app (github: photobooth, `lib/core/remote/booth_link.dart`) polls `/api/booth/sync`
+ * with its own bearer token. `settings` is the tablet's AppSettings JSON; `rev` goes up on every
+ * accepted change from either side, and `settings_changed_ms` (hub clock) decides conflicts.
+ */
+export const booths = sqliteTable("booths", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  token_hash: text("token_hash").notNull(),
+  workspace_id: ws(),
+  settings: json<Record<string, unknown>>("settings"),
+  rev: integer("rev").notNull().default(0),
+  settings_changed_ms: integer("settings_changed_ms").notNull().default(0),
+  status: json<Record<string, unknown>>("status"),
+  catalog: json<Record<string, unknown>>("catalog"),
+  catalog_hash: text("catalog_hash"),
+  last_seen_at: text("last_seen_at"),
+  created_at: text("created_at").notNull().default(now),
+});
+
+/** One-time booth pairing codes: hashed, single use, 10 minutes. Separate from runner codes. */
+export const boothPairingCodes = sqliteTable("booth_pairing_codes", {
+  code_hash: text("code_hash").primaryKey(),
+  workspace_id: ws(),
+  expires_at: text("expires_at").notNull(),
+  used_at: text("used_at"),
+  booth_id: text("booth_id"),
+});
+
+/** Remote actions for a booth (restart camera, test print…), picked up on its next sync. */
+export const boothActions = sqliteTable(
+  "booth_actions",
+  {
+    id: text("id").primaryKey(),
+    booth_id: text("booth_id").notNull(),
+    type: text("type").notNull(),
+    args: json<Record<string, unknown>>("args"),
+    state: text("state", { enum: ["queued", "sent", "done", "failed"] }).notNull().default("queued"),
+    result: text("result"),
+    created_at: text("created_at").notNull().default(now),
+    sent_at: text("sent_at"),
+    done_at: text("done_at"),
+  },
+  (t) => [index("booth_actions_booth_state_idx").on(t.booth_id, t.state)],
+);
+
+/** Thumbnails of finished prints sent by a booth (files live in `uploads`). */
+export const boothPhotos = sqliteTable(
+  "booth_photos",
+  {
+    id: text("id").primaryKey(),
+    booth_id: text("booth_id").notNull(),
+    event_id: text("event_id").notNull().default(""),
+    session_id: text("session_id").notNull().default(""),
+    upload_id: text("upload_id").notNull(),
+    /** The full print, for sharing with the guest (null until it arrives). */
+    full_upload_id: text("full_upload_id"),
+    /** Short code shown to the guest (e.g. K7MQ2X); "" for older photos. */
+    share_code: text("share_code").notNull().default(""),
+    /** Hash of the secret in the guest's `/foto/<key>` link; "" when the tablet sent none. */
+    share_key_hash: text("share_key_hash").notNull().default(""),
+    taken_at: text("taken_at").notNull(),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [
+    index("booth_photos_booth_taken_idx").on(t.booth_id, t.taken_at),
+    index("booth_photos_share_code_idx").on(t.share_code),
+    index("booth_photos_share_key_idx").on(t.share_key_hash),
+  ],
+);
+
+/** Backgrounds and print frames the owner uploads for a booth; the tablet downloads the ones its settings use. */
+export const boothAssets = sqliteTable(
+  "booth_assets",
+  {
+    id: text("id").primaryKey(),
+    booth_id: text("booth_id").notNull(),
+    upload_id: text("upload_id").notNull(),
+    name: text("name").notNull(),
+    ext: text("ext", { enum: ["png", "jpg"] }).notNull(),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [index("booth_assets_booth_idx").on(t.booth_id)],
+);
+
+/** Errors and problem reports from a booth. The tablet removes tokens and personal data before sending. */
+export const boothLogs = sqliteTable(
+  "booth_logs",
+  {
+    id: text("id").primaryKey(),
+    booth_id: text("booth_id").notNull(),
+    /** The tablet's own id: a repeated error comes again with a higher `count`. */
+    entry_id: text("entry_id").notNull(),
+    level: text("level", { enum: ["error", "warn", "report"] }).notNull(),
+    area: text("area").notNull(),
+    message: text("message").notNull(),
+    detail: text("detail").notNull().default(""),
+    count: integer("count").notNull().default(1),
+    app_version: text("app_version").notNull().default(""),
+    model: text("model").notNull().default(""),
+    first_at: text("first_at").notNull(),
+    last_at: text("last_at").notNull(),
+    resolved_at: text("resolved_at"),
+    created_at: text("created_at").notNull().default(now),
+  },
+  (t) => [uniqueIndex("booth_logs_booth_entry_uq").on(t.booth_id, t.entry_id), index("booth_logs_booth_last_idx").on(t.booth_id, t.last_at)],
+);

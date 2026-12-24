@@ -50,6 +50,8 @@ import type { ServicesManager } from "./services.ts";
 import type { OffsiteBackup } from "./offsiteBackup.ts";
 import type { WhatsAppService } from "./whatsapp.ts";
 import type { KutipanService } from "./kutipan.ts";
+import type { BoothService } from "./booth.ts";
+import type { BoothShare } from "./boothShare.ts";
 import { CANARY_WORKSPACE, type CanaryService } from "./canary.ts";
 import type { Learning } from "./learning.ts";
 import type { Emit, EventStore } from "./events.ts";
@@ -154,6 +156,8 @@ export class Hub {
   offsiteBackup!: OffsiteBackup;
   whatsapp!: WhatsAppService;
   kutipan!: KutipanService;
+  booth!: BoothService;
+  boothShare!: BoothShare;
   canary!: CanaryService;
   /** Agents told they are over today's token budget, with the day they were told. */
   readonly #overBudget = new Map<string, string>();
