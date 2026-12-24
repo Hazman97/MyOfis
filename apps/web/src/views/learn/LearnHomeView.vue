@@ -88,14 +88,23 @@ function ringOffset(pct: number): number {
           </p>
         </div>
 
-        <RouterLink
-          v-if="continueLessonId"
-          :to="`/learn/network/${continueLessonId}`"
-          class="btn btn-primary min-h-11 shrink-0 shadow-sm"
-        >
-          <span>Sambung</span>
-          <ArrowRight :size="16" />
-        </RouterLink>
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <RouterLink
+            to="/learn/tools"
+            class="btn min-h-11 shrink-0"
+          >
+            <Wrench :size="15" class="shrink-0" />
+            <span>Lab Tools</span>
+          </RouterLink>
+          <RouterLink
+            v-if="continueLessonId"
+            :to="`/learn/network/${continueLessonId}`"
+            class="btn btn-primary min-h-11 shrink-0 shadow-sm"
+          >
+            <span>Sambung</span>
+            <ArrowRight :size="16" class="shrink-0" />
+          </RouterLink>
+        </div>
       </div>
 
       <!-- Stats bar: streak + due cards + overall progress -->

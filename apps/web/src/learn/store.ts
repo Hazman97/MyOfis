@@ -158,6 +158,14 @@ export const useLearnStore = defineStore("learn", () => {
     commitLocal({ ...state.value, notes: nextNotes });
   }
 
+  function recordDrillBest(score: number): void {
+    const safe = Math.max(0, Math.floor(score));
+    if (safe <= state.value.drillBest) return;
+    let next: LearnState = { ...state.value, drillBest: safe };
+    next = touchStreak(next, localToday());
+    commitLocal(next);
+  }
+
   return {
     state,
     loaded,
@@ -173,5 +181,6 @@ export const useLearnStore = defineStore("learn", () => {
     saveQuizResult,
     answerCard,
     setNote,
+    recordDrillBest,
   };
 });

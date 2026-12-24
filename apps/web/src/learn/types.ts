@@ -2,7 +2,17 @@
  * Lesson format and track types for the "Belajar" feature (Task 090).
  */
 
-export type FigureComponentName = "BinaryConverter" | "DeviceRoles" | "LinkQuality";
+export type FigureComponentName =
+  | "BinaryConverter"
+  | "DeviceRoles"
+  | "LinkQuality"
+  | "EncapsulationStack"
+  | "MacLearning"
+  | "SubnetVisualiser"
+  | "SubnetDrill"
+  | "ArpExchange"
+  | "TcpHandshake"
+  | "TracerouteTtl";
 
 export interface QuizOption {
   label: string;

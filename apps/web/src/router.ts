@@ -26,6 +26,7 @@ export const router = createRouter({
     { path: "/photos", name: "photos", component: () => import("./views/PhotosView.vue") },
     { path: "/learn", name: "learn", component: () => import("./views/learn/LearnHomeView.vue") },
     { path: "/learn/review", name: "learn-review", component: () => import("./views/learn/ReviewView.vue") },
+    { path: "/learn/tools", name: "learn-tools", component: () => import("./views/learn/LearnToolsView.vue") },
     { path: "/learn/:track/:lessonId", name: "learn-lesson", component: () => import("./views/learn/LessonView.vue"), props: true },
     { path: "/video-hd", name: "video-hd", component: () => import("./views/VideoHdView.vue") },
     { path: "/planner", name: "planner", component: () => import("./views/GridPlannerView.vue") },

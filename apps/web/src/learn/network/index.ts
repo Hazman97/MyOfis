@@ -7,6 +7,19 @@ import { L0_5 } from "./L0-5-peranti-network.ts";
 import { L0_6 } from "./L0-6-kabel-media.ts";
 import { L0_7 } from "./L0-7-topologi.ts";
 import { L0_8 } from "./L0-8-bandwidth-latency-jitter-loss.ts";
+import { L1_1 } from "./L1-1-osi-7-layer.ts";
+import { L1_2 } from "./L1-2-tcpip-pdu.ts";
+import { L1_3 } from "./L1-3-ethernet-mac.ts";
+import { L1_4 } from "./L1-4-switch-mac-learning.ts";
+import { L1_5 } from "./L1-5-ipv4-classes-private.ts";
+import { L1_6 } from "./L1-6-subnet-mask-cidr.ts";
+import { L1_7 } from "./L1-7-subnetting-magic-number.ts";
+import { L1_8 } from "./L1-8-vlsm-summarisation.ts";
+import { L1_9 } from "./L1-9-arp.ts";
+import { L1_10 } from "./L1-10-default-gateway.ts";
+import { L1_11 } from "./L1-11-ipv6-basics.ts";
+import { L1_12 } from "./L1-12-tcp-udp-ports.ts";
+import { L1_13 } from "./L1-13-icmp-ping-traceroute.ts";
 
 export const NETWORK_LEVELS: LearnLevelMeta[] = [
   { id: 0, title: "Level 0 — Asas (Zero)", subtitle: "Apa itu network, binary, peranti, kabel, topologi & kualiti link", icon: "Compass" },
@@ -30,6 +43,19 @@ export const NETWORK_LESSONS: Lesson[] = [
   L0_6,
   L0_7,
   L0_8,
+  L1_1,
+  L1_2,
+  L1_3,
+  L1_4,
+  L1_5,
+  L1_6,
+  L1_7,
+  L1_8,
+  L1_9,
+  L1_10,
+  L1_11,
+  L1_12,
+  L1_13,
 ];
 
 export const NETWORK_TRACK: LearnTrack = {

@@ -6,6 +6,13 @@ import type { Block, FigureComponentName } from "../../learn/types.ts";
 import BinaryConverter from "./BinaryConverter.vue";
 import DeviceRoles from "./DeviceRoles.vue";
 import LinkQuality from "./LinkQuality.vue";
+import EncapsulationStack from "./EncapsulationStack.vue";
+import MacLearning from "./MacLearning.vue";
+import SubnetVisualiser from "./SubnetVisualiser.vue";
+import SubnetDrill from "./SubnetDrill.vue";
+import ArpExchange from "./ArpExchange.vue";
+import TcpHandshake from "./TcpHandshake.vue";
+import TracerouteTtl from "./TracerouteTtl.vue";
 import QuizBlock from "./QuizBlock.vue";
 
 defineProps<{
@@ -22,6 +29,13 @@ const FIGURE_COMPONENTS: Record<FigureComponentName, Component> = {
   BinaryConverter,
   DeviceRoles,
   LinkQuality,
+  EncapsulationStack,
+  MacLearning,
+  SubnetVisualiser,
+  SubnetDrill,
+  ArpExchange,
+  TcpHandshake,
+  TracerouteTtl,
 };
 </script>
 
